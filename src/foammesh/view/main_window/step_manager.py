@@ -9,7 +9,7 @@ from enum import Enum, auto
 from functools import partial
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QEvent, QObject, Signal
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QLabel, QMenu, QMessageBox, QPushButton, QToolButton, QWidget)
@@ -53,7 +53,8 @@ from foammesh.view.outside_task import say
 from .one_command import one_command
 from .run_narration import (cell_limit_warnings, describe_cancellation,
                             describe_start, layer_warning_lines,
-                            missing_lines, refinement_notes, region_warnings,
+                            missing_lines, moved_seed_lines,
+                            refinement_notes, region_warnings,
                             show_run_verdict, warning_lines)
 from .run_follower import had_started, refused_before_start
 from widgets import async_message_box as messages
@@ -223,6 +224,8 @@ class StepControlButtons(QObject):
 
     cancelButtonClicked = Signal()
     unlockButtonClicked = Signal()
+    #: DP-9245. The footer's Cancel came on screen, or left it.
+    cancelShown = Signal(bool)
 
     def __init__(self, ui):
         super().__init__()
@@ -236,6 +239,12 @@ class StepControlButtons(QObject):
 
         ui.finishCancel.clicked.connect(self._onCancelButtonClicked)
         ui.unlock.clicked.connect(self.unlockButtonClicked)
+        ui.finishCancel.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
+            self.cancelShown.emit(event.type() == QEvent.Type.Show)
+        return False
 
     def isCancelClicked(self):
         return self._cancelClicked
@@ -331,6 +340,8 @@ class StepManager(QObject):
     displayStepChanged = Signal(Step)
     workingStepChanged = Signal(Step)
     batchStarted = Signal()
+    #: DP-9245. The footer's Cancel came on screen, or left it.
+    footerCancelShown = Signal(bool)
     batchStopped = Signal()
     #: DP-5711. The panel moved to another row (a step or a branch task).
     routeEntered = Signal()
@@ -1508,6 +1519,16 @@ class StepManager(QObject):
         from .engine_branch import pages_with_edits
         return pages_with_edits(branch)
 
+    def shownTypedPage(self):
+        """DP-9389. The page on screen when it holds typed values not yet
+        applied, or None."""
+        branch = getattr(getattr(self, '_methodBranch', None), 'branch', None)
+        stack = getattr(branch, 'stack', None)
+        pages = self._taskPagesWithEdits() if stack is not None else []
+        if pages and pages[0] is stack.currentWidget():
+            return pages[0]
+        return None
+
     def lockedEdits(self) -> str:
         """DP-7944. The typed values no save can store, as one sentence, or
         ''. A save goes on without them (DP-7251), so whoever saves or closes
@@ -1648,7 +1669,10 @@ class StepManager(QObject):
             part for part in (text, str(reason or '').strip()) if part)
 
     async def openGeometryImport(self):
-        await self._pages[Step.GEOMETRY].openImportDialog()
+        """Open the import window of the Geometry page and return it."""
+        page = self._pages[Step.GEOMETRY]
+        await page.openImportDialog()
+        return getattr(page, '_dialog', None)
 
     def _stepLockHeld(self, step) -> bool:
         """Whether any of the three conditions that shut a page still holds.
@@ -1753,6 +1777,7 @@ class StepManager(QObject):
         # `_showExternalMesh` calls it, and an opened mesh reaching the
         # display panel is the route that never had a workflow behind it.
         self._buttons.cancelButtonClicked.connect(self._cancelFinishSteps)
+        self._buttons.cancelShown.connect(self.footerCancelShown)
         self._buttons.unlockButtonClicked.connect(self._unlockCurrentStep)
         self._externalMeshPage.showMeshRequested.connect(self._showExternalMesh)
         self._externalMeshPage.meshInfoRequested.connect(self._showExternalMeshInfo)
@@ -2219,7 +2244,8 @@ class StepManager(QObject):
         if not hasattr(self._ui, 'wizardBackButton'):
             return
         self._ui.wizardBackButton.setEnabled(
-            self._caseOpen and len(self._routeHistory) > 1)
+            self._caseOpen and (len(self._routeHistory) > 1
+                                or StepManager._rowBefore(self) is not None))
         coming = _geometryIsComing(self)
         busy = _puttingBack()                                   # DP-9000
         enabled = (
@@ -2252,7 +2278,11 @@ class StepManager(QObject):
                     'shown.') if coming else self.tr(busy or tip))
         more = getattr(self._ui, 'wizardProceedMore', None)
         if more is not None:
-            more.setVisible(self._footerMenuPossible())
+            # DP-9245. During a run the menu has nothing to offer, and its
+            # arrow left the button too narrow for *Generate & Proceed*.
+            running = (self._batchRunning
+                       or getattr(self, '_proceedBusy', False))
+            more.setVisible(not running and self._footerMenuPossible())
             more.setEnabled(enabled)
         if token.endswith('common.export'):
             # R50. It was live on a case with no geometry, no region and no
@@ -2462,9 +2492,19 @@ class StepManager(QObject):
         return (task_id in CHECK_TASK_OPERATIONS
                 or bool(branch.task_info(task_id).get('run_gated')))
 
+    def _rowBefore(self):
+        """DP-9300. A case reopened on a later step has no way walked to it,
+        and Back was gone: it then goes to the step before."""
+        ask = getattr(getattr(self, '_navigation', None), 'previousRow', None)
+        return ask() if callable(ask) else None
+
     def _wizardBack(self):
         """Return to the preceding visited page without touching Region C."""
         if len(self._routeHistory) < 2:
+            row = StepManager._rowBefore(self)
+            if row is not None:
+                self._routeHistory.clear()
+                self._navigation.activateRow(row)
             return
         self._routeHistory.pop()
         widget, token = self._routeHistory[-1]
@@ -2726,6 +2766,10 @@ class StepManager(QObject):
                     refusal = await self._proceedFromPreparation(page)
                 if refusal:
                     self._sayStayed(refusal)
+                    # DP-9084. On the page too: the status bar cuts it.
+                    say = getattr(page, 'showProceedRefusal', None)
+                    if callable(say):
+                        say(refusal)
                 return
             if self._engineId() == 'unselected':
                 # R52 / Plan 54 R5 (decision 12). Only an old case has no
@@ -2790,6 +2834,12 @@ class StepManager(QObject):
                     self.tr('This case has no mesh to check.') + ' '
                     + how_to_mesh_again(self._methodBranch.branch, again[1]),
                     12000)
+                # DP-9299. That step still stands as done: its page would
+                # open locked. The unlock is asked for there.
+                branch = self._methodBranch.branch
+                made_by = branch.stepToMesh()
+                if made_by == branch.lostMeshStep():
+                    branch.requestUnlock(made_by)
                 return
             if task_id == 'common.export':
                 # Plan 30 WP-09. Export is a branch task on both engines now,
@@ -2956,11 +3006,23 @@ class StepManager(QObject):
                           else (titles.get(dep, dep) for dep in blocking))
 
         def offer() -> None:
+            # DP-9226. The box names the step that Open goes to: while the
+            # first one named is locked itself, that is an earlier one.
+            first = self._firstOpenable(branch, blocking[0])
+            waiting = (visible([task_id])[0] if callable(visible)
+                       else titles.get(task_id, task_id))
+            if first == blocking[0] or first in HOSTED_TASKS:
+                asked = self.tr(
+                    '"{0}" is waiting on {1}.\n\nOpen the first one now?'
+                ).format(waiting, names)
+            else:
+                asked = self.tr(
+                    '"{0}" is waiting on {1}.\n\nOpen {2} now? It comes '
+                    'first.').format(
+                        waiting, names, visible([first])[0]
+                        if callable(visible) else titles.get(first, first))
             messages.askQuestion(
-                app.window, self.tr('Earlier task unfinished'),
-                self.tr('"{0}" is waiting on {1}.\n\nOpen the first one now?')
-                .format(visible([task_id])[0] if callable(visible)
-                        else titles.get(task_id, task_id), names),
+                app.window, self.tr('Earlier task unfinished'), asked,
                 QMessageBox.StandardButton.Open
                 | QMessageBox.StandardButton.Cancel,
                 QMessageBox.StandardButton.Open, then=answered)
@@ -3074,6 +3136,20 @@ class StepManager(QObject):
                     engine_id and task_id in substep_tasks(engine_id)):
                 return
             title = str(branch.task_info(task_id).get('title') or task_id)
+        if task_id == 'gmsh.periodic':
+            # DP-9336. Nothing is set on the page, but the run is given the
+            # pairs of Geometry.
+            from foammesh.view.gmsh_workflow.periodic_page import (
+                geometry_pair_names)
+            try:
+                names = geometry_pair_names(app.facadeClient.configuration())
+            except Exception:                                # noqa: BLE001
+                names = []
+            if names:
+                self._ui.statusbar.showMessage(
+                    self.tr('{0}: set on Geometry ({1}).').format(
+                        title, ', '.join(names)), 8000)
+                return
         self._ui.statusbar.showMessage(
             self.tr('Skipped: {0} (nothing set).').format(title), 8000)
 
@@ -4007,6 +4083,7 @@ class StepManager(QObject):
                 # about the region points, however the run ended.
                 for line in (warning_lines(payload)
                              + layer_warning_lines(payload)
+                             + moved_seed_lines(payload)     # DP-9187
                              + missing_lines(payload)
                              + refinement_notes(payload)):
                     console.append(display_unit.in_text(line))

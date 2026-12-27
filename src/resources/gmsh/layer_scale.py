@@ -32,10 +32,31 @@ TOLERANCE = 0.02
 MAX_DEPTH = 20
 #: Nor holds more leaves than this; past it the field is still whole, coarser.
 MAX_LEAVES = 300000
+#: DP-9362. Gmsh keeps a copy of the view for every wall of the call while it
+#: grows the layers. MEASURED (4.15.2, plates of 100 and 400 walls, views of
+#: 8,000 to 64,000 leaves): 115 to 120 bytes for each leaf and wall. 1,743
+#: walls with a view of 300,000 leaves took 62 GB.
+BYTES_PER_LEAF_AND_WALL = 120
+#: What those copies may take together. MEASURED on the 1,415 surfaces of a
+#: motorbike: with half of it 6,960 cells were left flat, not 1,089.
+VIEW_MEMORY = 4 * 2 ** 30
+#: More walls than this get less. Gmsh keeps the copies after the attempt, and
+#: 5,599 walls took three attempts and 17 GB.
+FULL_SHARE = 2800
+#: Fewer leaves than this tell nothing apart.
+LEAST_LEAVES = 2000
 #: How far the octree is moved off the middle of the model, in its own size.
 #: Walls lie on the middle plane of a symmetric model, and a node on the face
 #: two leaves share reads either of them.
 OFF_CENTRE = (0.0031, -0.0043, 0.0037)
+
+
+def most_leaves(walls) -> int:
+    """The leaves a view that *walls* surfaces read may hold."""
+    walls = max(1, int(walls))
+    memory = VIEW_MEMORY * min(1.0, FULL_SHARE / walls)
+    fits = int(memory // (BYTES_PER_LEAF_AND_WALL * walls))
+    return max(LEAST_LEAVES, min(MAX_LEAVES, fits))
 
 
 def smoothstep(value):
@@ -66,25 +87,6 @@ class _Grid:
                     yield from self.cells.get(
                         (base[0] + i, base[1] + j, base[2] + k), ())
 
-    def any_within(self, point, reach):
-        """True when some point lies within *reach* of *point*."""
-        rings = int(math.ceil(reach / self.size))
-        base = self.key(point)
-        if (2 * rings + 1) ** 3 > len(self.cells):
-            keys = [key for key in self.cells
-                    if all(abs(key[axis] - base[axis]) <= rings
-                           for axis in range(3))]
-        else:
-            keys = [(base[0] + i, base[1] + j, base[2] + k)
-                    for i in range(-rings, rings + 1)
-                    for j in range(-rings, rings + 1)
-                    for k in range(-rings, rings + 1)]
-        for key in keys:
-            for index in self.cells.get(key, ()):
-                if _distance(point, self.points[index]) <= reach:
-                    return True
-        return False
-
 
 def _distance(one, other):
     return math.sqrt(sum((one[axis] - other[axis]) ** 2 for axis in range(3)))
@@ -107,15 +109,13 @@ class ScaleField:
         # One scale everywhere needs no lookup at all.
         self.uniform = (scales.pop() if len(scales) == 1 else
                         (1.0 if not scales else None))
+        #: True once the octree had no room to follow the spots.
+        self.cut_short = False
         #: Nodes the octree could not give the scale of their own wall.
         self.missed = 0
         self._spots = (_Grid([item[:3] for item in self.spots],
                              max(self.radius, 1e-300))
                        if self.spots else None)
-
-    def cap_near(self, centre, half_diagonal):
-        return self._spots is not None and self._spots.any_within(
-            centre, self.radius + half_diagonal)
 
     def patch_part(self, point):
         """The scale of the nearest base node."""
@@ -159,7 +159,26 @@ def _corners(low, size):
 _HEX_ORDER = (0, 1, 3, 2, 4, 5, 7, 6)
 
 
-def octree_leaves(field, box, finest):
+def fitted_leaves(samples, spots, radius, box, walls):
+    """``(field, leaves)`` of a field that fits a view *walls* surfaces read.
+
+    DP-9362. Where the leaves do not suffice for the cuts, each cut is made
+    wider, never shallower: cells too large for a cut would step over it, and
+    the layer would fold there again. MEASURED on the propeller: cuts wider by
+    one cell only folded again, and the thinner stacks tried after it too.
+    """
+    most = most_leaves(walls)
+    reach = max(box[axis + 3] - box[axis] for axis in range(3))
+    while True:
+        field = ScaleField(samples, spots, radius)
+        # A quarter radius: the plateau of a cut is half a radius wide.
+        leaves = octree_leaves(field, box, radius / 4.0, most)
+        if not field.cut_short or radius > 4.0 * reach:
+            return field, leaves
+        radius *= 1.5
+
+
+def octree_leaves(field, box, finest, most=MAX_LEAVES):
     """The leaves of an octree over *box*, refined where *field* changes.
 
     Each leaf is ``(low_corner, size, corner_values)`` with the eight values
@@ -172,7 +191,7 @@ def octree_leaves(field, box, finest):
     nearest to it, for a wall meshed again puts its nodes a little elsewhere.
     A cell within reach of a spot is split down to *finest*. The largest
     cells are split first, so that a field too large for :data:`MAX_LEAVES`
-    is coarse everywhere alike; ``field.missed`` counts the nodes that then
+    (*most*) is coarse everywhere alike; ``field.missed`` counts the nodes that then
     read another wall's scale.
     """
     import numpy as np
@@ -191,23 +210,40 @@ def octree_leaves(field, box, finest):
         away = ((places[members] - point) ** 2).sum(axis=1)
         return float(scales[members[int(away.argmin())]])
     every = np.arange(len(places))
-    leaves, pending = [], deque([(root, span, 0, every, every)])
-    field.missed = 0
+    # The spots within reach go down with each cell: thousands of cells asked
+    # thousands of spots took a minute (DP-9362).
+    cuts = np.asarray(field.spots, float).reshape(-1, 4)
+
+    def caps(near_by, points):
+        away = np.linalg.norm(
+            np.asarray(points)[:, None] - cuts[near_by, :3], axis=2)
+        blend = np.clip(2.0 * away / field.radius - 1.0, 0.0, 1.0)
+        scale = cuts[near_by, 3]
+        return np.where(away >= field.radius, np.inf, scale + (1.0 - scale)
+                        * blend * blend * (3.0 - 2.0 * blend)).min(axis=1)
+    leaves, pending = [], deque(
+        [(root, span, 0, every, every, np.arange(len(cuts)))])
+    field.missed, field.cut_short = 0, False
     while pending:
-        low, size, depth, inside, near = pending.popleft()
+        low, size, depth, inside, near, cutting = pending.popleft()
         centre = tuple(low[axis] + size / 2.0 for axis in range(3))
         held = scales[inside]
         mixed = len(held) > 1 and held.max() - held.min() > 1e-12
-        capped = field.cap_near(centre, size * math.sqrt(3.0) / 2.0)
+        cutting = cutting[np.linalg.norm(cuts[cutting, :3] - centre, axis=1)
+                          <= field.radius + size * math.sqrt(3.0) / 2.0]
+        capped = len(cutting) > 0
+        room = len(leaves) + len(pending) + 8 <= most
+        if capped and size > finest and depth < MAX_DEPTH and not room:
+            field.cut_short = True
         if ((mixed or (capped and size > finest)) and depth < MAX_DEPTH
-                and len(leaves) + len(pending) + 8 <= MAX_LEAVES):
+                and room):
             half = size / 2.0
             octant = ((places[inside] >= np.asarray(centre))
                       * np.array([1, 2, 4])).sum(axis=1)
             for number, corner in enumerate(_corners(low, half)):
                 pending.append((corner, half, depth + 1,
                                 inside[octant == number],
-                                inside if len(inside) else near))
+                                inside if len(inside) else near, cutting))
             continue
         if not mixing:
             value = field.uniform
@@ -218,8 +254,8 @@ def octree_leaves(field, box, finest):
             field.missed += int((abs(held - value) > 1e-12).sum())
         base = [value] * 8
         if capped:
-            base = [min(value, field.cap_part(point))
-                    for point in _corners(low, size)]
+            base = [min(value, float(cap))
+                    for cap in caps(cutting, _corners(low, size))]
         leaves.append((low, size, [base[index] for index in _HEX_ORDER]))
     return leaves
 

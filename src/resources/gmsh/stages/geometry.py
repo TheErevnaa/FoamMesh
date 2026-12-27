@@ -18,6 +18,7 @@ from quantities import count_text
 from .common import (MeshFailure)
 from . import face_history
 from .roles import BAFFLE, INTERNAL
+from .healing import EDGES, IMPORT_REPAIRS
 
 
 class GeometryStage:
@@ -328,6 +329,26 @@ class GeometryStage:
         return all(abs(one - other) <= reach
                    for one, other in zip(first[1], second[1]))
 
+    def _grown_face(self, before, after, tag, successors, owners,
+                    grown) -> list:
+        """The one face that surface *tag* may have grown into, if any.
+
+        DP-9451. MEASURED (Gmsh 4.15.2, two bodies of which one is longer by
+        an edge that a repair took away): the fragment swallows the sliver
+        beside the shared wall and its map says nothing of the wall. That one
+        is there still, of the same volume, larger by the sliver. Only a face
+        that no other one became is asked, and within what the map is
+        believed for. The copy of the wall the other volume had is the same
+        face (*grown*).
+        """
+        taken = {new for old, found in successors.items()
+                 if (2, old) in before for new in found} - grown
+        wanted = set((owners or {}).get(int(tag)) or ())
+        return [key for key, signature in sorted(after.items())
+                if key[0] == 2 and key[1] not in taken
+                and wanted & set(self._face_volumes(key[1]))
+                and self._same_signature(before[(2, tag)], signature, 1e-3)]
+
     def _follow_fragment(self, before, owners, out_map, inputs) -> tuple:
         """``({volume before: [now]}, {face before: [now]})`` of one fragment.
 
@@ -482,6 +503,7 @@ class GeometryStage:
                      and not self._same_signature(before[key], after[key])}
         for dimension, tag in displaced:
             successors[dimension].pop(tag, None)
+        grown: set = set()
         for dimension, tag in sorted((set(before) - set(after)) | displaced):
             if (dimension == 2 and int(tag) in followed) \
                     or (dimension, tag) in cut:
@@ -492,6 +514,10 @@ class GeometryStage:
             # DP-8190. No candidate: its number is no proof. A piece of
             # another face may hold it (MEASURED on two solids that overlap:
             # the round end of the one was named as the end of the other).
+            if not candidates and dimension == 2 and mapped is not None:
+                candidates = self._grown_face(
+                    before, after, tag, successors[2], owners, grown)
+                grown.update(key[1] for key in candidates)
             if len(candidates) > 1 and dimension == 2 and owners:
                 # DP-5880 (Plan 49 SR5). A face kept apart from its twin has
                 # the twin's signature: two coincident faces, one centre, one
@@ -970,11 +996,19 @@ class GeometryStage:
         session import, heal and fuse in one place.
         """
         gmsh = self.gmsh
+        left_out = self.left_out(sources, healing)     # DP-9185, 9446, 9449
         for index, item in enumerate(sources):
             before_surfaces = {tag for _dim, tag in gmsh.model.getEntities(2)}
             before_volumes = {tag for _dim, tag in gmsh.model.getEntities(3)}
             before = self._entity_counts()
-            gmsh.model.occ.importShapes(str(item))
+            spoils = left_out[index]
+            as_it_is = self.poles_spoiled(item, healing, spoils)  # DP-9448
+            off = IMPORT_REPAIRS if as_it_is else spoils
+            if as_it_is == EDGES:                              # DP-9451
+                self.note_edges_kept(index, item)
+                off, as_it_is = (*spoils, *EDGES), False
+            with self.repairs_off(off):
+                gmsh.model.occ.importShapes(str(item))
             gmsh.model.occ.synchronize()
             after = self._entity_counts()
             # C31-04. Which tags *this* file brought, not how many. The
@@ -987,6 +1021,14 @@ class GeometryStage:
             added_volumes = sorted(
                 tag for _dim, tag in gmsh.model.getEntities(3)
                 if tag not in before_volumes)
+            if spoils:
+                self.note_not_sewn(spoils, index, item, [
+                    *((2, tag) for tag in added_surfaces),
+                    *((3, tag) for tag in added_volumes)])
+            if as_it_is:
+                self.note_not_repaired(index, item, [
+                    *((2, tag) for tag in added_surfaces),
+                    *((3, tag) for tag in added_volumes)], healing)
             # A CAD solid is one closed shell, so the volumes this file
             # added are the shells it contributed.
             self.import_receipts.append(self._source_receipt(
@@ -1002,6 +1044,7 @@ class GeometryStage:
         # conformal: a sliver face that healing would have removed is a
         # face removeAllDuplicates would otherwise try to match.
         self.heal_shapes(healing)
+        self.settle_repairs(healing)                   # DP-9448, DP-9450
         # Two solids that share a face import as two copies of that face,
         # and the volume mesher then fails with "Could not recover boundary
         # mesh". Fusing the duplicates makes the interface conformal, which
@@ -1027,6 +1070,15 @@ class GeometryStage:
     #: What is said of such a model if nothing gives it a volume.
     without_volumes = ''
 
+    def _is_flat(self) -> bool:
+        """True when the whole model has no depth along one axis."""
+        try:
+            box = self.gmsh.model.getBoundingBox(-1, -1)
+            spans = [box[axis + 3] - box[axis] for axis in range(3)]
+            return min(spans) <= 1e-6 * max(spans)
+        except Exception:                        # noqa: BLE001 - advice only
+            return False
+
     def require_volumes(self) -> None:
         """Refuse to mesh the faces an import gave and no build step
         (extrude, 2D case, wedge) made a volume of (DP-8906), and a solid
@@ -1040,8 +1092,18 @@ class GeometryStage:
                 'when it is written. Set Mesh dimension to 3D to '
                 'mesh the solid: a 2D case or a wedge is already one cell thick. '
                 'Or undo the step that made the solid.')
-        if self.without_volumes and not self.gmsh.model.getEntities(3):
+        asked = self.without_volumes or self.job.get('geometry_build')
+        if self.planar or not asked or self.gmsh.model.getEntities(3):
+            return
+        if self.without_volumes:
             raise MeshFailure(self.without_volumes)
+        if self.job.get('geometry_build'):
+            # DP-9415. There was a volume before the build, and none after.
+            raise MeshFailure(
+                'the model is a flat face or a set of surfaces and holds no '
+                'solid, and Mesh dimension asks for a 3D mesh. Set Mesh '
+                'dimension to 2D to mesh a flat face, or make a solid of it '
+                'with Build solid (Extrude).')
 
     def settle_import(self, healing):
         """What follows an import: the checks, the farfield, the scopes.
@@ -1060,17 +1122,20 @@ class GeometryStage:
             # of dropping the check. A section is a face: no volumes is what
             # a correct import looks like here, and volumes are the error.
             mode = self.dimensionality.get('mode') or 'two_d'
-            if volumes:
+            # DP-9414: the throw-away solid under a model that was only
+            # built is taken away before the build is replayed.
+            if volumes and not self.job.get('builder_seed'):
+                # DP-9189, DP-9423. Said so that a person can act on it.
+                kind = ('An axisymmetric' if mode == 'axisymmetric'
+                        else 'A two-dimensional')
                 raise MeshFailure(
-                    f'the job asked for a {mode} mesh and the import '
-                    f'produced {count_text(len(volumes), "volume")}. This '
-                    'route meshes a planar section and extrudes it into '
-                    'exactly one cell of '
-                    'thickness, so a solid cannot be its input: supply the '
-                    'section face, or mesh in three dimensions. A section built in the '
-                    'geometry builder over an imported solid is replayed from '
-                    'that solid: build the section first, then set the mesh '
-                    'mode to two-dimensional or axisymmetric.')
+                    f'{kind} mesh needs a flat section, and this model is a '
+                    f'solid ({count_text(len(volumes), "volume")}). No section '
+                    'can be cut from an imported body: supply a flat CAD face '
+                    '(STEP, IGES or BREP) of the flow domain with the body cut '
+                    'out of it, or mesh in three dimensions. A section built '
+                    'on an imported solid comes from that solid, so build the '
+                    'section first and then choose the mesh dimension.')
             if not surfaces:
                 raise MeshFailure(
                     f'the job asked for a {mode} mesh and the import produced '
@@ -1087,6 +1152,10 @@ class GeometryStage:
                           'solid, turn on "rebuild solids". A flat face is '
                           'meshed in 2D, or extruded into a solid with Build '
                           'solid.')
+            if surfaces and self._is_flat():
+                # DP-9262. A sheet is a section, so say the way to mesh it.
+                detail = (' The model is flat: set Mesh dimension to 2D on '
+                          'Generate, or extrude it with Build solid.')
             self.without_volumes = (
                 f'the import produced {count_text(len(surfaces), "surface")} '
                 f'and no volumes, so there is nothing to mesh.{detail}')

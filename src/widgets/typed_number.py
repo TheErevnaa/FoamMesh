@@ -221,8 +221,18 @@ class _Telling:
         if watch:
             self.installEventFilter(_Keys.one())
 
+    def _named(self, why: str) -> str:
+        """DP-9073. In a row's form the box may be scrolled out of sight, so
+        the words say which one they are about."""
+        parent = self.parentWidget()
+        while parent is not None and not getattr(parent, 'namesRefusals', False):
+            parent = parent.parentWidget()
+        name = self.accessibleName()
+        return f'{name}: {why}' if parent is not None and name else why
+
     def _tell(self, why: str) -> None:
         from foammesh.view import inline_error
+        why = self._named(why)
         inline_error.set_invalid(self, why)
         self._told = True
 

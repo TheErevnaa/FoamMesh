@@ -8,6 +8,7 @@ user declare the import unit (and warn when the geometry looks wrong for SI).
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 # conversion factor: 1 <unit> = N metres
@@ -174,6 +175,66 @@ def _suggest_beside(d: float, ratio: float) -> UnitSuggestion:
                           f'Diagonal {_length_text(d / 1000)} read as '
                           f'millimetres is very large beside the model: '
                           f'check the unit.')
+
+
+#: DP-9331. Formats that state their own length unit. Every other geometry
+#: file is a set of bare numbers, and its unit has to be given by a person.
+UNIT_IN_FILE = frozenset({'.step', '.stp', '.iges', '.igs', '.foamcad'})
+
+
+def surface_bounds(path):
+    """``(x0, x1, y0, y1, z0, z1)`` of an STL or OBJ file in its own numbers,
+    or ``None`` where no size can be read."""
+    from pathlib import Path
+
+    from vtkmodules.vtkIOGeometry import vtkOBJReader, vtkSTLReader
+
+    from foammesh.core.geometry.importers.stl_importer import readable_stl
+
+    suffix = Path(path).suffix.lower()
+    if suffix not in ('.stl', '.obj'):
+        return None
+    try:
+        if suffix == '.stl':
+            reader = vtkSTLReader()
+            with readable_stl(path) as readable:                   # DP-7431
+                reader.SetFileName(str(readable))
+                reader.Update()
+        else:
+            reader = vtkOBJReader()
+            reader.SetFileName(str(path))
+            reader.Update()
+        data = reader.GetOutput()
+        if data is None or data.GetNumberOfPoints() == 0:
+            return None
+        box = tuple(float(value) for value in data.GetBounds())
+        # DP-8864: a corner that is no number has no size to show.
+        return box if all(map(math.isfinite, box)) else None
+    except Exception:                                          # noqa: BLE001
+        # A file the reader cannot open is the import's problem to report.
+        return None
+
+
+def unit_needed(path, beside: float | None = None):
+    """DP-9331. ``(message, suggested unit or None)`` for an import of *path*
+    that names no unit, or ``None`` when the file states its own. *beside* is
+    the diagonal of the model already there, in metres."""
+    from pathlib import Path
+
+    name = Path(path).name
+    if Path(path).suffix.lower() in UNIT_IN_FILE:
+        return None
+    message = (f"{name} carries no length unit: give 'unit', one of "
+               f"{', '.join(UNIT_TO_M)}.")
+    box = surface_bounds(path)
+    if box is None:
+        return message, None
+    diagonal = math.dist(box[0::2], box[1::2])
+    if not diagonal:
+        return message, None
+    suggestion = suggest_unit(diagonal, beside)
+    return (f'{message} Suggested: {suggestion.unit}. {suggestion.message}',
+            suggestion.unit)
 
 
 def scale_warning(diagonal_m: float) -> str | None:

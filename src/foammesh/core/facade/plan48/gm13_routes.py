@@ -862,9 +862,8 @@ def _quality(session, ctx) -> dict:
     from foammesh.core.gmsh.quality import gate_verdict_dict
     from foammesh.core.quality import summary as summary_module
     from foammesh.core.quality.level import with_level
-    from foammesh.core.quality.checkmesh_service import (
-        NATIVE_CHECK, SU2_READINESS_CHECK, MeshCheckService,
-    )
+    from foammesh.core.quality.checkmesh_service import MeshCheckService
+    from foammesh.core.facade.quality_routes import terminal_check
     from foammesh.core.quality.verdict import verdict_from_report
 
     case = _case(session)
@@ -891,7 +890,9 @@ def _quality(session, ctx) -> dict:
             'blocks': document.get('blocks') or {}},
             source='foammesh/quality/summary.json')
     checks = {}
-    for check in (NATIVE_CHECK, SU2_READINESS_CHECK):
+    # DP-9197. Only the check the target solver asks for is reported.
+    offered = terminal_check(ctx['target'])
+    for check in (offered,):
         try:
             report = MeshCheckService.load_report(case, check)
         except (OSError, ValueError) as error:

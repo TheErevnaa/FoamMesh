@@ -58,9 +58,10 @@ class FluentMeshExportService:
         self._launcher = launcher
 
     async def run(self, case_path: str | Path, *, on_line=None,
-                  kinds=None, destination=None,
+                  kinds=None, purposes=None, destination=None,
                   timeout: float | None = None) -> FluentExportRun:
-        """*kinds* is ``{cell zone: 'fluid' or 'solid'}`` (DP-7845)."""
+        """*kinds* is ``{cell zone: 'fluid' or 'solid'}`` (DP-7845),
+        *purposes* ``{patch: purpose}`` (DP-9219)."""
         if not self._utility:
             raise ValueError('foamMeshToFluent is not available')
         case = Path(case_path).resolve()
@@ -91,8 +92,9 @@ class FluentMeshExportService:
             return FluentExportRun(job, None)
         output = case / expected
         from foammesh.core.import_export.fluent_zones import (
-            FluentZonesError, write_cell_zones)
+            FluentZonesError, write_boundary_types, write_cell_zones)
         try:
+            await asyncio.to_thread(write_boundary_types, output, purposes)
             said = await asyncio.to_thread(
                 write_cell_zones, output, classify_case(case).poly_mesh_path,
                 kinds)

@@ -539,6 +539,8 @@ class GmshVolumeControlsPage(SessionTiers, GmshTaskPage):
     def _listSolids(self) -> None:
         volumes = self._solidVolumes
         lines = volumes.lines() if volumes is not None else []
+        if lines:
+            lines = lines + self._sweptLines(volumes)
         heading = self.tr('Solids (each is a region):')
         shape = self._farfieldCuts(volumes) if lines else ''
         if shape:
@@ -552,6 +554,18 @@ class GmshVolumeControlsPage(SessionTiers, GmshTaskPage):
         self._solidsLabel.setText(
             heading + '\n' + '\n'.join(lines) if lines else '')
         self._solidsLabel.setVisible(bool(lines))
+
+    def _sweptLines(self, volumes) -> list:
+        """DP-9292: what Build solid extruded or revolved beside them."""
+        from foammesh.core.mesh.cad_solids import swept_solids
+        from foammesh.rendering.solid_volumes import describe
+
+        try:
+            found = swept_solids(self._client.case_path,
+                                 list(volumes.solids()))
+        except Exception:                        # noqa: BLE001 - no case yet
+            return []
+        return [describe(solid, None) for solid in found]
 
     def _farfieldCuts(self, volumes) -> str:
         """The far field's shape when it cuts every solid out, else ``''``."""

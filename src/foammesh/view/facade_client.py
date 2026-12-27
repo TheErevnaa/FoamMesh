@@ -109,6 +109,33 @@ class DesktopFacadeClient:
             return ''
         return ''
 
+    def removal_refusal(self, collection_id: str, keys) -> str:
+        """DP-9081. The sentence a locked step would refuse the removal of
+        these rows with, or ''. Asked before "Remove?" is: the question was
+        answered Yes and then nothing was removed. The removal is tried on a
+        working copy, which is dropped."""
+        from foammesh.core.facade.domain_operations import TaskLockedError
+        from foammesh.core.facade.facade import refuse_locked_edit
+
+        from .workflow_controls.lock_refusal import (
+            finished_only, locked_sentence, locked_titles)
+        try:
+            session = self.session()
+            adapter = self._facade.entities[collection_id]
+            data = session.state.checkout()
+            for key in keys:
+                data.removeElement(adapter.storage_path, str(key))
+            refuse_locked_edit(session, data)
+        except TaskLockedError as error:
+            titles = locked_titles(error)
+            if titles is None:
+                return str(error)
+            return locked_sentence(titles, finished_only(error))
+        except (NoOpenCaseError, AttributeError, KeyError, LookupError,
+                OSError, ValueError):
+            return ''                   # the operation is asked again anyway
+        return ''
+
     # -- commands ---------------------------------------------------------- #
 
     def _is_query(self, operation: str) -> bool:

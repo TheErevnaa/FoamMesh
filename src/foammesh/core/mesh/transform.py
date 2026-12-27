@@ -285,9 +285,9 @@ class MeshTransformService:
                 recovery_status='restored')
             return MeshTransformRun(job, recovery, restored=True, before=before_info)
         try:
-            moved_pairs.move_boundary(
-                case / 'constant' / 'polyMesh',
-                transform_record.request_matrix(request))
+            matrix = transform_record.request_matrix(request)
+            moved_pairs.move_boundary(case / 'constant' / 'polyMesh', matrix)
+            moved_pairs.turn_faces(case / 'constant' / 'polyMesh', matrix)
             self._record_mutation(case, request)
             after_info = self._info.inspect(case)
         except (OSError, ValueError, RuntimeError) as error:

@@ -88,10 +88,17 @@ def _inward_samples(polydata, near) -> list[tuple]:
     stride = max(1, len(cells) // _SAMPLES)
     cell_normals = surface.GetCellData().GetNormals()
     pairs = []
+    # DP-9416: where the bodies overlap, not only touch
+    near = (near[0::2], near[1::2])
+    deep = min(b - a for a, b in zip(*near)) > 4 * step
     for cell in cells[::stride]:
         ids = surface.GetCell(cell).GetPointIds()
         corners = [surface.GetPoint(ids.GetId(i)) for i in range(3)]
         centre = tuple(sum(c[a] for c in corners) / 3.0 for a in range(3))
+        if deep and count <= _SAMPLES:
+            part = _part_in(corners, *near)
+            if part is not None:
+                centre = tuple(part)
         normal = cell_normals.GetTuple3(cell)
         pairs.append((centre, normal))
     candidates = []
@@ -224,6 +231,40 @@ def _held(corners, points):
         for start in range(0, len(points), part))])
 
 
+def _part_in(triangle, low, high):
+    """The middle of the part of *triangle* in the box from *low* to *high*,
+    ``None`` when no part of it is there.
+
+    DP-9416. The middle of the whole of it says nothing of a wall of two
+    triangles. MEASURED: of two boxes that overlap at a corner no middle was
+    in the other box, and both were meshed in full, one over the other.
+    """
+    import numpy as np
+
+    corners = [np.asarray(corner, dtype=float) for corner in triangle]
+    whole = np.linalg.norm(np.cross(corners[1] - corners[0],
+                                    corners[2] - corners[0]))
+    for axis in range(3):
+        for sign, wall in ((1.0, high[axis]), (-1.0, -low[axis])):
+            kept = []
+            for one, two in zip(corners, corners[1:] + corners[:1]):
+                here, there = (sign * at[axis] - wall for at in (one, two))
+                if here <= 0:
+                    kept.append(one)
+                if here * there < 0:
+                    kept.append(one + here / (here - there) * (two - one))
+            corners = kept
+            if len(corners) < 3:
+                return None
+    fan = [(corners[0] + one + two, np.linalg.norm(
+        np.cross(one - corners[0], two - corners[0])))
+        for one, two in zip(corners[1:], corners[2:])]
+    area = sum(size for _middle, size in fan)
+    if area <= 1e-9 * whole:
+        return None
+    return sum(middle / 3 * size for middle, size in fan) / area
+
+
 def _behind(corners, other, share=0.02):
     """Points a little way in from some of the triangles *corners*, which are
     wound outwards: *share* of the size of the body, less where it is thin.
@@ -237,12 +278,27 @@ def _behind(corners, other, share=0.02):
     walls, normal = walls[size > 0], normal[size > 0] / size[size > 0, None]
     middle = walls.mean(axis=1)
     step = share * float(np.linalg.norm(np.ptp(corners, axis=(0, 1))))
-    found = []
+    low = np.maximum(corners.min(axis=(0, 1)), other.min(axis=(0, 1)))
+    high = np.minimum(corners.max(axis=(0, 1)), other.max(axis=(0, 1)))
+    room, found = float((high - low).min()), []
+    # DP-9416. Of few and large triangles, also behind the part of each that
+    # is where the other body may be.
+    if room > share * step and len(corners) <= most:
+        step = np.full((len(middle), 1), step)
+        parts = [(at, way) for at, way in (
+            (_part_in(wall, low, high), way)
+            for wall, way in zip(walls, normal)) if at is not None]
+        if parts:
+            middle = np.vstack([middle, [at for at, _way in parts]])
+            normal = np.vstack([normal, [way for _at, way in parts]])
+            step = np.vstack([step, np.full(
+                (len(parts), 1), min(float(step[0, 0]), room / 4))])
     for _halved in range(6):
         points = middle - step * normal
         own = _held(corners, points)
         found.extend(points[own])
-        middle, normal, step = middle[~own], normal[~own], step / 2
+        middle, normal, step = middle[~own], normal[~own], (
+            step[~own] if np.ndim(step) else step) / 2
         if not len(middle):
             break
     return np.array(found).reshape(-1, 3)

@@ -224,6 +224,16 @@ class FarfieldCentreMode(Enum):
     EXPLICIT = 'explicit'
 
 
+class OuterSideType(Enum):
+    """What one side of a box outer domain is (DP-9111)."""
+    FAR_FIELD = 'far_field'
+    INLET = 'inlet'
+    OUTLET = 'outlet'
+    WALL = 'wall'
+    SYMMETRY = 'symmetry'
+    PATCH = 'patch'
+
+
 class GmshRenumberMethod(Enum):
     """The node renumbering methods Gmsh 4.15.2 offers.
 
@@ -1374,7 +1384,9 @@ layer = {
     # not refused.
     'firstLayerThickness': FloatType().setLowLimit(0, False).setDefault(0.3),
     'finalLayerThickness': FloatType().setLowLimit(0, False).setDefault(0.5),
-    'thickness': FloatType().setLowLimit(0, False).setDefault(0.5),
+    # DP-9234. 1.2 of the cell: the three models that read it then give an
+    # expansion of 1 or more and a first layer above the minimum (3 layers).
+    'thickness': FloatType().setLowLimit(0, False).setDefault(1.2),
     'expansionRatio': FloatType().setLowLimit(0, False).setDefault(1.2),
     'minThickness': FloatType().setLowLimit(0, False).setDefault(0.3),
     # C31-11. See LayerPatchSelector. ``geometry`` is the default because it
@@ -2138,6 +2150,21 @@ schema = {
             # Cylinder only: the direction, normalised when read; zero is
             # refused. Any direction, not just the coordinate axes.
             'axis': VectorComposite().setDefault(1.0, 0.0, 0.0).schema(),
+            # DP-9111, DP-9379. The six sides of a box one by one, for a
+            # ground, a longer wake or an inlet. Off is the padded box above.
+            # A distance left out is the padding; a name left out is
+            # `far_field_xMin` and so on. 0 puts the side on the model.
+            'eachSide': BoolType(False),
+            'sides': {
+                label: {
+                    'distance': FloatType().setLowLimit(0).setOptional()
+                    .setDefault(None),
+                    'name': TextType().setOptional(),
+                    'type': EnumType(OuterSideType).setDefault(
+                        OuterSideType.FAR_FIELD),
+                } for label in ('xMin', 'xMax', 'yMin', 'yMax',
+                                'zMin', 'zMax')
+            },
         },
         'parallel': {
             # One by default, to match the default volume algorithm. Gmsh's
@@ -2168,7 +2195,7 @@ schema = {
             # no cells and no error. Off unless the user knowingly asks.
             'sewFaces': BoolType(False),
             # Measured: OCCFixDegenerated strips the degenerate seam at a
-            # sphere's poles and the surface becomes unmeshable outright.
+            # sphere's poles; the run puts them back (DP-9448).
             'fixDegenerated': BoolType(False),
             # Rebuilds a solid from a closed shell, and is the remedy for CAD
             # that arrives as faces rather than a solid. Measured: sewing
@@ -2321,7 +2348,7 @@ schema = {
             # Unset: the first layer comes from the Mesh size choice
             # (core/sizing/derive.py). A saved 0.0006 stays typed.
             'firstHeight': FloatType().setOptional().setLowLimit(0, False)
-            .setDefault(None),
+            .setHighLimit(1000).setDefault(None),
             'ratio': FloatType().setRange(1.0, 5.0).setDefault(1.2),
             'layerCount': IntType().setRange(1, 100).setDefault(3),
             'totalThickness': FloatType().setLowLimit(0, False).setDefault(0.002),
@@ -2673,9 +2700,9 @@ schema = {
         # schema carried the misspelling, so every project and every
         # dictionary FoamMesh wrote spelled it the way the release
         # merely tolerates. ``migrateDocument`` renames it on load.
-        # U1: 130 keeps the medial axis off the 90-degree fin roots, where
-        # at 90 the mover treated the root as thin and shrank the layer.
-        'minMedialAxisAngle': FloatType().setRange(0, 180).setDefault(130),
+        # DP-9162: 100, not U1's 130, at which none of the proposed layers grew
+        # on a plain pipe. 90 grows them too but loses more of them on a tee.
+        'minMedialAxisAngle': FloatType().setRange(0, 180).setDefault(100),
         # U1: 0.6 is OpenFOAM 13's own default; 0.3 collapsed the layer in
         # the gaps between fins and in the duct corners.
         'maxThicknessToMedialRatio': FloatType().setRange(0, 1).setDefault(0.6),
@@ -2683,7 +2710,8 @@ schema = {
         # U1: twenty relaxation passes before a face is given up.
         'nRelaxIter': IntType().setLowLimit(0).setDefault(20),
         'nBufferCellsNoExtrude': IntType().setLowLimit(0).setDefault(0),
-        'nLayerIter': IntType().setLowLimit(0).setDefault(50),
+        # DP-9129. With 0 iterations the layer stage writes no mesh.
+        'nLayerIter': IntType().setLowLimit(1).setDefault(50),
         'nRelaxedIter': IntType().setLowLimit(0).setDefault(20),
         # The medial-axis mover's own iteration and smoothing limits.  Left
         # unset they keep OpenFOAM's defaults; a layer run that stalls on a

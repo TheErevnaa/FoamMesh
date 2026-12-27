@@ -46,6 +46,9 @@ class RunStatusStrip(QFrame):
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setAccessibleName(self.tr('Run status'))
         self._state = 'idle'
+        #: DP-9245. A Cancel is wanted / the footer's Cancel is on screen.
+        self._cancelWanted = False
+        self._cancelElsewhere = False
 
         layout = QHBoxLayout(self)
         # DP-191. The shell's bars share one inset, measured from the
@@ -110,14 +113,25 @@ class RunStatusStrip(QFrame):
         self._render(source._text.text(), '')
         self._text.setProperty(
             'foammeshStatus', source._text.property('foammeshStatus'))
-        self._cancel.setVisible(source._cancel.isVisibleTo(source)
-                                if source._state in ('running', 'cancelling')
-                                else False)
+        self._cancelElsewhere = source._cancelElsewhere
+        self._showCancel(source._cancelWanted
+                         and source._state in ('running', 'cancelling'))
         self._cancel.setEnabled(source._cancel.isEnabled())
         self._cancel.setText(source._cancel.text())
         self._offer.setVisible(False)
         self._setLog(source._logPath)
         self._applyDock()
+
+    def setCancelElsewhere(self, elsewhere: bool) -> None:
+        """DP-9245. One Cancel by a run: the footer's, while it is shown."""
+        self._cancelElsewhere = bool(elsewhere)
+        self._showCancel(self._cancelWanted)
+        self._forward('setCancelElsewhere', elsewhere)
+
+    def _showCancel(self, wanted: bool) -> None:
+        self._cancelWanted = bool(wanted)
+        self._cancel.setVisible(self._cancelWanted
+                                and not self._cancelElsewhere)
 
     def _applyDock(self) -> None:
         if self._docked:
@@ -152,7 +166,7 @@ class RunStatusStrip(QFrame):
     def clear(self) -> None:
         self._state = 'idle'
         self._render('', '')
-        self._cancel.setVisible(False)
+        self._showCancel(False)
         self._offer.setVisible(False)
         self._setLog('')
         self.hide()
@@ -165,7 +179,7 @@ class RunStatusStrip(QFrame):
         self._render(message, '')
         self._cancel.setEnabled(True)
         self._cancel.setText(self.tr('Cancel'))
-        self._cancel.setVisible(bool(cancelable))
+        self._showCancel(cancelable)
         self._offer.setVisible(False)
         self._setLog(log)
         self._applyDock()
@@ -178,7 +192,7 @@ class RunStatusStrip(QFrame):
         """A run finished. The verdict is text; the mesh is already drawn."""
         self._state = 'failed' if failed else 'finished'
         self._render(message, 'error' if failed else '')
-        self._cancel.setVisible(False)
+        self._showCancel(False)
         self._offer.setVisible(False)
         self._setLog(log)
         if self._docked:
@@ -200,7 +214,7 @@ class RunStatusStrip(QFrame):
         """
         self._state = 'offer'
         self._render(message, 'error' if failed else '')
-        self._cancel.setVisible(False)
+        self._showCancel(False)
         self._offer.setText(action)
         self._offer.setAccessibleName(action)
         self._offer.setVisible(bool(action))

@@ -78,8 +78,8 @@ def collect(gmsh, faces) -> tuple:
     node_ids, xyz, _p = gmsh.model.mesh.getNodes()
     tri_nodes, tri_face, quad_nodes, quad_face = _all_surface_elements(gmsh)
     if not np.isin(tri_face, faces).any():
-        raise ValueError('the picked surfaces have no triangles; run Mesh 2D '
-                         'first')
+        raise ValueError('the picked surfaces have no triangles; run Generate '
+                         '2D first')
     volumes = {}
     for _dim, vol in gmsh.model.getEntities(3):
         bound = gmsh.model.getBoundary([(3, vol)], False, False, False)
@@ -244,7 +244,9 @@ def apply(gmsh, directory, mode='keep', name='') -> dict:
     node_max = int(max(gmsh.model.mesh.getNodes()[0], default=0))
     if mode == 'keep':
         tag = int(max([t for d, t in gmsh.model.getEntities(2)] or [0])) + 1
-        points, tris = data['raw_points'], data['raw_tris']
+        # DP-9310: the stitched surface where there is one, as exported.
+        kind = 'final' if 'final_points' in data.files else 'raw'
+        points, tris = data[kind + '_points'], data[kind + '_tris']
         gmsh.model.addDiscreteEntity(2, tag)
         gmsh.model.mesh.addNodes(
             2, tag, list(range(node_max + 1, node_max + 1 + len(points))),

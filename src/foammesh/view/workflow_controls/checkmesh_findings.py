@@ -11,9 +11,10 @@ file; the page that reports it now lives where both of them can mount it.
 """
 from __future__ import annotations
 
+from PySide6.QtCore import QEvent, QObject
 from PySide6.QtWidgets import (
-    QGroupBox, QHeaderView, QLabel, QTableWidget, QTableWidgetItem,
-    QVBoxLayout,
+    QGroupBox, QHeaderView, QLabel, QStyledItemDelegate, QTableWidget,
+    QTableWidgetItem, QVBoxLayout,
 )
 
 from foammesh.core.quality.level import LEVEL_STATUS
@@ -44,6 +45,71 @@ def fit_table_to_rows(table, *, max_rows: int = 4) -> None:
     policy = table.sizePolicy()
     policy.setVerticalPolicy(policy.Policy.Maximum)
     table.setSizePolicy(policy)
+
+class _FindingBesideDetail(QStyledItemDelegate):
+    """Draws a finding's detail under its name while the table is narrow."""
+
+    #: Whether the Detail column is put under the first one.
+    stacked = False
+
+    def initStyleOption(self, option, index) -> None:       # noqa: N802
+        super().initStyleOption(option, index)
+        if self.stacked:
+            detail = str(index.siblingAtColumn(2).data() or '')
+            if detail:
+                # The separator Qt draws as a new line; '\n' here is not one.
+                option.text = f'{option.text}\u2028{detail}'
+
+
+class _DetailColumn(QObject):
+    """DP-9061. Keep a finding's detail readable: a column of its own where
+    there is room for one, else under the name of the finding."""
+
+    #: The narrowest a Detail column of its own is drawn.
+    LEAST = 160
+
+    def __init__(self, table) -> None:
+        super().__init__(table)
+        self._table = table
+        self._width = -1
+        self._delegate = _FindingBesideDetail(table)
+        table.setItemDelegateForColumn(0, self._delegate)
+        table.viewport().installEventFilter(self)
+
+    def eventFilter(self, watched, event) -> bool:          # noqa: N802
+        if (event.type() == QEvent.Type.Resize
+                and event.size().width() != self._width):
+            self.share()
+        return False
+
+    def share(self) -> None:
+        table = self._table
+        self._width = table.viewport().width()
+        header = table.horizontalHeader()
+        # Measured without the detail under the name.
+        self._delegate.stacked = False
+        second = max(header.sectionSizeHint(1), table.sizeHintForColumn(1))
+        first = max(header.sectionSizeHint(0), table.sizeHintForColumn(0))
+        stacked = self._width - first - second < self.LEAST
+        self._delegate.stacked = stacked
+        table.setColumnHidden(2, stacked)
+        header.setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch if stacked
+            else QHeaderView.ResizeMode.Fixed)
+        if not stacked:
+            table.setColumnWidth(0, first)
+        table.setColumnWidth(1, second)
+        table.resizeRowsToContents()
+        fit_table_to_rows(table)
+
+
+def keep_detail_readable(table) -> _DetailColumn:
+    """Columns of *table* (finding, word, detail) sized to its width."""
+    header = table.horizontalHeader()
+    header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+    header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+    return _DetailColumn(table)
+
 
 def fold_findings_table(inner, table, title: str, name: str):
     """Put a findings table behind a closed fold header; return the header.
@@ -98,6 +164,8 @@ class CheckMeshFindings(QGroupBox):
         self._headline = FoldedNote(self)
         self._headline.setObjectName('qaFindingsHeadline')
         self._headline.setWordWrap(True)
+        # DP-9059. The verdict is read whole: opened, it wraps.
+        self._headline.setOpen(True)
         self._headline.setAccessibleName(
             self.tr('Verdict from the last mesh check'))
         inner.addWidget(self._headline)
@@ -116,11 +184,7 @@ class CheckMeshFindings(QGroupBox):
         self._table.setTabKeyNavigation(False)
         self._table.verticalHeader().setVisible(False)
         self._table.setWordWrap(True)
-        header = self._table.horizontalHeader()
-        for column in (0, 1):
-            header.setSectionResizeMode(
-                column, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self._columns = keep_detail_readable(self._table)
         inner.addWidget(self._table)
         self._fold = fold_findings_table(
             inner, self._table, self.tr('Findings and metrics'), 'qaFindingsFold')
@@ -174,12 +238,11 @@ class CheckMeshFindings(QGroupBox):
                     (row.name, row.shown, row.detail)):
                 self._table.setItem(index, column,
                                     QTableWidgetItem(str(value)))
-        self._table.resizeRowsToContents()
-        fit_table_to_rows(self._table)
+        self._columns.share()
         count_findings(self._fold, self._table, len(readout.rows))
         # Plan 40 UXA4 (#53). A box with nothing in it is not drawn.
         self.setVisible(bool(report) or bool(readout.rows))
 
 
 __all__ = ['CheckMeshFindings', 'count_findings', 'fit_table_to_rows',
-           'fold_findings_table']
+           'fold_findings_table', 'keep_detail_readable']

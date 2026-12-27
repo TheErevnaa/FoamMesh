@@ -3,7 +3,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from PySide6.QtCore import QTimer
+from shiboken6 import isValid
 from PySide6.QtWidgets import (
+    QScrollArea,
     QComboBox, QHBoxLayout, QLabel, QPushButton, QWidget)
 
 from foammesh.core import display_unit
@@ -31,6 +34,11 @@ class MeshSizePage(FieldGroupPage):
         'Coarse, Medium or Fine sizes every value you leave on Auto, for '
         'either mesher. A size you type on a later page wins and turns this '
         'to Custom.')
+
+    #: DP-9047. Written as chosen, so nothing waits to be overtaken: a second
+    #: choice made while the first was on its way was refused as a change
+    #: made elsewhere.
+    _applies_at_once = True
 
     #: The sizes whose being typed makes the choice Custom.
     TYPED_FIELDS = ('meshing.base_grid.target_cell_size',
@@ -155,15 +163,36 @@ class MeshSizePage(FieldGroupPage):
         DP-8959. Of those, the fields of the mesher in use that no locked
         step holds.
         """
-        from foammesh.core.presets import plan_for_case
+        from foammesh.core.presets import plan_for_case, read_filled
 
         plan = plan_for_case(
             key, self._client.field_values,
-            lambda field_id: self._client.descriptor(field_id).default
+            lambda field_id: self._client.descriptor(field_id).default,
+            read_filled(self._casePath())
         ).for_mesher(self._otherMesher())
         locked = getattr(self._client, 'locked_fields', None)
         return plan if locked is None else plan.past_locks(
             locked(tuple(plan.fill)))
+
+    def _casePath(self):
+        try:
+            return self._client.session().case_path
+        except Exception:                                   # noqa: BLE001
+            return None
+
+    def _fieldName(self, field_id: str) -> str:
+        """DP-9435. A setting as its page names it."""
+        try:
+            return str(self._client.descriptor(field_id).title or field_id)
+        except Exception:                                   # noqa: BLE001
+            return field_id
+
+    def _presetFilled(self, result, case_path, fill) -> None:
+        if getattr(result, 'status', 'accepted') == 'accepted':
+            from foammesh.core.presets import remember_filled
+
+            remember_filled(case_path, fill)                # DP-9351
+        self._presetStored(result)
 
     def _otherMesher(self) -> str:
         """How the ids of the mesher not used here begin (DP-8927)."""
@@ -183,12 +212,25 @@ class MeshSizePage(FieldGroupPage):
         if not key:
             return None
         plan = self.presetPlan(key)
-        self._presetResult.setText(plan.summary())
+        self._presetResult.setText(plan.summary(self._fieldName))
         self._presetResult.setVisible(bool(self._presetResult.text()))
+        self._showPresetResult()
         if not plan.fill:
             return None
-        return submit(self._client, 'configuration.patch',
-                      {'patch': dict(plan.fill)}, then=self._presetStored)
+        fill, case_path = dict(plan.fill), self._casePath()
+        return submit(self._client, 'configuration.patch', {'patch': fill},
+                      then=lambda result: self._presetFilled(
+                          result, case_path, fill))
+
+    def _showPresetResult(self) -> None:
+        """DP-9435. The answer is scrolled to: below the fold it read as
+        nothing said."""
+        holder = self._presetResult.parentWidget()
+        while holder is not None and not isinstance(holder, QScrollArea):
+            holder = holder.parentWidget()
+        if holder is not None:
+            QTimer.singleShot(0, lambda: holder.ensureWidgetVisible(
+                self._presetResult) if isValid(self._presetResult) else None)
 
     # -- what the control reads --------------------------------------------- #
 

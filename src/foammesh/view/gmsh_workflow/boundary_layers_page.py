@@ -272,7 +272,8 @@ class GmshBoundaryLayersPage(GmshTaskPage):
         # marked it inactive or recomputed it.
         # Plan 44 FIT (DP-2668): one line until opened, as the other run
         # read-outs of the page; the whole text is its tooltip.
-        self._stackNote = FoldedNote(self)
+        # DP-9225 (user, 2026-12-27): wrapped, not folded to one line.
+        self._stackNote = QLabel(self)
         self._stackNote.setObjectName('gmshLayerStackNote')
         self._stackNote.setWordWrap(True)
         self._stackNote.setVisible(False)
@@ -311,6 +312,7 @@ class GmshBoundaryLayersPage(GmshTaskPage):
                 'thickness of the boundary layers.'),
             panel=self._stackBox, index=index)
         clip_header(self._foldStack)
+        self._foldStack.setWrapping(True)                  # DP-9225
         index += 2
         # Plan 44 FIT-G (MF27). The per-patch stacks override the one stack
         # above for chosen patches, so they are the secondary section of the
@@ -432,7 +434,10 @@ class GmshBoundaryLayersPage(GmshTaskPage):
             return
         editor = self._editors.get(self.SWITCH_FIELD)
         on = bool(editor.value()) if editor is not None else True
-        self._surfaceBox.setEnabled(on)
+        # DP-9091. A flat section grows none, so what would size and place
+        # them is off; the switch and the note above say why.
+        self._surfaceBox.setEnabled(on and not self._sectionSaid)
+        self._stackBox.setEnabled(not self._sectionSaid)
         live = [self._editors[field_id] for field_id in self._STACK_FIELDS.values()
                 if field_id in self._editors]
         applies = not live or any(item.applies() for item in live)
@@ -1352,6 +1357,20 @@ class GmshBoundaryLayersPage(GmshTaskPage):
         flat = [name for name, _category in patches
                 if name not in chosen and name not in inside]
         grown = [name for name in selected if name not in inside]
+        if self.patchMode() == MODE_ALL_WALLS:
+            # DP-9409. The run gives the walls of a solid volume none, so
+            # they are not named as growing one.
+            solid = self.solidRegions()
+            known = self.regionsByPatch(self.preparedRegions())
+            grown = [name for name in grown
+                     if not known.get(name) or known[name] - solid] or grown
+        # DP-9275. Nor those of a volume that goes without layers for a
+        # curved wall it shares: the run grows none on them.
+        gone = set(self.volumesGivingWay(selected))
+        if gone:
+            known = self.regionsByPatch(self.preparedRegions())
+            grown = [name for name in grown
+                     if not known.get(name) or known[name] - gone]
         if self._sectionSaid:
             # DP-8942. The run drops the layers of a section.
             names = grown or list(selected)
@@ -1366,9 +1385,14 @@ class GmshBoundaryLayersPage(GmshTaskPage):
         text = ((str(self.tr('Layers grow on %s.')) % names_text(grown))
                 if grown else '')
         if flat:
-            text += ' ' + str(self.tr(
-                '%s stay flat; the runner rebuilds them from the inner edge '
-                'of the layers, so the mesh still closes.')) % names_text(flat)
+            # DP-9391. One surface stays, several stay.
+            text += ' ' + (str(self.tr(
+                '%s stays flat; FoamMesh rebuilds it from the inner edge of '
+                'the layers, so the mesh still closes.')) if len(flat) == 1
+                else str(self.tr(
+                    '%s stay flat; FoamMesh rebuilds them from the inner edge '
+                    'of the layers, so the mesh still closes.'))
+            ) % names_text(flat)
         text = ' '.join([text, *self.insideNotes(
             patches, selected, inside)]).strip()
         # DP-8543. Every name of the lists the sentences cut short.
@@ -1776,8 +1800,10 @@ class GmshBoundaryLayersPage(GmshTaskPage):
                 'The ticked patches all bound %s, so the layer grows into '
                 'that volume.')) % common[0]
             if rest:
-                text += ' ' + str(self.tr(
-                    '%s are meshed without layers.')) % ', '.join(rest)
+                text += ' ' + (str(self.tr('%s is meshed without layers.'))
+                               if len(rest) == 1 else str(self.tr(
+                                   '%s are meshed without layers.'))
+                               ) % ', '.join(rest)
             return text
         if state == 'shared':
             from foammesh.core.gmsh.execution import side_of_shared_patches
@@ -1987,7 +2013,7 @@ class GmshBoundaryLayersPage(GmshTaskPage):
             return
         title = str(fold.property('foammeshFoldTitle') or '')
         said = self.stackSummary()
-        fold.setText(f'{title}: {said}' if said else title)
+        fold.setWrappedText(f'{title}: {said}' if said else title)
         fold.setToolTip(f'{title}: {said}' if said else title)
 
     def refresh_derived(self) -> None:
@@ -2007,6 +2033,7 @@ class GmshBoundaryLayersPage(GmshTaskPage):
         if self.meshesASection() != self._sectionSaid:
             self.updatePatchNote(self.preparedPatches(),
                                  self.selectedPatches(), [])
+            self.followLayerSwitch()
 
     def updateStackNote(self) -> None:
         self._updateStackNote()

@@ -158,6 +158,29 @@ def folded_summary(text: str) -> str:
     return ' '.join(found)
 
 
+def _zone_fault(client=None, pending=None, db=None) -> str:
+    """DP-9350. Why the fine zone as typed cannot be laid out, or ''."""
+    from foammesh.core.mesh import fine_zone
+
+    try:
+        if db is None:
+            if client is None:
+                from foammesh.app import app
+
+                client = app.facadeClient
+            db = client.checkout()
+            overlay(db, pending)
+        fine_zone.read(
+            lambda name: db.getValue(f'baseGrid/fineZone/{name}'),
+            geometry_bounds())
+    except ValueError as error:
+        said = str(error)
+        return said[:1].upper() + said[1:] + '.'
+    except Exception:                                       # noqa: BLE001
+        return ''
+    return ''
+
+
 def show(label, client=None, pending=None, db=None, *, budget=False):
     """Fill ``label`` and return the estimate it shows.
 
@@ -175,12 +198,15 @@ def show(label, client=None, pending=None, db=None, *, budget=False):
     # once there is, the count is what the sizing above it costs.
     text = background_estimate.describe(
         found, max_global_cells=maximum) if found else ''
+    wrong = '' if found is not None else _zone_fault(client, pending, db)
+    text = wrong or text                                    # DP-9350
     label.setText(text)
     summary = getattr(label, 'setSummary', None)
     if callable(summary):
         # Plan 44 FX2. A folded estimate (Castellation) keeps any warning on
         # its one line; with none it is the estimate itself on one line.
         summary(folded_summary(text))
-    label.setVisible(found is not None)
-    label.setProperty('warning', bool(found is not None and found.over_ram))
+    label.setVisible(found is not None or bool(wrong))
+    label.setProperty('warning', bool(
+        wrong or (found is not None and found.over_ram)))
     return found

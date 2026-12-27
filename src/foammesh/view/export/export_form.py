@@ -330,6 +330,7 @@ class ExportForm(QWidget):
         # has since typed over it. See `_offerDestination`.
         self._offering = False
         self._destinationOwned = False
+        self._tooLong = False
         self._offeredFor = None
 
         layout = QVBoxLayout(self)
@@ -678,6 +679,9 @@ class ExportForm(QWidget):
 
     def _sayRefusal(self, entry) -> None:
         reason = self._reasonNow(entry) if entry else ''
+        if not reason and self._tooLong:
+            reason = self.tr('The project folder path is too long for the '
+                             'export files, so your home folder is offered.')
         self._refusal.setText(reason)
         self._refusal.setVisible(bool(reason))
 
@@ -770,6 +774,7 @@ class ExportForm(QWidget):
         self._offerOverwrite(entry)
         self._showDimensionality(entry)
         self._offerDestination()
+        self._sayRefusal(entry)
         self._pathWasChanged(self._pathWidget.projectPath())
         self.formatChanged.emit(entry['entry_id'])
 
@@ -896,6 +901,8 @@ class ExportForm(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._offerDestination()
+        if self._tooLong:
+            self._sayRefusal(self.selectedEntry())
         if self.dimensionality():
             self._showSides()
 
@@ -951,6 +958,8 @@ class ExportForm(QWidget):
                 # offered in <project>/FoamMesh/exports/<model>-vN/.
                 from foammesh.core.case import project as projects
                 exports = projects.exports_folder(case)
+                # DP-9248. The home folder was offered without a word.
+                self._tooLong = exports is not None and offered == Path.home()
                 if exports is not None:
                     exports = None if offered == Path.home() else offered
                 # DP-7069. The exports folder is made by the first export;

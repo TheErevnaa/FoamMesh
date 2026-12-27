@@ -52,6 +52,11 @@ UNKNOWN_SURFACE_RULE = ('Only surfaces of the model can be remeshed; the '
                         'model has no surface %s.')
 
 
+#: DP-9310. Said when a result is left out of the model.
+OVER_LIMIT = ('The surface moved more than the deviation limit, so the result '
+              'was not put into the model. Keep both puts it in all the same.')
+
+
 def unknown_surface_rule(tags) -> str:
     """The chip rule for the unknown surface *tags*, or ``''``."""
     tags = sorted({int(t) for t in tags or ()})
@@ -345,9 +350,17 @@ def run(controller, faces, options=None, *, target_edge_length=None,
                                   'replace': bool(replace), 'applied': None,
                                   'report': report}
         report['summary'] = summary(report)
-        if apply:
-            mode = 'replace' if (replace and report['replace']['ok']) \
-                else 'keep'
+        dev = report.get('deviation') or {}
+        mode = 'replace' if (replace and report['replace']['ok']) \
+            else 'keep'
+        if apply and mode == 'keep' and not dev.get('within', True):
+            # DP-9310, DP-9327. A surface that moved more than the limit goes
+            # into the model only when the person asks for it (Keep both).
+            report['held'] = OVER_LIMIT
+            if replace:
+                report['held'] = (report['replace'].get('refusal', '') + ' '
+                                  + OVER_LIMIT).strip()
+        elif apply:
             report['applied'] = apply_run(controller, run_id, mode)
             if replace and mode == 'keep':
                 report['applied']['note'] = report['replace'].get(

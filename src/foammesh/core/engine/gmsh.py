@@ -438,6 +438,8 @@ class GmshMeshingEngine:
     #: solid: detection answers from the solids and accepting types them.
     regions_are_solids = True
     publishes_native_mesh_file = True
+    keeps_wrap_triangles = True
+    empties_nested_zones = False
     in_process_stages = ('publish',)
 
     def __init__(self, *, profile=None, runtime_probe=None):

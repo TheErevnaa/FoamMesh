@@ -158,11 +158,52 @@ def parse_cells(text, ranks: int) -> tuple[int, int, int]:
         raise DecompositionError('each decomposition axis needs at least one part')
     product = math.prod(parsed)
     if product != int(ranks):
-        raise DecompositionError(
-            f'the decomposition {parsed[0]}×{parsed[1]}×{parsed[2]} makes '
-            f'{product} subdomains but the run uses {int(ranks)}; '
-            'the two must be equal')
+        raise DecompositionError('Decomposition cells ' + _wrong_product(
+            parsed, ranks))
     return parsed                                        # type: ignore[return-value]
+
+
+def _wrong_product(parsed, ranks: int) -> str:
+    return (f'{parsed[0]} {parsed[1]} {parsed[2]} makes '
+            f'{math.prod(parsed)} subdomains but the run uses {int(ranks)} '
+            f'{"core" if int(ranks) == 1 else "cores"}. Type three numbers '
+            f'that multiply to {int(ranks)}, or leave the box empty '
+            '(Mesh settings, Advanced)')
+
+
+def cells_clause(text, ranks: int = 0) -> str:
+    """What is wrong with a typed cell split, to follow the field's name;
+    '' when it can be used. *ranks* 0: the core count is not known."""
+    from foammesh.db.configurations_schema import DecompositionCellsType
+    if not DecompositionCellsType.usable(text):
+        return DecompositionCellsType.CLAUSE
+    parsed = tuple(int(item) for item in cell_values(text))
+    if parsed and int(ranks or 0) and math.prod(parsed) != int(ranks):
+        return (f'must multiply to the {int(ranks)} cores of the run; '
+                f'{parsed[0]} {parsed[1]} {parsed[2]} makes '
+                f'{math.prod(parsed)}')
+    return ''
+
+
+def failure_sentence(settings: 'DecompositionSettings', case, cause) -> str:
+    """Why ``decomposePar`` failed, for the person who chose the settings
+    (DP-9149, DP-9278, DP-9422). *cause* is what its log says."""
+    cause = str(cause or '').strip()
+    field = settings.weight_field.strip()
+    if field and 'cannot find file' in cause and f'/0/{field}' in cause:
+        return (f'The cell weight field {field} was not found: there is no '
+                f'file {Path(case) / "0" / field}. Make the file, or clear '
+                'Cell weight field (Mesh settings, Advanced)')
+    chosen = capability(settings.method)
+    if chosen is not None and chosen.library and (
+            f'have the {chosen.name} library' in cause
+            or f'Unknown decomposer {chosen.name}' in cause):
+        from foammesh.core.naming import humanise_option
+        return (f'The OpenFOAM installation has no {humanise_option(chosen.name)}'
+                ', so the case cannot be split with it. Choose another '
+                'Decomposition method (Mesh settings, Advanced)')
+    return ('the case could not be decomposed for parallel meshing'
+            + (f': {cause}' if cause else ''))
 
 
 def parse_names(text) -> tuple[str, ...]:

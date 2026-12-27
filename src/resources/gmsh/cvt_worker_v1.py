@@ -627,12 +627,18 @@ def improve_stitch(points, tris, face, fixed, strip, ref_points, ref_tris,
         norm = math.sqrt(float(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]))
         return n / norm if norm > 0 else n * 0.0
 
+    # DP-9356. Each round works on the triangles below the goal and those
+    # around them, not on every triangle of the region: a goal that the fixed
+    # border puts out of reach grew the region to the whole surface, and every
+    # edge of it was tried again, round after round, for many minutes.
     edge_tris = {}
+    node_tris = [set() for _ in range(len(points))]
 
     def link(t):
         a, b, c = (int(v) for v in tris[t])
         for u, v in ((a, b), (b, c), (c, a)):
             edge_tris.setdefault((min(u, v), max(u, v)), set()).add(t)
+            node_tris[u].add(t)
 
     def unlink(t):
         a, b, c = (int(v) for v in tris[t])
@@ -641,16 +647,44 @@ def improve_stitch(points, tris, face, fixed, strip, ref_points, ref_tris,
             edge_tris[key].discard(t)
             if not edge_tris[key]:
                 del edge_tris[key]
+            node_tris[u].discard(t)
+
+    def active_nodes():
+        """Nodes of the region's bad triangles and ``rings`` around them."""
+        bad = in_region if goal is None else (
+            in_region & (tri_gamma(points, tris) < goal))
+        nodes = set(int(v) for v in np.unique(tris[bad]))
+        front = nodes
+        for _ in range(rings):
+            front = {int(w) for v in front for t in node_tris[v]
+                     for w in tris[t]} - nodes
+            nodes |= front
+        return nodes
+
+    def worst():
+        inside = np.isin(tris, list(region_nodes)).any(axis=1)
+        return float(tri_gamma(points, tris[inside]).min())
 
     for t in range(n_tri):
         link(t)
     flips = moves = 0
+    best, stalled = -1.0, 0
     for _stage in range(max_stages):
         for _round in range(passes):
+            nodes = active_nodes()
+            if not nodes:
+                break
+            active = {t for v in nodes for t in node_tris[v] if in_region[t]}
+            edges = set()
+            for t in active:
+                a, b, c = (int(v) for v in tris[t])
+                edges.update((min(u, v), max(u, v))
+                             for u, v in ((a, b), (b, c), (c, a)))
             changed = 0
             # --- edge flips ---------------------------------------------------
-            for (u, v), pair in sorted(edge_tris.items()):
-                if len(pair) != 2:
+            for u, v in sorted(edges):
+                pair = edge_tris.get((u, v))
+                if pair is None or len(pair) != 2:
                     continue
                 t1, t2 = sorted(pair)
                 if not (in_region[t1] and in_region[t2]) or face[t1] != face[t2]:
@@ -685,12 +719,9 @@ def improve_stitch(points, tris, face, fixed, strip, ref_points, ref_tris,
                 flips += 1
                 changed += 1
             # --- smoothing ----------------------------------------------------
-            star = {}
-            for t in range(n_tri):
-                if in_region[t]:
-                    for v in tris[t]:
-                        star.setdefault(int(v), []).append(t)
-            free = [v for v in sorted(star) if not fixed[v]
+            star = {v: sorted(t for t in node_tris[v] if in_region[t])
+                    for v in nodes}
+            free = [v for v in sorted(star) if star[v] and not fixed[v]
                     and v in region_nodes
                     and len({int(face[t]) for t in star[v]}) == 1
                     and all(len(edge_tris[(min(v, int(w)), max(v, int(w)))]) == 2
@@ -717,12 +748,15 @@ def improve_stitch(points, tris, face, fixed, strip, ref_points, ref_tris,
                         changed += 1
             if not changed:
                 break
-        low = np.flatnonzero(~in_region)
-        inside = np.flatnonzero(
-            in_region | np.isin(tris, list(region_nodes)).any(axis=1))
-        reached = (goal is None
-                   or float(tri_gamma(points, tris[inside]).min()) >= goal)
-        if reached or not len(low):
+        if goal is None or in_region.all():
+            break
+        low = worst()
+        if low >= goal:
+            break
+        # A wider region that does not raise the worst triangle will not.
+        stalled = stalled + 1 if low <= best * 1.01 else 0
+        best = max(best, low)
+        if stalled >= 3:
             break
         region_nodes.update(int(v) for v in np.unique(
             tris[np.isin(tris, list(region_nodes)).any(axis=1)]))
@@ -1345,7 +1379,17 @@ def execute(job_dir: str, gmsh=None) -> dict:
     arrays = {'raw_points': raw_points, 'raw_tris': raw_tris}
     report['replace'] = {'requested': report['mode'] == 'replace',
                          'ok': None, 'checks': [], 'failed': []}
-    if report['mode'] == 'replace':
+    if report['mode'] != 'replace':
+        # DP-9310. The plugin does not hold the edges of an open surface: a
+        # flat end face came back smaller and met its neighbours no more. The
+        # result kept beside the originals is stitched to their border too.
+        try:
+            done = replace_picked(job, raw_points, raw_tris, tol)
+        except CvtRefusal:
+            done = {'ok': False}
+        if done['ok']:
+            _adopt_stitched(report, arrays, done, tol)
+    else:
         done = replace_picked(job, raw_points, raw_tris, tol)
         shell = None
         if 'points' in done:
@@ -1368,13 +1412,7 @@ def execute(job_dir: str, gmsh=None) -> dict:
             'checks': done['checks'], 'failed': done['failed'],
             'volumes': (shell or {}).get('volumes', [])}
         if done['ok']:
-            arrays.update(final_points=done['points'],
-                          final_tris=done['tris'], final_face=done['face'],
-                          final_node_id=done['node_id'])
-            report['after'] = surface_stats(done['points'], done['tris'])
-            report['deviation'] = dict(done['deviation'],
-                                       tolerance=tol,
-                                       within=done['deviation']['max'] <= tol)
+            _adopt_stitched(report, arrays, done, tol)
         else:
             names = ', '.join(c['name'] for c in done['failed'])
             report['replace']['refusal'] = (
@@ -1387,6 +1425,15 @@ def execute(job_dir: str, gmsh=None) -> dict:
               encoding='utf-8') as handle:
         json.dump(_jsonable(report), handle)
     return report
+
+
+def _adopt_stitched(report, arrays, done, tol) -> None:
+    """The stitched surface is the result: its arrays, counts and move."""
+    arrays.update(final_points=done['points'], final_tris=done['tris'],
+                  final_face=done['face'], final_node_id=done['node_id'])
+    report['after'] = surface_stats(done['points'], done['tris'])
+    report['deviation'] = dict(done['deviation'], tolerance=tol,
+                               within=done['deviation']['max'] <= tol)
 
 
 def end_with_the_session() -> None:

@@ -33,6 +33,7 @@ from foammesh.support.utils import (
     on_loop_thread, put_back_retrying, replace_retrying)
 
 from . import mesh_guard
+from . import open_note
 from . import project_file as pf
 from . import sidecar
 from .copying import copy_journal
@@ -438,6 +439,8 @@ class FileSession:
         self.project = project
         #: DP-7472. The file under every name it was opened by, as text.
         self.names = {shares.same_text(project.path)}
+        if not project.reading_only:                        # DP-9139
+            open_note.claim(project.path)
         self._packed = pf.signatures(project.working, project.layout)
         #: DP-7037. The mesh the hand-off in the folder was exported from:
         #: the opened file's mesh, then the mesh of each FoamMesh export.
@@ -919,7 +922,7 @@ class FileSession:
         runs, so no later edit is among them. Whether there was a new mesh to
         pack."""
         self._mesh_is_new = False
-        if self._waits_for_save or (            # DP-8598
+        if self.project.reading_only or self._waits_for_save or (  # DP-8598
                 self._stands_put_back()):       # DP-8255: no new mesh
             self._unsettled = False
             return False
@@ -968,7 +971,7 @@ class FileSession:
     def pack_mesh(self) -> bool:
         """Pack the mesh now if it changed, with the settings and step states
         the case has now; whether it was packed."""
-        if not self._mesh_differs(self._packed):
+        if self.project.reading_only or not self._mesh_differs(self._packed):
             return False
         moment = self._moment_of_mesh()
         try:
@@ -1386,8 +1389,9 @@ class FileSession:
                 f'{destination.name} is already there, so it was not '
                 f'written over.')
         refused = self.refusal()
-        if refused is not None and refused.code == 'file_missing':
-            self.wait_for_pack()                                # DP-8920
+        if refused is not None and refused.code in ('file_missing',
+                                                    'opened_read_only'):
+            self.wait_for_pack()                     # DP-8920, DP-9139
             self.drop_stale_handoff()
             return self.save_beside(destination)
         self.save(include_mesh=True)
@@ -1425,6 +1429,8 @@ class FileSession:
             # A pack that failed never removes the folder: it is the only
             # copy of the unsaved work, offered for recovery next time.
             self.project.close(remove=remove and saved)
+            if not self.project.reading_only:               # DP-9139
+                open_note.release(self.project.path)
             shutil.rmtree(self._moments, ignore_errors=True)
             _forget(self)
         if failed is not None:
@@ -1501,6 +1507,11 @@ def _held_at(key: str) -> FileSession | None:
     return None
 
 
+#: DP-9231. The name of a case being written before its file is there, by
+#: its working folder, which has only the first letters of it.
+_staged: dict[str, str] = {}
+
+
 def case_name(path) -> str:
     """DP-8183. The name of the case at *path*: that of its project file,
     when it has one; its working folder has only the first letters.
@@ -1508,7 +1519,9 @@ def case_name(path) -> str:
     held = session_for(path)
     if held is None and Path(path).name == 'case':
         held = session_for(Path(path).parent)
-    return held.version if held is not None else Path(path).name
+    if held is not None:
+        return held.version
+    return _staged.get(shares.same_text(path), Path(path).name)
 
 
 def file_of(working) -> Path | None:
@@ -1548,8 +1561,32 @@ def next_beside(path) -> Path:
             return beside
 
 
+def _who(held: dict) -> str:
+    since = pf._since(held['since'])
+    return (f"{held['user'] or 'another user'} on {held['computer']}"
+            f"{' ' + since if since else ''}")
+
+
+def open_elsewhere(path, work_root=None) -> pf.ProjectFileError | None:
+    """DP-9139. Who else has the project file *path* open, as the refusal an
+    open is answered with; None when nobody does, and when it is this
+    Windows user on this PC, which :func:`project_file.open_project`
+    refuses itself."""
+    if session_of_file(path) is not None \
+            or pf.lock_owner(path, chosen_work_root(work_root)) is not None:
+        return None
+    held = open_note.holder(path)
+    if held is None:
+        return None
+    return pf.ProjectFileError('open_elsewhere', (
+        f'{Path(path).name} is open in FoamMesh by {_who(held)}. Two that '
+        f'save into one file lose each other\'s work.'), path=str(path),
+        **held, can_take_over=not held['same_computer'])
+
+
 def open_file(path, *, work_root=None, leftover: str = pf.LEFTOVER_REFUSE,
-              working=None) -> FileSession:
+              working=None, read_only: bool = False,
+              take_over: bool = False) -> FileSession:
     """Open the project file *path* into its working folder (or answer the
     session already open on it in this process). Refusals are
     ``ProjectFileError`` with the reason: ``already_open`` (another
@@ -1560,8 +1597,20 @@ def open_file(path, *, work_root=None, leftover: str = pf.LEFTOVER_REFUSE,
     if held is not None and held.project.is_open:
         held.names.add(shares.same_text(path))
         return held
+    # DP-9139. Asked before the file is unpacked.
+    other = open_elsewhere(path, work_root)
+    if other is not None and not read_only and not (
+            take_over and other.details['can_take_over']):
+        raise other
     project = pf.open_project(path, work_root=chosen_work_root(work_root),
                               leftover=leftover, working=working)
+    if read_only:
+        whose = ('' if other is None else
+                 f', because {_who(other.details)} has it open')
+        project.reading_only = (
+            f'{project.path.name} was opened for reading only{whose}. Nothing '
+            f'was saved into it. Use File\u00a0\u2192\u00a0Save case as to '
+            f'keep your changes in a file of their own.')
     try:
         # DP-7757. Before what the file holds is looked at: a case written
         # without the window is not a changed one for being completed.
@@ -1591,6 +1640,7 @@ def staging_folder(destination, *, work_root=None) -> Path:
             folder.parent.mkdir(parents=True, exist_ok=True)
         except OSError as error:
             raise pf.no_working_folder(folder.parent, error) from error
+    _staged[shares.same_text(folder)] = Path(destination).stem
     return folder
 
 

@@ -389,11 +389,13 @@ async def _write(session, command) -> OperationResult:
     qualification = authorize_export(
         session, command, 'native', {'stale': True} if changed_here else None)
     controller = _controller(session)
-    from foammesh.core.import_export.fluent_zones import region_kinds
+    from foammesh.core.import_export.fluent_zones import (
+        boundary_purposes, region_kinds)
     exporter = MeshExporter(
         lambda: controller.session,
         overrides=lambda: _effective_options(session),   # DP-6546
         kinds=region_kinds(session.state.db),            # DP-7845
+        purposes=boundary_purposes(session.state.db),    # DP-9078
         section=_gmsh_section(session.state.db).get('dimensionality'),
         doubt=getattr(controller, 'surface_doubt', None))
     if rm.loaded(controller) or rm.edited(controller):

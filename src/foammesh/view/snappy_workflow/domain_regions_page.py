@@ -43,6 +43,7 @@ from foammesh.view.region.seed_feedback import (
 from foammesh.view.theming.metrics import MARGIN_TIGHT
 from foammesh.view.theming.patch_palette import region_zone_colours
 from foammesh.view.theming.status_colors import set_status
+from foammesh.view.widgets.name_column import fit_name_column
 from foammesh.view.workflow_controls.child_controls import ChildControlPanel
 from foammesh.view.workflow_controls.field_widgets import _is_length
 
@@ -253,6 +254,55 @@ class RegionSeedPanel(ChildControlPanel):
     #: is in the cell's tooltip.
     POINT_KEYS = ('point.x', 'point.y', 'point.z')
     POINT_DIGITS = 6
+
+    def _fit_headings(self) -> None:
+        self._unstackPoint()
+        super()._fit_headings()
+        self._stackPoint()
+
+    def _pointColumns(self) -> list:
+        return [column for column, key in enumerate(self._columns)
+                if key in self.POINT_KEYS]
+
+    def _unstackPoint(self) -> None:
+        points = self._pointColumns()
+        if not points or not self.table.isColumnHidden(points[-1]):
+            return
+        first = points[0]
+        self.table.horizontalHeaderItem(first).setText(
+            self._heading(self._columns[first]))
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, first)
+            if item is not None:
+                item.setText(item.text().split('\n')[0])
+            self.table.setRowHeight(
+                row, self.table.verticalHeader().defaultSectionSize())
+        for column in points[1:]:
+            self.table.setColumnHidden(column, False)
+
+    def _stackPoint(self) -> None:
+        """DP-9368. Three coordinates beside each other scrolled sideways at
+        1280 x 720: where they do not fit, they stand under each other."""
+        points, table = self._pointColumns(), self.table
+        if len(points) < 2 or not table.rowCount():
+            return
+        wrap = table.horizontalHeader().wrapping()
+        if sum(self._column_need(column, wrap) for column
+               in range(len(self._columns))) <= table.viewport().width():
+            return
+        first = points[0]
+        for row in range(table.rowCount()):
+            items = [table.item(row, column) for column in points]
+            if None in items:
+                return
+            items[0].setText('\n'.join(item.text() for item in items))
+        table.horizontalHeaderItem(first).setText(
+            'X, Y, Z (%s)' % display_unit.current())
+        for column in points[1:]:
+            table.setColumnHidden(column, True)
+        fit_name_column(table, self._stretch)
+        table.resizeRowsToContents()
+        self._fit_table_height()
 
     def _cell_text(self, key: str, value) -> tuple[str, str]:
         shown = _point_cell_text(self, key, value)
@@ -1804,7 +1854,9 @@ class RegionSeedPanel(ChildControlPanel):
         if box is not None and not self._inBox(point, box):
             return self.tr('Invalid point — outside bounding box.')
         if seed.get('space') is not None:
-            if seed.get('outside'):
+            # DP-9399. With an outer domain the space round the bodies is
+            # the one to mesh.
+            if seed.get('outside') and not self._hasOuterDomain():
                 return self.tr(SEED_MESSAGES['outside'])
             return ''
         if not known:
@@ -1932,6 +1984,10 @@ class ExcludePointPanel(ChildControlPanel):
                        'out. Move the point inside the background box.'),
         'at_seed': ('On a region seed — the seed wins, so this space cannot '
                     'be left out.'),
+        # DP-9281. The run refuses a space holding a seed; say it now.
+        'holds_seed': ('This space already holds the seed of region {name}, '
+                       'so it cannot be left out. Move the point, or delete '
+                       'that region.'),
         'space': 'In {name} — this space is to be left out.',
         'outside_space': ('In the space outside the surfaces — this space '
                           'is to be left out.'),
@@ -1947,6 +2003,7 @@ class ExcludePointPanel(ChildControlPanel):
     }
     VERDICT_STATUSES = {
         'off_domain': 'error', 'at_seed': 'error', 'space': 'success',
+        'holds_seed': 'error',
         'outside_space': 'success', 'inside': 'success',
         'outside': 'success', 'on_surface': 'error', 'unknown': 'warning',
         'working': 'info',
@@ -2271,6 +2328,10 @@ class ExcludePointPanel(ChildControlPanel):
             verdict = 'at_seed'
         else:
             verdict, name = self._spaceVerdict(point)
+            if verdict in ('space', 'outside_space', 'inside'):
+                held = self._seedSharingSpace(point)
+                if held:
+                    verdict, name = 'holds_seed', held
         self._verdict = verdict
         text = self.tr(self.VERDICTS[verdict]).format(name=name)
         self.pointFeedback.setText(display_unit.in_text(text))
@@ -2303,14 +2364,36 @@ class ExcludePointPanel(ChildControlPanel):
             verdict = 'unknown'
         return verdict, ''
 
+    def _seedSharingSpace(self, point) -> str:
+        """The region whose seed lies in the labelled space of *point*, or
+        ''. Only where the spaces have been labelled (DP-9281)."""
+        volumes = getattr(_geometryManager(), '_regionVolumes', None)
+        try:
+            space = volumes.spaceAt(point) if volumes is not None else None
+            label = getattr(space, 'label', 0)
+            if not label:
+                return ''
+            for row in self._seeds():
+                name, seed = row[0], row[-1]
+                found = volumes.spaceAt(tuple(float(v) for v in seed))
+                if getattr(found, 'label', 0) == label:
+                    return str(name)
+        except Exception:  # noqa: BLE001 - no field yet
+            return ''
+        return ''
+
     def pointVerdict(self) -> str:
         """The verdict the line under the point last gave, or ``''``."""
         return self._verdict or ''
 
     def pointProblem(self) -> str:
         """The rule that keeps OK grey, or ``''`` (DP-6634)."""
-        if self.judgePoint() == 'off_domain':
+        verdict = self.judgePoint()
+        if verdict == 'off_domain':
             return self.tr(self.OFF_DOMAIN_RULE)
+        # DP-9108. A point the line calls unusable is not stored.
+        if verdict in ('on_surface', 'holds_seed'):
+            return self.pointFeedback.text()
         return ''
 
     def _run_editor(self, dialog, accepted) -> None:
@@ -2327,6 +2410,7 @@ class ExcludePointPanel(ChildControlPanel):
                     editor.valueChanged.connect(self._placePoint)
                     self._watched.append(editor)
             self._listen(True)
+            self._labelSpaces(True)
             self._placePoint()
             if self.width() >= self.DOCK_MIN_WIDTH:
                 dialog.showDocked(self._dock)
@@ -2362,6 +2446,7 @@ class ExcludePointPanel(ChildControlPanel):
                 pass
         self._watched = []
         self._listen(False)
+        self._labelSpaces(False)
         self._unlinkGizmo()
         preview = getattr(_geometryManager(), 'previewExclude', None)
         if preview is not None:
@@ -2411,6 +2496,23 @@ class ExcludePointPanel(ChildControlPanel):
                 changed.disconnect(self._placePoint)
         except (AttributeError, RuntimeError, TypeError):
             pass
+
+    def _labelSpaces(self, on: bool) -> None:
+        """DP-9281. A point in a seed's space can only be refused once the
+        spaces are labelled, so the open form asks for them."""
+        manager = _geometryManager()
+        try:
+            if not on:
+                end = getattr(manager, 'endRegionVolumes', None)
+                if end is not None:
+                    end()
+                return
+            begin = getattr(manager, 'beginRegionVolumes', None)
+            box = self._bounds() if self._bounds is not None else None
+            if begin is not None and box is not None:
+                begin(None, box)
+        except Exception:  # noqa: BLE001 - no case, no box: the run still says
+            return
 
     def _placePoint(self, *_args) -> None:
         # DP-6634: judged as it is typed, before the handle moves.
@@ -2814,7 +2916,8 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
                 'No inter-region interface is configured, and these regions '
                 'may share a boundary that nothing couples. On the Geometry '
                 'step, double-click a shared wall and choose Region interface '
-                '(Pairing Automatic) to couple them.')
+                '(Pairing Automatic) to couple them. A wall that is one sheet '
+                'cannot be paired: import the two spaces as solids that touch.')
         return self.tr(
             'Only one region point is configured while an inter-region '
             'interface is configured on the Geometry step.')
@@ -2951,12 +3054,17 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
 
     def _measureSharedWalls(self, store, key, bodies=None) -> None:
         """Worker: the interfaces `split_interfaces` would cut."""
-        from foammesh.core.facade.region_answers import shared_walls
+        from foammesh.core.facade.region_answers import (
+            shared_surfaces, shared_walls)
 
         try:
             names = shared_walls(store, bodies)                  # DP-8091
         except Exception:  # noqa: BLE001 - what cannot be cut offers nothing
             names = []
+        try:
+            self._sharedSurfaces = shared_surfaces(store) if names else {}
+        except Exception:  # noqa: BLE001 - the walls are still counted
+            self._sharedSurfaces = {}
         try:
             self._sharedWallsFound.emit(key, names)
         except RuntimeError:      # the page went while the walls were read
@@ -2975,16 +3083,30 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
         names = list(names or ())
         if names and self._interfaceCount() > 0:
             names = []          # already split: the interfaces couple them
+        shown = names
+        surfaces = getattr(self, '_sharedSurfaces', None) or {}
+        if names and surfaces:
+            from foammesh.core.facade.region_answers import uncoupled_surfaces
+            try:
+                geometry = configuration_view(self._client).data().get(
+                    'geometry')
+            except Exception:  # noqa: BLE001 - no case, or a stand-in
+                geometry = None
+            left = uncoupled_surfaces(geometry, surfaces)
+            if not left:
+                names = []      # DP-9093: each has a role that couples it
+            shown = list(dict.fromkeys(left.values()))
         if names:
             self.splitPromptText.setText(self.tr(
                 'The imported bodies share {0}: {1}. Seeded as they are, '
                 'each region is meshed on its own and nothing couples them '
-                'across those walls. On the Geometry step, double-click a '
-                'shared wall and choose Region interface (Pairing Automatic) '
-                'to couple the two regions. Nothing is paired until you '
-                'do.').format(
-                    count_text(len(names), 'wall'), names_text(names)))
-            self.splitPromptText.setToolTip(names_tip(names))
+                'across those walls. On the Geometry step (press Unlock if '
+                'it is locked; that deletes the mesh), double-click one of '
+                'these surfaces and choose Region interface '
+                '(Pairing Automatic) to couple the two regions. Nothing is paired '
+                'until you do.').format(
+                    count_text(len(names), 'wall'), names_text(shown)))
+            self.splitPromptText.setToolTip(names_tip(shown))
         prompt.setVisible(bool(names))
         self._sayInterface()
 

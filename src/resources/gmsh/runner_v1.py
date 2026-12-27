@@ -75,7 +75,7 @@ try:
     import sizefield_consumer_v1
     import gmsh_startup_v1
     import mesh_unit_v1
-    from stages import bent_cells, empty_faces, made_again, untangle
+    from stages import advice, bent_cells, empty_faces, made_again, untangle
     from stages import (
         StageRun, InvalidSurfaceMesh, Ledger, LayerCollision, LayerFold,
         LayerLanding, LayerPlanRefusal, LayerTip, MeshFailure,
@@ -87,6 +87,7 @@ try:
     from stages.pockets import DOING
     from stages.threads import (
         ON_DELAUNAY, SharedQuads, forget_errors, mesh, note_algorithm,
+        split_about_centres,
         note_compound, note_cut, note_recombine)
     from round_patches import (
         classify as classify_round, first_number, keep_borders,
@@ -115,7 +116,7 @@ except ImportError:  # pragma: no cover - exercised only by the module loader
     import sizefield_consumer_v1
     import gmsh_startup_v1
     import mesh_unit_v1
-    from stages import bent_cells, empty_faces, made_again, untangle
+    from stages import advice, bent_cells, empty_faces, made_again, untangle
     from stages import (
         StageRun, InvalidSurfaceMesh, Ledger, LayerCollision, LayerFold,
         LayerLanding, LayerPlanRefusal, LayerTip, MeshFailure,
@@ -127,6 +128,7 @@ except ImportError:  # pragma: no cover - exercised only by the module loader
     from stages.pockets import DOING
     from stages.threads import (
         ON_DELAUNAY, SharedQuads, forget_errors, mesh, note_algorithm,
+        split_about_centres,
         note_compound, note_cut, note_recombine)
     from round_patches import (
         classify as classify_round, first_number, keep_borders,
@@ -579,16 +581,6 @@ def _minus(first, second):
     return (first[0] - second[0], first[1] - second[1], first[2] - second[2])
 
 
-def _share_a_corner(one, other, tolerance=1e-12):
-    """True when two faces meet at a corner, which is not a crossing."""
-    for first in one:
-        for second in other:
-            if all(abs(first[axis] - second[axis]) <= tolerance
-                   for axis in range(3)):
-                return True
-    return False
-
-
 def _segment_hits_face(start, finish, face):
     """Moller-Trumbore, with both ends and all three edges held open.
 
@@ -614,6 +606,40 @@ def _segment_hits_face(start, finish, face):
         return False
     depth = _dot(edge_two, across) * inverse
     return 1e-9 < depth < 1.0 - 1e-9
+
+
+def near_faces(faces, grid):
+    """The pairs of *faces* in one cell of *grid* whose boxes meet, each once,
+    without the neighbours: faces that share a corner do not cross.
+
+    DP-9401. MEASURED on a wrapped propeller in a far field: a cell of the
+    grid, a 96th of the far field, held hundreds of faces of the propeller,
+    and to look at every pair of them took over two minutes in silence. Two
+    faces can only cross where their boxes meet.
+    """
+    import numpy as np
+    corners = np.asarray([face[:3] for face in faces], float)
+    low, high = corners.min(axis=1), corners.max(axis=1)
+    slack = 1e-9 * float((high.max(axis=0) - low.min(axis=0)).max())
+    high = high + slack
+    found = [np.zeros((0, 2), int)]
+    for members in grid.values():
+        here = np.asarray(members)
+        for start in range(0, len(here), 500):
+            rows = here[start:start + 500]
+            meet = np.ones((len(rows), len(here)), bool)
+            for axis in range(3):
+                meet &= low[rows, None, axis] <= high[here, axis]
+                meet &= low[here, axis] <= high[rows, None, axis]
+            row, column = np.nonzero(meet)
+            later = column > start + row
+            one, other = rows[row[later]], here[column[later]]
+            shared = (np.abs(corners[one][:, :, None]
+                             - corners[other][:, None]) <= 1e-12).all(axis=3)
+            apart = ~shared.any(axis=(1, 2))
+            found.append(np.column_stack([one[apart], other[apart]]))
+    return [tuple(pair) for pair in
+            np.unique(np.concatenate(found), axis=0).tolist()]
 
 
 def _faces_cross(one, other):
@@ -1209,8 +1235,10 @@ def time_limit_document(run, dimension, elapsed, limit) -> dict:
               or 'a retry the runner made')
     attempts = RUN_STATE.get('attempts') or []
     first = getattr(attempts[0], 'outcome', '') if attempts else ''
+    # DP-9401. The layers are grown before the first pass.
+    doing = getattr(run, 'growing', '') or f'meshing {dimension}D'
     detail = (
-        f'A retry was still meshing {dimension}D after '
+        f'A retry was still {doing} after '
         f'{elapsed:,.0f} s, past the {limit:g} s a retry may take, so the '
         f'runner stopped it and the session stays usable. The retry: '
         f'{reason}.')
@@ -2140,13 +2168,7 @@ class GmshRun(StageRun):
             attempts.append(
                 f'{self._classification_words(candidate, reparametrize)} '
                 f'— {detail}')
-        raise MeshFailure(
-            'this triangulation cannot be classified into patches Gmsh can '
-            'mesh. Every setting was tried:\n  '
-            + '\n  '.join(attempts)
-            + '\nThe surfaces are too tangled at this tessellation to '
-              're-mesh. Re-export the geometry as CAD (STEP/IGES/BREP), or '
-              'export the surfaces again at a finer, cleaner tessellation.')
+        raise MeshFailure(unclassifiable(attempts))
 
     def known_classification(self, healing):
         """The settings the run before this one, on the same surface, found
@@ -2607,6 +2629,7 @@ class GmshRun(StageRun):
             f'{count_text(len(topology.volumes), "volume")}, '
             f'{count_text(voids, "void")}',
             {'shells': topology.to_list()})
+        self.warnings.extend(inside_note(self.job, len(topology.shells)))
 
     def _attribute_volumes(self, topology, sources) -> dict:
         """Register ``<source_id>:volume:<n>`` for the volumes a file bounds.
@@ -3348,6 +3371,14 @@ class GmshRun(StageRun):
                     f'gmsh/sizeField/clamp/{option}', limit, limit,
                     note=f'{option} {limit:g} m clamps the automatic field, '
                          f'which reaches {bound:g} m')
+        # DP-9293. A largest size under all of the field leaves nothing of it.
+        ceiling = self.gmsh.option.getNumber('Mesh.MeshSizeMax')
+        if 0 < ceiling < built['sizeMin']:
+            self.warnings.append(
+                f'the largest element size, {ceiling:g} m, is below every '
+                f'size of the automatic size field ({built["sizeMin"]:g} to '
+                f'{built["sizeMax"]:g} m): the field has no effect. Raise the '
+                'target size on Sizing')
         self.background_fields.append(built['field'])
         self.ledger.record(
             'gmsh/sizeField/useAsBackground', True, True,
@@ -3604,16 +3635,9 @@ class GmshRun(StageRun):
     def _crossing_verdict(self, facets, grid, error):
         """Turn the crossing pairs found into a refusal that names them."""
         pairs = set()
-        for members in grid.values():
-            for first in range(len(members)):
-                for second in range(first + 1, len(members)):
-                    one, other = members[first], members[second]
-                    if (one, other) in pairs:
-                        continue
-                    if _share_a_corner(facets[one][1], facets[other][1]):
-                        continue
-                    if _faces_cross(facets[one][1], facets[other][1]):
-                        pairs.add((one, other))
+        for one, other in near_faces([face for _tag, face in facets], grid):
+            if _faces_cross(facets[one][1], facets[other][1]):
+                pairs.add((one, other))
         if not pairs:
             return None
         tally: dict = {}
@@ -5263,7 +5287,7 @@ class GmshRun(StageRun):
     HEARTBEAT_SECONDS = 30.0
 
     @contextlib.contextmanager
-    def meshing_heartbeat(self, dimension):
+    def meshing_heartbeat(self, dimension, doing=''):
         """Say the mesher is still there, and let it say where it has got to.
 
         DP-446. `naca0012/gmsh/refined` and `sphere/gmsh/refined` both ran
@@ -5290,7 +5314,11 @@ class GmshRun(StageRun):
         is set from this thread before the mesher starts and restored after
         it ends, and the beat itself only reads a clock and reports. The
         reporter takes a lock for the same reason.
+
+        DP-9401. *doing* names other work before the passes, which takes
+        minutes on thousands of surfaces and writes no line of its own.
         """
+        self.growing = doing
         stop = threading.Event()
         started = time.perf_counter()
         beats = [0]
@@ -5298,6 +5326,8 @@ class GmshRun(StageRun):
         # runner reports the stop and leaves, and the app's session is left
         # alone (the runner is its own process).
         limit = retry_time_limit(getattr(self, 'job', None))
+        # DP-9401. What came before this pass is time of the retry too.
+        since = getattr(self, 'retry_since', None) or started
 
         def wait_for_next():
             if not limit:
@@ -5305,10 +5335,10 @@ class GmshRun(StageRun):
             due = started + (beats[0] + 1) * self.HEARTBEAT_SECONDS
             while True:
                 now = time.perf_counter()
-                if now - started > limit:
-                    stop_at_time_limit(self, dimension, now - started, limit)
+                if now - since > limit:
+                    stop_at_time_limit(self, dimension, now - since, limit)
                     return True
-                step = min(due, started + limit) - now
+                step = min(due, since + limit) - now
                 if step <= 0:
                     return False
                 if stop.wait(min(step, 1.0)):
@@ -5323,7 +5353,8 @@ class GmshRun(StageRun):
                 # rather than progress, which is the thing this row is about.
                 self.reporter.emit(
                     'progress', 'mesh', 0.35,
-                    f'still meshing {dimension}D, {elapsed:,.0f}s elapsed'
+                    f'still {doing or f"meshing {dimension}D"}, '
+                    f'{elapsed:,.0f}s elapsed'
                     + (f': {DOING[0]}' if DOING[0] else ''),    # DP-8531
                     details={'heartbeat': beats[0],
                              'elapsedSeconds': round(elapsed, 1)})
@@ -5348,7 +5379,9 @@ class GmshRun(StageRun):
                     self.gmsh.option.setNumber('General.Terminal', terminal)
                 except Exception:                            # noqa: BLE001
                     pass
-            self.statistics.setdefault('heartbeat', {})['mesh'] = {
+            self.growing = ''
+            self.statistics.setdefault('heartbeat', {})[
+                'layers' if doing else 'mesh'] = {
                 'beats': beats[0],
                 'everySeconds': self.HEARTBEAT_SECONDS,
                 'seconds': round(time.perf_counter() - started, 1),
@@ -5630,6 +5663,16 @@ class GmshRun(StageRun):
         # passes and has what the volume pass logs reported.
         guard = bool(dimension > 2 and not self.kept_tessellation
                      and a_remesh_of_imported_facets(self.job))
+        # DP-9105. The Netgen passes below would undo a barycentric split:
+        # it is made after them.
+        centres = bool(
+            dimension > 2 and int(quality.get('netgenPasses', 0) or 0)
+            and bool(quality.get('optimize', True))
+            and not self.embeds_role_sheets()
+            and gmsh.option.getNumber('Mesh.SubdivisionAlgorithm')
+            == BARYCENTRIC_SUBDIVISION)
+        if centres:
+            gmsh.option.setNumber('Mesh.SubdivisionAlgorithm', 0)
         try:
           # DP-446. Everything the mesher does is inside this block, which is
           # exactly the span that used to be silent.
@@ -5687,8 +5730,9 @@ class GmshRun(StageRun):
             crossing = self.read_surface_crossings(error)
             if crossing is not None:
                 raise crossing from error
-            raise MeshFailure(
-                f'Gmsh could not mesh the {subject}: {error}') from error
+            raise MeshFailure(advice.with_advice(
+                f'Gmsh could not mesh the {subject}: {error}',
+                self.intent, str(error))) from error
         passes = int(quality.get('netgenPasses', 0) or 0)
         if passes and self.embeds_role_sheets():
             # Plan 49 SR5. The same segfault as `Mesh.OptimizeNetgen`.
@@ -5715,11 +5759,15 @@ class GmshRun(StageRun):
                 'progress', 'optimize', 0.6 + 0.1 * index / max(passes, 1),
                 f'optimising, pass {index + 1} of {passes}')
             gmsh.model.mesh.optimize('Netgen')
+        if centres:
+            split_about_centres(gmsh)
         # DP-76. After the optimiser, because the optimiser is the last thing
         # that can rescue a cell, and before the order is raised, because a
         # curved cell is measured against a different quality altogether.
         if fit:
             self.measure_layer_landing()
+        if dimension >= 3:
+            self.mend_poor_cells()                          # DP-9210
         self.raise_element_order()
         elapsed = time.perf_counter() - started
 
@@ -5729,6 +5777,10 @@ class GmshRun(StageRun):
         types, tags, _nodes = gmsh.model.mesh.getElements(dimension)
         census, all_tags = self.element_census(types, tags)
         if not len(all_tags):
+            said = advice.advice(self.intent)                   # DP-9405
+            if said and dimension >= 3:
+                raise MeshFailure(
+                    f'meshing finished with no volume elements. {said}')
             raise MeshFailure(
                 'meshing finished with no volume elements; the geometry may '
                 'have imported as surfaces only'
@@ -5794,6 +5846,26 @@ class GmshRun(StageRun):
             f'{len(all_tags)} cells in {elapsed:.2f}s',
             {'cells': len(all_tags),
              'minQuality': round(primary_block['minimum'], 6)})
+
+    def mend_poor_cells(self) -> str:
+        """DP-9210. A few flat cells must not make the whole mesh Poor: they
+        are repaired where the mesh is measurably better for it, and the
+        person reads what was done. Any other mesh is left alone."""
+        from stages import poor_cells
+        if not poor_cells.wanted(self.intent):
+            return ''
+        done = poor_cells.repair(self.gmsh)
+        if not done:
+            self.statistics.pop('mendedCells', None)
+            return ''
+        note = done.pop('note')
+        self.statistics['mendedCells'] = done
+        if done['layerColumns'] and self.statistics.get('layers'):
+            self.statistics['layers']['columnsRefitted'] = {
+                'columns': done['layerColumns'],
+                'leastHeightFactor': done['thinnestLayer']}
+        self.warnings.append(note)
+        return note
 
     def element_census(self, types, tags):
         """``({type name: count}, every tag as one array)``.
@@ -6161,6 +6233,10 @@ class GmshRun(StageRun):
                            if name == ALGORITHM_NAMES[6] and (
                                self.frontal_for is None
                                or int(tag) in self.frontal_for)}
+            if requested == 2:
+                # DP-9404. Automatic is Gmsh choosing between these two.
+                chosen |= {tag for tag, name in meshed.items()
+                           if name in ('MeshAdapt', 'Delaunay')}
             record['switched'] = sorted(
                 tag for tag, name in meshed.items()
                 if name != wanted and tag not in chosen)
@@ -7786,6 +7862,7 @@ class GmshRun(StageRun):
 
     def execute(self) -> dict:
         self.reporter.emit('started', 'gmsh', 0.0, 'starting Gmsh')
+        self.retry_since = time.perf_counter()
         # DP-6321. Read before a hook can rewrite the job's paths.
         self.import_key = import_key(self.job)
         self.entered_at = 'import'
@@ -7823,7 +7900,9 @@ class GmshRun(StageRun):
             # extrusion below destroys the adjacency that identifies it.
             self.record_boundary_surfaces()
             self.keep_reference()
-            self.apply_boundary_layers()
+            with self.meshing_heartbeat(self.generate_dimension,
+                                        'growing the boundary layers'):
+                self.apply_boundary_layers()
             # DP-7105, DP-8133. The layer took the volumes and some patches
             # apart: what was set on them by number goes to what they are now.
             self.carry_over_layers()
@@ -8330,6 +8409,7 @@ class LayerFitLadder:
         # here for the caller to act on rather than being spent on another
         # thinner layer.
         refusal.surface_crossing = self.crossing
+        refusal.layer_fit_refusal = True            # DP-9246
         return refusal
 
 
@@ -8522,6 +8602,22 @@ def round_patches_job(job, accepted, rounded=True):
     return document
 
 
+#: DP-9371. So many invalid surface elements have not been cured by the
+#: retries, which take a quarter of an hour and more.
+MANY_INVALID = 1000
+
+
+def long_retry_note(error) -> str:
+    """DP-9371, DP-9378: said before the retries, not after them."""
+    total = sum((getattr(error, 'surfaces', None) or {}).values())
+    if total < MANY_INVALID:
+        return ''
+    return (f'{total:,} elements of the surface mesh are inverted. Trying '
+            'other patches can take 15 minutes or more and may give no mesh. '
+            'You can Cancel and mesh this surface with snappyHexMesh, which '
+            'takes the triangles as they are, or repair the geometry first.')
+
+
 def execute_with_round_patches(job, reporter, attempts, error):
     """Mesh the imported surface again in patches cut by planes, or ``None``.
 
@@ -8541,6 +8637,9 @@ def execute_with_round_patches(job, reporter, attempts, error):
                   + names_text(error.patches or ('a patch',))
                   + (' has long thin triangles' if accepted >= 0
                      else ' came out invalid'))
+    note = long_retry_note(error)
+    if note:
+        reporter.emit('progress', 'mesh', 0.3, note)
     try:
         return execute_with_layer_fit(
             mark_retry(round_patches_job(job, accepted),
@@ -8897,7 +8996,8 @@ def execute_without_a_layer_that_will_not_land(job, reporter, attempts=None):
     """
     attempts = [] if attempts is None else attempts
     try:
-        return execute_with_another_surface_algorithm(job, reporter, attempts)
+        document = execute_with_another_surface_algorithm(job, reporter,
+                                                          attempts)
     except LayerLanding as landing:
         # Plan 50 IP7 (DP-6252). Which patches went without, read from the
         # run that tried before the layerless one replaces it.
@@ -8935,6 +9035,203 @@ def execute_without_a_layer_that_will_not_land(job, reporter, attempts=None):
         }
         document.setdefault('warnings', []).insert(0, landing_note(landing))
         return document
+    except Exception as error:
+        if not refused_for_its_layers(job, error):
+            raise
+        return meshed_without_refused_layers(job, error, reporter, attempts)
+    layers = (job.get('intent') or {}).get('layers') or {}
+    count = inverted_elements(document)
+    if not (count and layers.get('enabled')
+            and layers.get('cumulativeHeights')):
+        return document
+    # DP-9264. A mesh with elements inside out is refused when it is read:
+    # without the layers it may be whole.
+    wanted = requested_layer_patches(job, attempts[-1] if attempts else None)
+    try:
+        plain = execute_with_surface_fallback(
+            mark_retry(layerless_job(job),
+                       'the mesh with layers has elements inside out'),
+            reporter, attempts)
+    except Exception:                                        # noqa: BLE001
+        return document
+    if inverted_elements(plain):
+        return document
+    return record_layers_left_out(
+        job, plain, wanted,
+        f'The boundary layers asked for ({stack_words(layers)}) do not fit '
+        f'this geometry and were left out: {count} elements were inside out '
+        f'with them. The mesh has no boundary layer.')
+
+
+#: DP-9246. The share of the stack tried once more before the layers are
+#: left out, and the runs that attempt needs left under the cap.
+THINNER_LAYERS = 0.25
+THINNER_ROOM = 6
+
+
+def refused_for_its_layers(job, error) -> bool:
+    """DP-9246. Whether the run of *job* ended on its boundary layers.
+
+    A plan that cannot be made counts only where every eligible wall was
+    asked for: walls a person named keep the refusal that says what to name.
+    """
+    layers = (job.get('intent') or {}).get('layers') or {}
+    if not layers.get('enabled') or not layers.get('cumulativeHeights'):
+        return False
+    if isinstance(error, LayerPlanRefusal):
+        return layers.get('patchMode') == 'all_eligible_walls'
+    if isinstance(error, (LayerCollision, LayerFold, LayerTip,
+                          SurfaceCrossing)):
+        return True
+    return (getattr(error, 'layer_fit_refusal', False)
+            or folded_like_a_layer(error)
+            or 'could not find extruded vertex' in str(error).lower())
+
+
+def stack_words(layers) -> str:
+    """``3 layers, first 0.001 m, 0.004 m in all``."""
+    stack = layers.get('cumulativeHeights') or ()
+    count = int(layers.get('layerCount') or len(stack))
+    total = abs(float(layers.get('totalThickness') or stack[-1]))
+    return (f'{count} {"layer" if count == 1 else "layers"}, first '
+            f'{abs(float(stack[0])):.6g} m, {total:.6g} m in all')
+
+
+def meshed_without_refused_layers(job, error, reporter, attempts):
+    """DP-9246. Thinner layers where they met, else the mesh without them.
+
+    Raises *error* when neither gives a mesh: the layers were then not what
+    stood in the way, or not alone.
+    """
+    layers = job['intent']['layers']
+    wanted = requested_layer_patches(job, attempts[-1] if attempts else None)
+    asked = stack_words(layers)
+    if (isinstance(error, LayerCollision)
+            or getattr(error, 'layer_fit_refusal', False)) \
+            and len(attempts) <= RUN_ATTEMPT_CAP - THINNER_ROOM:
+        stack = layers['cumulativeHeights']
+        thinner = THINNER_LAYERS
+        reporter.emit('progress', 'mesh', 0.3,
+                      'the boundary layers did not fit: trying them thinner')
+        try:
+            document = execute_with_surface_fallback(
+                mark_retry(refitted_job(job, thinner),
+                           'the boundary layers did not fit, so they are '
+                           'tried thinner'), reporter, attempts)
+        except Exception:                                    # noqa: BLE001
+            pass
+        else:
+            if not inverted_elements(document):
+                record_layer_refit(
+                    document, abs(float(stack[-1])), abs(float(stack[0])),
+                    thinner,
+                    f'the boundary layers asked for ({asked}) do not fit '
+                    f'this geometry. They were regrown at {thinner:.0%} of '
+                    f'that thickness.')
+                return document
+    document = meshed_without_refused_walls(job, error, wanted, asked,
+                                            reporter, attempts)
+    if document is not None:
+        return document
+    reporter.emit('progress', 'mesh', 0.3,
+                  'meshing without the boundary layers, which do not fit '
+                  'this geometry')
+    try:
+        document = execute_with_surface_fallback(
+            mark_retry(layerless_job(job),
+                       'the boundary layers do not fit this geometry, so the '
+                       'job is meshed without them'), reporter, attempts)
+    except Exception:                                        # noqa: BLE001
+        raise error
+    note = (f'The boundary layers asked for ({asked}) do not fit this '
+            f'geometry and were left out: the mesh has no boundary layer.')
+    if isinstance(error, LayerPlanRefusal):
+        note += f' Why: {error}'
+    else:
+        note += (' Layers may fit on some walls only: choose those walls on '
+                 'the Layers page.')
+    return record_layers_left_out(job, document, wanted, note)
+
+
+def unclassifiable(attempts) -> str:
+    """DP-9343: what to do first, then what was tried."""
+    return (
+        'this triangulation cannot be classified into patches Gmsh can mesh: '
+        'its surfaces are too tangled to re-mesh. Mesh it with snappyHexMesh, '
+        'which takes the triangles as they are, or export the geometry again '
+        'as CAD (STEP/IGES/BREP) or with a finer, cleaner tessellation.\n'
+        'Every setting was tried:\n  ' + '\n  '.join(attempts))
+
+
+def inside_note(job, shell_count) -> list:
+    """DP-9388: one closed body with one name is meshed from the inside,
+    which for flow around it is not what was wanted, and nothing asks."""
+    names = (job.get('entityNames') or {}).get('surfaces') or {}
+    if shell_count != 1 or len(set(names.values())) > 1:
+        return []
+    return ['This is one closed body, and the mesh fills its inside. For '
+            'flow around it, add an outer domain and mesh again.']
+
+
+def meshed_without_refused_walls(job, error, wanted, asked, reporter,
+                                 attempts):
+    """DP-9246. The layers kept on the walls the refusal does not name.
+
+    ``None`` where it names no wall, leaves none, or the rest fail too.
+    """
+    refused = set(getattr(error, 'patches', ()) or ())
+    refused.add(getattr(error, 'patch', ''))
+    bare = [name for name in wanted['patches'] if name in refused]
+    kept = [name for name in wanted['patches'] if name not in refused]
+    if not bare or not kept or len(attempts) > RUN_ATTEMPT_CAP - 2:
+        return None
+    document = copy.deepcopy(job)
+    layers = document['intent']['layers']
+    layers['patchMode'], layers['patches'] = 'selected', kept
+    if layers.get('stacks'):
+        layers['stacks'] = [row for row in layers['stacks']
+                            if row.get('patch') not in bare]
+    reporter.emit('progress', 'mesh', 0.3,
+                  'leaving the layers off the walls where they do not fit')
+    try:
+        made = execute_with_surface_fallback(
+            mark_retry(document, 'the boundary layers do not fit every wall, '
+                                 'so they are grown on the others'),
+            reporter, attempts)
+    except Exception:                                        # noqa: BLE001
+        return None
+    if inverted_elements(made):
+        return None
+    note = (f'The boundary layers asked for ({asked}) do not fit on '
+            f'{", ".join(bare)}, which has none. The other walls have them.')
+    made.setdefault('statistics', {})['layersDropped'] = {
+        'reason': 'did_not_fit', 'note': note, 'requestedPatches': bare,
+        'requestedLayers': wanted['requestedLayers'],
+        'requestedByPatch': wanted['requestedByPatch'],
+    }
+    made.setdefault('warnings', []).insert(0, note)
+    return made
+
+
+def record_layers_left_out(job, document, wanted, note) -> dict:
+    """Say on *document* that its layers were asked for and not grown."""
+    layers = (job.get('intent') or {}).get('layers') or {}
+    every_wall = layers.get('patchMode') == 'all_eligible_walls'
+    document.setdefault('statistics', {})['layersDropped'] = {
+        'reason': 'did_not_fit', 'note': note,
+        # Every eligible wall is said as such, not wall by wall.
+        'requestedPatches': [] if every_wall else wanted['patches'],
+        'requestedLayers': wanted['requestedLayers'],
+        'requestedByPatch': wanted['requestedByPatch'],
+    }
+    document.setdefault('warnings', []).insert(0, note)
+    return document
+
+
+def inverted_elements(document) -> int:
+    """The elements of the run's mesh that are turned inside out."""
+    quality = (document.get('statistics') or {}).get('achievedQuality') or {}
+    return int(quality.get('inverted') or 0)
 
 
 def peak_resources() -> dict:

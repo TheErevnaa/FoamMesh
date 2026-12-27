@@ -240,8 +240,8 @@ def mesh_region_names(document) -> list[str]:
 
 #: DP-8995. How a snappyHexMesh case gets a region on each side of an
 #: interface; the button of Regions and of its review are named as they read.
-REGION_EACH_SIDE = ('press Detect\u2026 under 3. Regions, then Accept all, so '
-                    'that each side of the interface has a region')
+REGION_EACH_SIDE = ('press Detect\u2026 under 3. Regions, then Accept all '
+                    'with the space on each side of the interface ticked')
 
 
 def new_relation_id() -> str:
@@ -259,16 +259,10 @@ def category_for_name(name: str, default: str) -> str:
     preparation (R74): the whole name, then its leading two words, then its
     leading word, and otherwise the project's configured default.
     """
-    name = str(name or '').strip().lower().replace(' ', '_')
-    known = set(_CATEGORIES)
-    if name in known:
-        return name
-    tokens = [token for token in re.split(r'[^a-z0-9]+', name) if token]
-    for size in (2, 1):
-        head = '_'.join(tokens[:size])
-        if head and head in known:
-            return head
-    return default
+    from foammesh.core.geometry.patches.ops import boundary_category_for_name
+
+    return boundary_category_for_name(
+        str(name or '').strip().lower().replace(' ', '_'), default)
 
 
 def legacy_patch_type(category: str) -> str:

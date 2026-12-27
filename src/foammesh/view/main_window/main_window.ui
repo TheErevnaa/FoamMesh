@@ -1445,10 +1445,10 @@
   </action>
   <action name="actionSaveProjectAs">
    <property name="text">
-    <string>Save case &amp;as…</string>
+    <string>Save case &amp;as</string>
    </property>
    <property name="toolTip">
-    <string>Copy the whole case (settings, geometry and mesh) to a new folder and verify the copy; disposable cache and live lock files are left out</string>
+    <string>Copy the whole case (settings, geometry and mesh) to its next version and open it; a case outside a project asks for a folder first</string>
    </property>
   </action>
   <action name="actionLoadGeometry">

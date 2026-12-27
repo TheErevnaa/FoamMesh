@@ -270,8 +270,10 @@ def message(assessment: dict) -> str:
     else:
         lines.append(
             'More pieces than region seeds usually means a thin passage was '
-            'closed off during snapping or layer addition. Refine where the '
-            'geometry narrows, check the region seeds and mesh again.')
+            'closed off during snapping or layer addition. Raise the surface '
+            'level of the walls on 5. Refinement or refine where the geometry '
+            'narrows, check the region seeds and mesh again; a body meshed '
+            'from the outside can be given a domain box.')
     lines.append('FoamMesh does not remove the pieces itself.')
     return ' '.join(lines)
 

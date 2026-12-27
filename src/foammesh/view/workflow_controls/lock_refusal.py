@@ -57,12 +57,19 @@ def finished_only(result) -> bool:
     return False
 
 
+def tab_name(title) -> str:
+    """DP-9400. A step as the tab names it: snappyHexMesh's Castellation is
+    done on the tab called Refinement."""
+    return _tr('Refinement') if str(title) == 'Castellation' else str(title)
+
+
 def locked_sentence(titles=(), finished: bool = False) -> str:
     """``<step> is locked because it has run; unlock it to change its groups.``
 
     DP-7085. *finished*: the step is locked because Proceed finished it, and
     no run has made a mesh from it."""
-    titles = [str(title) for title in (titles or ()) if str(title).strip()]
+    titles = list(dict.fromkeys(
+        tab_name(title) for title in (titles or ()) if str(title).strip()))
     if finished:
         if len(titles) > 1:
             return _tr('{0} are locked because they were finished with '

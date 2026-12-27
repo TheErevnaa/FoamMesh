@@ -14,6 +14,8 @@ from the mesh), ``engine`` and ``engine_plan``.
 """
 from __future__ import annotations
 
+from foammesh.core.naming import humanise_option
+
 #: The delivered mesh, whatever built it. Every mesh-staling closure contains
 #: it, so a reader that only ever asked "is the mesh stale" keeps its answer.
 MESH_FINGERPRINT = 'mesh'
@@ -256,7 +258,8 @@ GROUP_METADATA: dict[str, dict] = {
         # boundary. SG22b: the record is authored on Geometry before an
         # engine is chosen, so it applies whatever the engine is (or none);
         # an engine that cannot build it says so at selection.
-        'units': {'padding': 'diagonals', 'radius': 'm', 'length': 'm'},
+        'units': {'padding': 'diagonals', 'radius': 'm', 'length': 'm',
+                  'distance': 'diagonals'},
     },
     'gmsh/parallel': {
         # Not just wall clock: HXT partitions the domain by thread count, so
@@ -522,7 +525,10 @@ GROUP_METADATA: dict[str, dict] = {
 # Plan 40 UXD9. The relaxed limits are read only while layers are added, so
 # they are edited on Layers. The longest prefix wins in `_group_metadata`.
 GROUP_METADATA['meshQuality/relaxed'] = {
-    **GROUP_METADATA['meshQuality'], 'ui_location': 'workflow.layers'}
+    **GROUP_METADATA['meshQuality'], 'ui_location': 'workflow.layers',
+    # DP-9233. Read by addLayers alone, so only the layers are stale: they
+    # were refused as a Snap setting with Layers unlocked.
+    'invalidates_by_engine': {'snappy': stales('mesh.layers', 'quality')}}
 
 
 # Per-field overrides keyed by semantic field ID. Any FieldDescriptor attribute
@@ -2072,6 +2078,12 @@ FIELD_OVERRIDES: dict[str, dict] = {
                          '(pair_form_unsupported). An affine pair has no '
                          'form.',
     },
+    'geometry.interface_pairs/{id}/rotation_angle_degrees': {
+        'title': 'Rotation angle',
+        'unit': 'deg',
+        'documentation': 'The angle of the turn from the first surface to '
+                         'the second. Read only by the rotational transform.',
+    },
     'geometry.interface_pairs/{id}/form': {
         'title': 'Form',
         'documentation': 'How the two sides of a periodic (cyclic) pair '
@@ -2164,7 +2176,38 @@ FIELD_OVERRIDES: dict[str, dict] = {
         'documentation': 'Box only: the gap added on every side of the '
                          'geometry, as a multiple of its bounding-box '
                          'diagonal.',
+        'applies_when': ('gmsh.describe_geometry.shape == box',
+                         'gmsh.describe_geometry.each_side == false'),
+    },
+    # DP-9111, DP-9379. The six sides of a box one by one.
+    'gmsh.describe_geometry.each_side': {
+        'title': 'Set each side',
+        'documentation': 'Box only: give each of the six sides its own '
+                         'distance, patch name and type, for a ground, a '
+                         'longer wake or an inlet. Off, every side has the '
+                         'padding.',
         'applies_when': ('gmsh.describe_geometry.shape == box',),
+    },
+    **{
+        f'gmsh.describe_geometry.sides.{axis}_{end}.{leaf}': {
+            'title': f'{axis.upper()} {end} {leaf}',
+            'documentation': text.format(
+                side=f'{axis.upper()} {end}',
+                name=f'far_field_{axis}{humanise_option(end)}'),
+            'applies_when': ('gmsh.describe_geometry.shape == box',
+                             'gmsh.describe_geometry.each_side == true'),
+        }
+        for axis in 'xyz' for end in ('min', 'max')
+        for leaf, text in (
+            ('distance', 'The gap between the geometry and the {side} side, '
+                         'as a multiple of the bounding-box diagonal of the '
+                         'geometry. 0 puts the side on the geometry, as a '
+                         'ground needs. Left out, it is the padding.'),
+            ('name', 'The patch (OpenFOAM) or marker (SU2) of the {side} '
+                     'side. Left out, it is {name}.'),
+            ('type', 'What the {side} side is. A wall is written as wall and '
+                     'a symmetry plane as symmetry; an inlet, an outlet and '
+                     'the far field are written as patch.'))
     },
     'gmsh.describe_geometry.radius': {
         'title': 'Outer domain radius',
@@ -2805,6 +2848,11 @@ FIELD_OVERRIDES: dict[str, dict] = {
     },
     'gmsh.boundary_layers.quads': {
         'title': 'Prism and brick layer cells',
+        # DP-9213. Said beside the box: off gave very flat cells.
+        'documentation': 'Off, each layer cell is cut into tetrahedra, which '
+                         'are very flat in thin layers: expect high '
+                         'non-orthogonality or bad cells. Leave it on for '
+                         'OpenFOAM.',
     },
     'gmsh.compute.quality_type': {
         # Plan 40 UXD9 (#54): the gate is edited where its verdict is read.

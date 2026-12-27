@@ -166,6 +166,12 @@ class GmshToolsMount(QObject):
         if elements is not None:                              # DP-8776
             elements.changed.connect(
                 weak_slot(self.dock.bounding.meshChanged))
+            elements.changed.connect(               # DP-9309. The tick
+                weak_slot(self.dock.changed))
+        connect = getattr(getattr(view, 'gmshModelDrawn', None),
+                          'connect', None)
+        if connect is not None:                               # DP-9201
+            connect(weak_slot(self.dock.model_drawn))
         self.dock.after_build = self._after_build
         self.actions = WindowGmshActions(lambda: view, self.controller, self,
                                          self._tell)

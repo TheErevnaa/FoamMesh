@@ -79,7 +79,7 @@ class InfoHint(QLabel):
             return
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            colour = self.palette().color(QPalette.ColorRole.Highlight)
+            colour = self.palette().color(QPalette.ColorRole.Link)   # DP-9102
             if self.hasFocus():
                 p.setPen(QPen(colour, 1.0, Qt.PenStyle.DotLine))
                 p.drawRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1))

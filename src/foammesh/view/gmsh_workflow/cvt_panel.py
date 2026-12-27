@@ -174,6 +174,9 @@ class CvtRemeshPanel(QWidget):
         self._sites.setRange(4, 2_000_000_000)
         self._sites.setValue(int(defaults['Sites']))
         self._sites.setToolTip(cvt_remesh.options()[0].help)
+        # DP-9327: until a number is given, it starts from the present mesh.
+        self._sitesGiven = False
+        self._sites.valueChanged.connect(self._sitesByHand)
         self._sites.valueChanged.connect(self._sitesEdited)
         form.addRow(self.tr('Points on the surface'), self._sites)
 
@@ -578,6 +581,12 @@ class CvtRemeshPanel(QWidget):
         self._area, self._scale = found['area'], found['scale']
         self._edge.setEnabled(True)
         self._radius_length.setEnabled(True)
+        if not self._sitesGiven and found.get('points'):
+            self._updating = True
+            try:
+                self._sites.setValue(int(found['points']))
+            finally:
+                self._updating = False
         self._sitesEdited()
         self._radiusEdited()
         # DP-8980. In the project's unit, which is named.
@@ -628,9 +637,14 @@ class CvtRemeshPanel(QWidget):
         finally:
             self._updating = False
 
+    def _sitesByHand(self, *_args) -> None:
+        if not self._updating:
+            self._sitesGiven = True
+
     def _edgeEdited(self) -> None:
         if self._updating or not self._area or not self._edge.modelValue() > 0:
             return
+        self._sitesGiven = True
         self._updating = True
         try:
             self._sites.setValue(min(2_000_000_000,
@@ -684,6 +698,8 @@ class CvtRemeshPanel(QWidget):
                'Anisotropy': self._aniso, 'Variable density': self._density,
                'Feature sensitivity': self._feature,
                'Normal computation radius': self._radius}[name]
+        if name == 'Sites':
+            self._sitesGiven = True
         box.setValue(int(value) if box in (self._sites, self._iterations)
                      else float(value))
         if name == 'Sites':
@@ -795,7 +811,8 @@ class CvtRemeshPanel(QWidget):
         applied = report.get('applied') or {}
         replace = report.get('replace') or {}
         refused = bool(replace.get('requested') and not replace.get('ok'))
-        self._keep.setEnabled(refused and not applied)
+        held = report.get('held', '')
+        self._keep.setEnabled(bool(refused or held) and not applied)
         self._export.setEnabled(True)
         self._undo.setEnabled(bool(applied))
         self._fillSummary(report.get('summary') or {})
@@ -806,6 +823,9 @@ class CvtRemeshPanel(QWidget):
             if applied.get('note'):
                 text = applied['note'] + ' ' + (report.get('summary') or {}
                                                 ).get('text', '')
+        if held:
+            text = (held + ' ' + (report.get('summary') or {}
+                                  ).get('text', '')).strip()
         self._say(text)
         if self._preview.isChecked():
             self._showPreview(True)
@@ -886,6 +906,11 @@ class CvtRemeshPanel(QWidget):
     def adoptUndone(self, done: dict, can_undo: bool) -> None:
         """The panel after the last remesh was undone."""
         self._undo.setEnabled(bool(can_undo))
+        # DP-9326. The colours and the table were of the mesh taken back.
+        self._showPreview(False)
+        self._previewGone()
+        self._preview.setEnabled(False)
+        self._fillSummary({})
         self._say(self.tr('Back to the model before %s.') % done['undone']
                   if done['verified'] else
                   self.tr('Restored, but the model differs: %s') % '; '.join(
@@ -902,16 +927,18 @@ class CvtRemeshPanel(QWidget):
             async_dialog.getSaveFileName(
                 self, self.tr('Export remeshed surface'), '', 'STL (*.stl)',
                 then=lambda chosen, _filter: chosen and result.append(
-                    self.exportResult(chosen)))
+                    self.exportResult(with_stl_ending(chosen))))
             return result[0] if result else {}
         if not path:
             return {}
         try:
-            return cvt_remesh.export_surface(controller,
+            done = cvt_remesh.export_surface(controller,
                                              self._last['run_id'], path)
         except Exception as error:                       # noqa: BLE001
             self._say(str(error))
             return {}
+        self._say(self.tr('Written: %s') % done['path'])     # DP-9357
+        return done
 
     # -- the viewport -------------------------------------------------------- #
 
@@ -951,8 +978,32 @@ class CvtRemeshPanel(QWidget):
             if Path(path).is_file():
                 out[key] = view.show('cvt:' + key, path, row['name'],
                                      row.get('scale'))
-        # the old surface under the new one: draw the new one last
+        beside_each_other(view, 'cvt:before', 'cvt:after')   # DP-9325
         return out
+
+
+def with_stl_ending(name: str) -> str:
+    """DP-9357. A name typed without an ending gets ``.stl``."""
+    return name if Path(name).suffix else name + '.stl'
+
+
+def beside_each_other(view, before: str, after: str) -> None:
+    """DP-9325. Move the *before* surface aside, so both can be seen: along
+    the shortest side of the surface that has any length."""
+    old = getattr(view, 'actor', lambda _key: None)(before)
+    if old is None or view.actor(after) is None:
+        return
+    bounds = view.actor(after).GetBounds()
+    sides = [bounds[2 * i + 1] - bounds[2 * i] for i in range(3)]
+    longest = max(sides)
+    if not longest > 0:
+        return
+    axis = min((i for i in range(3) if sides[i] > 1e-3 * longest),
+               key=lambda i: sides[i])
+    position = [0.0, 0.0, 0.0]
+    position[axis] = -1.2 * sides[axis]
+    old.SetPosition(*position)
+    getattr(getattr(view, '_view', None), 'refresh', lambda: None)()
 
 
 class CvtApi:

@@ -471,7 +471,8 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
     async def _fill_preset(session, preset) -> dict:
         """Store *preset* and fill its settings in, as Apply preset does."""
         from foammesh.core.facade.field_adapters import read_value
-        from foammesh.core.presets import plan_for_case
+        from foammesh.core.presets import (plan_for_case, read_filled,
+                                          remember_filled)
 
         def patch(values):
             return facade.execute(rest_command(
@@ -487,9 +488,11 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
             await patch({'mesh.physics_preset': preset})
             plan = plan_for_case(
                 preset, read,
-                lambda field_id: facade.fields.get(field_id).default)
+                lambda field_id: facade.fields.get(field_id).default,
+                read_filled(session.case_path))
             if plan.fill:
                 await patch(dict(plan.fill))
+                remember_filled(session.case_path, plan.fill)
             answer['filled'] = dict(plan.fill)
         except FacadeError as error:
             # The case is made all the same, and the answer says why.
@@ -504,7 +507,14 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
             raise SecurityPolicyError('path is missing or outside the configured roots')
         # DP-7759. What the window asks a person about work a stopped session
         # left: ``leftover`` is recover or discard.
-        session = facade.open_case(path, leftover=body.get('leftover'))
+        # DP-9139. The answers to a file somebody else has open.
+        how = {name: body.get(name, False)
+               for name in ('read_only', 'take_over')}
+        for name, value in how.items():
+            if not isinstance(value, bool):
+                raise ValidationFailedError(f'{name} is true or false',
+                                            details={name: value})
+        session = facade.open_case(path, leftover=body.get('leftover'), **how)
         answer = facade.snapshot(session.case_id)
         if session.left_work is not None:
             answer = {**answer, 'left_work': session.left_work}

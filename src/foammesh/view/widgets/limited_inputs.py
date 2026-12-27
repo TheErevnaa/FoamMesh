@@ -32,7 +32,7 @@ from typing import Optional, Sequence, Tuple
 from PySide6.QtCore import QRect, Signal
 from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox,
                                QDoubleSpinBox, QHBoxLayout, QLabel, QSizePolicy,
-                               QStyle, QStyleOptionFrame, QStyleOptionSpinBox,
+                               QStyle, QStyleOptionFrame, QStyleOptionSpinBox, QVBoxLayout,
                                QVBoxLayout, QWidget)
 
 from foammesh.core import display_unit
@@ -249,12 +249,17 @@ class VectorRow(QWidget):
                  unit: str = '', minimum: float = -1e9, maximum: float = 1e9,
                  decimals: int = 6, refuse_zero: bool = False,
                  positive: bool = False, box_width: int = 96,
-                 grows: bool = False):
+                 grows: bool = False, stacked: bool = False):
         super().__init__(parent)
         self._refuse_zero = refuse_zero
+        # DP-9273. In a narrow form the three boxes stand under each other.
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(GAP)
+        column = QVBoxLayout() if stacked else layout
+        if stacked:
+            column.setSpacing(GAP)
+            layout.addLayout(column)
         # DP-6633. Never narrower than a coordinate needs (sign + 8 figures).
         if box_width:
             box_width = max(int(box_width), coordinate_box_width(self))
@@ -265,17 +270,24 @@ class VectorRow(QWidget):
         self.boxes = []
         for axis, start in zip('XYZ', value):
             label = QLabel(axis, self)
+            if stacked:
+                # One width, so the three boxes stand in one column.
+                label.setFixedWidth(max(map(self.fontMetrics().horizontalAdvance, 'XYZ')))
             box = LimitedNumber(self, minimum=minimum, maximum=maximum, value=float(start),
                                 decimals=decimals, positive=positive, width=box_width)
             box.setObjectName('axis' + axis)
             box.setAccessibleName(axis)
             box.valueChanged.connect(self._changed)
-            layout.addWidget(label)
-            layout.addWidget(box)
+            line = QHBoxLayout() if stacked else layout
+            if stacked:
+                line.setSpacing(GAP)
+                column.addLayout(line)
+            line.addWidget(label)
+            line.addWidget(box)
             self.boxes.append(box)
         self.unitLabel = QLabel(unit, self)
         self.unitLabel.setVisible(bool(unit))
-        layout.addWidget(self.unitLabel)
+        line.addWidget(self.unitLabel)
         layout.addStretch(1)
         self._valid = self.isValid()
 

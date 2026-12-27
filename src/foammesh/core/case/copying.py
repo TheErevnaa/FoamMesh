@@ -41,7 +41,11 @@ _HISTORY_SIDECAR_ENTRIES = _JOURNAL_ENTRIES
 #: before it was read: ``shutil.Error`` on the ERE-5 suite). So it is dropped
 #: from a duplicate and carried, like the event journal, only by a move.
 _AUTOSAVE_SIDECAR_ENTRIES = {'autosave'}
-_HISTORY_SIDECAR_ENTRIES = _HISTORY_SIDECAR_ENTRIES | _AUTOSAVE_SIDECAR_ENTRIES
+#: DP-9145. The meshes a debugged step of the mesher wrote on its way. They
+#: are large, and the step makes them again.
+_DEBUG_SIDECAR_ENTRIES = {'mesher-debug'}
+_HISTORY_SIDECAR_ENTRIES = (_HISTORY_SIDECAR_ENTRIES | _AUTOSAVE_SIDECAR_ENTRIES
+                            | _DEBUG_SIDECAR_ENTRIES)
 
 #: DP-7970. How often a file that is written to while the case is copied (the
 #: log of the open case) is taken again, until the copy is the file.

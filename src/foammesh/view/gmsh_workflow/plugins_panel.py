@@ -181,7 +181,7 @@ class GmshPluginsPanel(QWidget):
         self._table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows)
         self._table.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection)
+            QAbstractItemView.SelectionMode.ExtendedSelection)  # DP-9204
         self._table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.ResizeToContents)
         self._table.horizontalHeader().setStretchLastSection(True)
@@ -429,6 +429,10 @@ class GmshPluginsPanel(QWidget):
         self.resetDefaults()            # DP-8150: its views and tags too
 
     def _say(self, text: str) -> None:
+        if 'View[-1] does not exist' in text:
+            # DP-9203. Skin with its start values, and no view to work on.
+            text = self.tr('This plugin works on a view: load or make one '
+                           'first, or tick FromMesh.')
         text = display_unit.in_text(text)
         self._note.setText(text)
         self._note.setVisible(bool(text))
@@ -767,7 +771,23 @@ class GmshPluginsPanel(QWidget):
         return self._plugin_view.keys() if self._plugin_view else []
 
     def removeSelected(self) -> dict:
-        row = self._selected()
+        """Remove every selected result (DP-9204), one after the other."""
+        picked = sorted({index.row() for index
+                         in self._table.selectionModel().selectedRows()})
+        rows = [self._rows[i] for i in picked if 0 <= i < len(self._rows)]
+        if len(rows) < 2:
+            return self._removeRow(self._selected())
+        left = {}
+        for row in rows:
+            if row not in self._rows:
+                continue                            # gone with another
+            answer = self._removeRow(row)
+            if not answer and row.get('tag') is not None:
+                break                               # the note says why
+            left = answer or left
+        return left
+
+    def _removeRow(self, row) -> dict:
         controller = self._controller()
         if row is None or controller is None:
             return {}

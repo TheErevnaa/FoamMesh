@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QHeaderView, QLabel
 
 from foammesh.core.geometry.boundary_roles import (
     boundaries_from_manifest, default_layer_pattern, default_layer_targets,
@@ -216,6 +216,66 @@ def patch_groups(client):
 
 
 class LayerGroupPanel(ChildControlPanel):
+    #: DP-9368. Where the columns do not fit, the worded ones share the room.
+    WORDED = ('group_name', 'patch_pattern', 'layer_policy')
+
+    def _fit_headings(self) -> None:
+        self._unwrapCells()
+        super()._fit_headings()
+        self._wrapCells()
+
+    def _unwrapCells(self) -> None:
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(self._stretch,
+                                    QHeaderView.ResizeMode.Stretch)
+        for row in range(self.table.rowCount()):
+            for column in range(self.table.columnCount()):
+                item = self.table.item(row, column)
+                if item is not None and '\u200b' in item.text():
+                    item.setText(item.text().replace('\u200b', ''))
+            self.table.setRowHeight(
+                row, self.table.verticalHeader().defaultSectionSize())
+        header.resizeSections()
+
+    def _wrapCells(self) -> None:
+        """DP-9368. At 1280 x 720 the table scrolled sideways: the worded
+        columns take what the number leaves and wrap, whole in the tooltip."""
+        table, header = self.table, self.table.horizontalHeader()
+        worded = [column for column, key in enumerate(self._columns)
+                  if key in self.WORDED]
+        wrap = header.wrapping()
+        need = [self._column_need(column, wrap)
+                for column in range(len(self._columns))]
+        room = table.viewport().width()
+        if sum(need) <= room or not worded or not table.rowCount():
+            return
+        least = {column: header.measure(column, True).width()
+                 for column in worded}
+        spare = (room - sum(need) + sum(need[column] for column in worded)
+                 - sum(least.values()))
+        if spare < 0:
+            return
+        extra = {column: max(need[column] - least[column], 0)
+                 for column in worded}
+        total = sum(extra.values()) or 1
+        header.setMinimumSectionSize(self._base_minimum_section())
+        for column in worded:
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+            header.resizeSection(
+                column, least[column] + spare * extra[column] // total)
+        for row in range(table.rowCount()):
+            for column in worded:
+                item = table.item(row, column)
+                if item is None:
+                    continue
+                if not item.toolTip():
+                    item.setToolTip(item.text())
+                # A pattern has no spaces: it may break after each bar.
+                item.setText(item.text().replace('|', '|\u200b'))
+        table.resizeRowsToContents()
+        self._fit_table_height()
+
     """The layer group table, whose row editor also says what it covers.
 
     DP-524. A group on the default ``geometry`` selector is written only for
@@ -464,6 +524,22 @@ class LayerGroupPanel(ChildControlPanel):
     #: DP-8544. ``{group: the walls bound to it}`` of the rows being drawn.
     _boundNames: dict = {}
 
+    def _heightModeCount(self, row) -> str:
+        """DP-9130, DP-9434. Under First layer height every group that
+        grows takes the case's count, so the table shows that one; ``''``
+        where the row's own holds."""
+        try:
+            if int(float(row.get('surface_layers') or 0)) < 1 \
+                    or not first_layer_height_mode(
+                        self._client,
+                        getattr(self, '_heightModeSource', None)):
+                return ''
+            field = 'meshing.layers.first_layer_count'
+            count = self._client.field_values((field,)).get(field)
+            return str(int(float(count)))
+        except Exception:                    # noqa: BLE001 - the row's own
+            return ''
+
     def _read_rows(self) -> list[dict]:
         rows = super()._read_rows()
         self._boundNames = bound_layer_names(_document(self._client))
@@ -476,6 +552,12 @@ class LayerGroupPanel(ChildControlPanel):
         so that changing back finds it; the row went on showing that, and
         nothing of the walls ticked. DP-8543: the first of many names.
         """
+        if key == 'surface_layers':
+            count = self._heightModeCount(row)
+            if count:
+                return count, self.tr(
+                    'The Number of layers of First layer height, for every '
+                    'group that grows any.')
         if key != 'patch_pattern':
             return super()._row_cell_text(key, row)
         if str(row.get('patch_selector') or 'geometry') != BY_PATTERN:

@@ -441,6 +441,9 @@ def refusal(writer_id: str, facts: MeshFacts, options=None,
         return ''
     if not facts.nodes:
         return 'there is no mesh to write: generate one first'
+    reason = scaling_refusal(options)
+    if reason:
+        return reason
     if item.id == 'msh':
         reason = msh_option_refusal(options)
         if reason:
@@ -607,6 +610,31 @@ class MshChoice:
                     f'{", ".join(name for _v, name in MSH_VERSIONS)}; '
                     f'{self.version:g} is not one of them.')
         return ''
+
+
+#: DP-9053. The factors a file can be written with.
+SCALING_RANGE = (1e-9, 1e9)
+
+
+def scaling_refusal(options) -> str:
+    """Why the mesh cannot be written with this ``Mesh.ScalingFactor``, or ''.
+
+    MEASURED: with 0 every point of the file is at 0 0 0, a negative factor
+    turns the cells inside out, and the read-back counts still agree.
+    """
+    raw = dict(options or {}).get('Mesh.ScalingFactor')
+    if raw is None or str(raw).strip() == '':
+        return ''
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return ''                       # said by the check of the option
+    low, high = SCALING_RANGE
+    if low <= value <= high:
+        return ''
+    return (f'Scaling factor {value:g} cannot be used: give a number from '
+            f'{low:g} to {high:g}. With 0 every point of the file is at '
+            '0 0 0, and a negative factor turns the cells inside out.')
 
 
 def msh_option_refusal(options) -> str:
@@ -1100,6 +1128,9 @@ def option_values(writer_id: str, raw: dict | None) -> dict:
             raise catalogue.OptionRefusal(
                 f'{item.label} does not read {name}')
         values[name] = catalogue.parse_value(name, value)
+    reason = scaling_refusal(values)
+    if reason:
+        raise catalogue.OptionRefusal(reason)
     return values
 
 

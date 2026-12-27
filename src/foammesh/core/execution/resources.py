@@ -488,6 +488,25 @@ def _probe_and_keep(target: tuple) -> MeshingHost | None:
     return host
 
 
+def reprobe_meshing_host(timeout: float = 10.0) -> MeshingHost | None:
+    """DP-9364. The free memory of the running mesher VM, asked again now.
+
+    ``None`` off Windows, or when the probe does not answer. Blocks for the
+    one probe, so it is asked only before something is refused.
+    """
+    target = _runtime_target()
+    if target is None:
+        return None
+    try:
+        host = probe_wsl_host(*target, timeout=timeout)
+    except Exception:                                       # noqa: BLE001
+        host = None
+    if host is not None:
+        with _HOST_LOCK:
+            _HOST_CACHE[target] = host
+    return host
+
+
 def _warm_in_background(target: tuple) -> None:
     with _HOST_LOCK:
         if target in _HOST_WARMING:

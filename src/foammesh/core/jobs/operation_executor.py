@@ -100,6 +100,9 @@ class OperationSpec:
     #: what it wrote. A mesh the second cannot put right is a failed run.
     before_launch: Callable[[], Any] | None = None
     after_exit: Callable[[], Any] | None = None
+    #: DP-9145. The same, before ``after_exit`` and only when the program
+    #: ended well.
+    after_success: Callable[[], Any] | None = None
     #: DP-8737. The program splits the mesh of the case for the cores: what
     #: it writes is read as a mesh only once it has ended well and is whole.
     splits_mesh: bool = False
@@ -302,10 +305,14 @@ class OperationExecutor:
         parsed = None
         warnings = list(job.warnings)
 
-        if (spec.after_exit is not None
-                and job.run_state != 'recovery_pending'):
+        for finish in (
+                spec.after_success if job.status is JobStatus.DONE else None,
+                spec.after_exit if job.run_state != 'recovery_pending'
+                else None):
+            if finish is None:
+                continue
             try:
-                await self._to_thread(spec.after_exit)
+                await self._to_thread(finish)
             except (OSError, ValueError) as error:
                 if job.status is JobStatus.DONE:
                     job = replace(

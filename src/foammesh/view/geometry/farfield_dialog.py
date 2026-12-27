@@ -19,13 +19,16 @@ said here and cannot be accepted.
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import qasync
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout,
-                               QHBoxLayout, QLabel, QVBoxLayout, QWidget)
+                               QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget)
 
 from foammesh.core import display_unit
 from foammesh.core.mesh import farfield_spec
+from foammesh.core.naming import humanise_option
 from foammesh.view.theming.metrics import align_unit_column, apply_form_metrics
 from foammesh.view.workflow_controls.field_widgets import (
     FieldEditor, add_editor_row)
@@ -48,7 +51,13 @@ FIELDS = (
     (PREFIX + 'axis.x', 'axis'),
     (PREFIX + 'axis.y', 'axis'),
     (PREFIX + 'axis.z', 'axis'),
+    # DP-9111, DP-9379: a box side by side.
+    (PREFIX + 'each_side', 'eachSide'),
+    *((f'{PREFIX}sides.{axis}_{end}.{leaf}', 'sides')
+      for axis in 'xyz' for end in ('min', 'max')
+      for leaf in farfield_spec.SIDE_LEAVES),
 )
+EACH_SIDE = PREFIX + 'each_side'
 #: Plan 54 W2 (R0 decision 18). Stored under ``gmsh/farfield`` and drawn by
 #: the healing panel until now: which of the volumes the outer-domain cut
 #: leaves is meshed. It is edited here, with the rest of the outer domain,
@@ -77,6 +86,10 @@ def spec_from_values(values: dict) -> farfield_spec.FarfieldSpec:
         value = values[field_id]
         if leaf in ('centre', 'axis'):
             leaves.setdefault(leaf, {})[field_id.rsplit('.', 1)[-1]] = value
+        elif leaf == 'sides':
+            side, part = field_id.split('.')[-2:]
+            leaves.setdefault(leaf, {}).setdefault(
+                side[0] + humanise_option(side[2:]), {})[part] = value
         else:
             leaves[leaf] = value
     for leaf in ('centre', 'axis'):
@@ -163,7 +176,11 @@ class FarfieldDialog(QDialog):
         self._form.setContentsMargins(0, margins.top(), margins.right(),
                                       margins.bottom())
         self._cells: dict = {}
-        for field_id in tuple(f for f, _leaf in FIELDS) + (SEALED_CAVITIES,):
+        for field_id in (*(f for f, leaf in FIELDS if leaf != 'sides'),
+                         'sides', SEALED_CAVITIES):
+            if field_id == 'sides':
+                self._addSides(form_host)
+                continue
             editor = FieldEditor(client.descriptor(field_id), self)
             row = QHBoxLayout()
             add_editor_row(row, editor)       # DP-2873: compact numbers
@@ -223,6 +240,75 @@ class FarfieldDialog(QDialog):
         outer.addWidget(self._buttons)
 
         self.load()
+
+    def _addSides(self, form_host) -> None:
+        """DP-9111, DP-9379. A line for each side of the box, and the limits
+        and the size that come out, whatever the shape."""
+        self._sidesTable = QWidget(form_host)
+        self._sidesTable.setObjectName('farfieldDialogSides')
+        grid = QGridLayout(self._sidesTable)
+        grid.setContentsMargins(0, 0, 0, 0)
+        for column, text in enumerate((
+                self.tr('Distance'), self.tr('Patch name'), self.tr('Type')), 1):
+            head = QLabel(text, self._sidesTable)
+            grid.addWidget(head, 0, column)
+            if column == 1:
+                head.setToolTip(self.tr(PADDING_TIP))
+        # The lines have labels of their own; the editors keep theirs here.
+        names = QWidget(self._sidesTable)
+        names.hide()
+        for field_id, leaf in FIELDS:
+            if leaf != 'sides':
+                continue
+            side, part = field_id.split('.')[-2:]
+            label = side[0] + humanise_option(side[2:])
+            line = 1 + farfield_spec.primitives().SIDES.index(label)
+            column = 1 + farfield_spec.SIDE_LEAVES.index(part)
+            if column == 1:
+                grid.addWidget(QLabel(farfield_spec.primitives().side_title(
+                    label), self._sidesTable), line, 0)
+            editor = FieldEditor(self._client.descriptor(field_id), self)
+            editor.label.setParent(names)
+            cell = QWidget(self._sidesTable)
+            row = QHBoxLayout(cell)
+            row.setContentsMargins(0, 0, 0, 0)
+            add_editor_row(row, editor)
+            grid.addWidget(cell, line, column)
+            if part == 'distance':
+                editor.unit_label.setText('\u00d7')
+                editor.unit_label.setToolTip(self.tr(PADDING_TIP))
+            elif part == 'name':
+                editor.editor.setPlaceholderText(
+                    farfield_spec.primitives().side_name(label))
+            editor.valueChanged.connect(self._changed)
+            self._editors[field_id] = editor
+            self._cells[field_id] = cell
+        self._form.addRow(self._sidesTable)
+
+        self._limits = QLabel(form_host)
+        self._limits.setObjectName('farfieldDialogLimits')
+        self._limits.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._form.addRow(self.tr('Limits and size'), self._limits)
+
+    def limitsText(self) -> str:
+        """From, to and size on each axis; empty with nothing to show."""
+        spec = self.spec()
+        if self._bounds is None or not spec.enabled or self.problems():
+            return ''
+        from foammesh.core.mesh.snappy_farfield import primitive_bounds
+        try:
+            limits = primitive_bounds(spec.resolve(self._bounds))
+        except ValueError:
+            return ''
+        return '\n'.join(
+            self.tr('{0}: {1} to {2}, size {3}').format(
+                name.upper(),
+                display_unit.format_length(limits[2 * at], unit=False),
+                display_unit.format_length(limits[2 * at + 1]),
+                display_unit.format_length(
+                    limits[2 * at + 1] - limits[2 * at]))
+            for at, name in enumerate('xyz'))
 
     # -- reading ------------------------------------------------------------ #
 
@@ -285,6 +371,12 @@ class FarfieldDialog(QDialog):
 
     def _changed(self, field_id: str, _value) -> None:
         self._lockNotice.hide()
+        if field_id == EACH_SIDE and self._editors[EACH_SIDE].value():
+            # Every side starts where the one padding had it.
+            padding = self._editors[PREFIX + 'padding'].value()
+            for side_id, editor in self._editors.items():
+                if side_id.endswith('.distance') and editor.value() is None:
+                    editor.set_value(padding)
         if field_id in (SHAPE, CENTRE_MODE, ENABLED):
             self._fit()
         self._refresh()
@@ -295,31 +387,75 @@ class FarfieldDialog(QDialog):
         ``farfield_primitives.suggest``, the rule the spec names for this: a
         new sphere or cylinder should not start out refused. Only with an
         automatic centre -- an explicit one is the user's -- and only when
-        the current size would be refused for containment.
+        the current size would be refused for containment, or is the start
+        value of an outer domain never switched on (DP-9386): 1 m and 2 m
+        along X beside a 0.4 m propeller said nothing about the model.
         """
         self._fitNote.hide()
         spec = self.spec()
         if (self._bounds is None or not spec.enabled
                 or spec.shape == 'box' or spec.centre_mode != 'auto'
-                or spec.problems() or not farfield_spec.check(
-                    spec, self._bounds)):
+                or spec.problems()):
             return
+        base = farfield_spec.primitives()
+        refused = bool(farfield_spec.check(spec, self._bounds))
+        new = not self._loaded.get(ENABLED)
+        radius_new = new and spec.radius == base.DEFAULT_RADIUS
+        length_new = (new and spec.shape == 'cylinder'
+                      and spec.length == base.DEFAULT_LENGTH)
+        if not (refused or radius_new or length_new):
+            return
+        axis = None
+        if length_new and tuple(spec.axis) == tuple(base.DEFAULT_AXIS):
+            spans = [self._bounds[at + 3] - self._bounds[at]
+                     for at in range(3)]
+            longest = max(range(3), key=spans.__getitem__)
+            if spans[longest] > 1.2 * spans[0]:
+                axis = tuple(float(at == longest) for at in range(3))
+                spec = replace(spec, axis=axis)
         sized = farfield_spec.fitted(spec, self._bounds)
         radius, length = display_unit.proposed(             # DP-8478
             (sized.radius, sized.length), self._bounds[:3], self._bounds[3:])
-        self._editors[PREFIX + 'radius'].set_value(radius)
-        if spec.shape == 'cylinder':
+        if axis is not None:
+            for name, value in zip('xyz', axis):
+                self._editors[PREFIX + 'axis.' + name].set_value(value)
+        if refused or radius_new:
+            self._editors[PREFIX + 'radius'].set_value(radius)
+        if spec.shape == 'cylinder' and (refused or length_new):
             self._editors[PREFIX + 'length'].set_value(length)
         self._fitNote.setText(self.tr(
             'Sized to hold the geometry with room around it; change it if you '
             'need a different size.'))
         self._fitNote.show()
 
+    def _engineRefusal(self, spec) -> str:
+        """Why the chosen mesher cannot build *spec* on this geometry."""
+        from foammesh.app import app
+        from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.geometry.store import is_cad_entry
+        from foammesh.view.engine_context import read_engine
+
+        try:
+            engine = read_engine(self._client.checkout())
+            entries = list(GeometryArtifactStore(app.project.path).entries())
+        except Exception:                                    # noqa: BLE001
+            return ''
+        if not entries or any(is_cad_entry(entry) for entry in entries):
+            return ''
+        answer = farfield_spec.support(spec, engine,
+                                       farfield_spec.TESSELLATED)
+        if answer.supported:
+            return ''
+        return self.tr('{0}.').format(
+            answer.reason[:1].upper() + answer.reason[1:])
+
     def _refresh(self) -> None:
         """Offer what the shape reads; say what would be refused."""
         spec = self.spec()
         read = set(ALWAYS) | set(farfield_spec.leaves_read(
-            spec.shape, spec.centre_mode))
+            spec.shape, spec.centre_mode, spec.each_side))
+        if spec.sided:
+            read.discard('centreMode')      # a distance is from the model
         for field_id, leaf in FIELDS:
             editor = self._editors[field_id]
             applies = leaf in read
@@ -334,13 +470,20 @@ class FarfieldDialog(QDialog):
                 sealed.setApplicability(
                     gmsh, '' if gmsh else self.tr(SEALED_CAVITIES_GMSH_ONLY))
         align_unit_column((self._form,))
+        self._form.setRowVisible(self._sidesTable, spec.sided)
+        limits = self.limitsText()
+        self._limits.setText(limits)
+        self._form.setRowVisible(self._limits, bool(limits))
         self._enableUnderTick(spec.enabled)
 
         problems = self.problems()
-        self._problems.setText('\n'.join(
-            self.tr('Not accepted: {0}.').format(problem)
-            for problem in problems))
-        self._problems.setVisible(bool(problems))
+        said = [self.tr('Not accepted: {0}.').format(problem)
+                for problem in problems]
+        refusal = '' if problems else self._engineRefusal(spec)
+        if refusal:  # DP-9177: said here, not first by Generate
+            said.append(refusal)
+        self._problems.setText('\n'.join(said))
+        self._problems.setVisible(bool(said))
         self._ok.setEnabled(not problems)
 
         self._fitContents()

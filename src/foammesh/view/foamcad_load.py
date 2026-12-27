@@ -72,8 +72,11 @@ class FoamCadRouteDialog(QDialog):
         self.setWindowTitle(tr('Load FoamCAD model'))
         layout = QVBoxLayout(self)
         note = QLabel(tr(
-            '{0} is loaded into a new case. Choose what the mesh is for and '
-            'the mesher that makes it.').format(Path(path).name), self)
+            '{0} is loaded into a new, untitled case. Save case keeps it '
+            'in the project folder, or beside this file when there is none; '
+            'Save case as chooses another folder. Choose what the mesh is '
+            'for and the mesher that makes it.'
+            ).format(Path(path).name), self)
         note.setObjectName('foamCadRouteNote')
         note.setWordWrap(True)
         layout.addWidget(note)

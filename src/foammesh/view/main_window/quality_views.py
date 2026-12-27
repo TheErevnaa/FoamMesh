@@ -159,6 +159,9 @@ class MeshQualityViews(QObject):
 
     def set_worst_values(self, on: bool) -> None:
         self._worst_on = bool(on)
+        if self._worst_on and self._hushed is not None:
+            self._hushed = None
+            self.refresh()
         self._push('labels.worst', self._worst_on)
         self.layer().set_enabled(self._worst_on, self._caption_on)
         self._notify('worst', self._worst_on)
@@ -196,6 +199,8 @@ class MeshQualityViews(QObject):
 
     def select(self, element) -> None:
         """The cell selected in the Mesh quality tab gets its own tag."""
+        if element:
+            self._hushed = None
         layer = self.layer()
         try:
             centroid = tuple(float(c) for c in element.get('centroid'))
@@ -227,6 +232,16 @@ class MeshQualityViews(QObject):
         except (AttributeError, IndexError, TypeError, ValueError):
             pass
         return MarkedCell(at=centre)
+
+    #: DP-9097. The check whose worst cells Reset inspection unlabelled.
+    _hushed = None
+
+    def reset(self) -> None:
+        """DP-9097. Reset inspection: no label and no mark stays."""
+        self._hushed = self._tab.verdict()
+        self.layer().set_selected(None)
+        self._tab._pick_element.setChecked(False)
+        self.refresh()
 
     def clear(self) -> None:
         self._beyond = None
@@ -341,7 +356,8 @@ class MeshQualityViews(QObject):
             return
         metric = wv.headline_metric(verdict.get('metrics'))
         targets = []
-        for element in tab.listed_elements():
+        hushed = self._hushed is not None and self._hushed == verdict
+        for element in () if hushed else tab.listed_elements():
             try:
                 centre = tuple(float(c) for c in element['centroid'])
                 value = float(element['value'])

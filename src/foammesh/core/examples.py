@@ -26,6 +26,8 @@ class Example:
     title: str
     file: str
     summary: str
+    #: DP-9375. ``(STEP entity, name)`` of the faces the staged copy names.
+    faces: tuple = ()
 
     @property
     def source(self) -> Path:
@@ -36,7 +38,8 @@ def list_examples() -> list[Example]:
     """Every example whose geometry file is present, in catalogue order."""
     with open(resource.file(CATALOGUE), encoding='utf-8') as handle:
         records = json.load(handle)['examples']
-    found = [Example(r['name'], r['title'], r['file'], r['summary'])
+    found = [Example(r['name'], r['title'], r['file'], r['summary'],
+                     tuple((r.get('faces') or {}).items()))
              for r in records]
     return [example for example in found if example.source.is_file()]
 
@@ -53,4 +56,12 @@ def stage_example(example: Example, case_path) -> Path:
     target = Path(case_path) / CASE_FOLDER / example.file
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(example.source, target)
+    if example.faces:
+        # DP-9375. Named here, so the case has its inlet and outlet while the
+        # shipped file stays the catalogued one.
+        text = target.read_bytes()
+        for entity, name in example.faces:
+            text = text.replace(f"{entity} = ADVANCED_FACE(''".encode(),
+                                f"{entity} = ADVANCED_FACE('{name}'".encode())
+        target.write_bytes(text)
     return target

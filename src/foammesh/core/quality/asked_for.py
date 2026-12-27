@@ -38,6 +38,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from foammesh.core.mesh import spaces_left_out
 from foammesh.core.mesh.stray_faces import kept_text
 from foammesh.core.quality import asked_zones
 from foammesh.core.quality.thin_regions import FINDING_PREFIX
@@ -182,7 +183,7 @@ def _narrow_text(row) -> tuple:
 
 def assess(regions, *, boundaries=(), patches=None, empty_zones=(),
            bodies=(), left_out=None, lost=(), narrow=(),
-           inside=False, narrow_space='', too_large='') -> dict:
+           inside=False, narrow_space='', too_large='', without=()) -> dict:
     """*regions* are `thin_regions.measure`'s rows (or ``None``), each with
     ``seeds`` and, for a seed inside a body, ``body`` and ``beyond`` (cells
     centred outside it). *boundaries* are ``{'name', 'patch', 'wall',
@@ -200,7 +201,10 @@ def assess(regions, *, boundaries=(), patches=None, empty_zones=(),
     asked for, and the mesh has no far-field patch. *too_large* is what to set
     where a Gmsh size is too large for the model (DP-9015); it is filed as
     snappy's is, in `thin_regions`.
+    *without* are the spaces the run was started without a region point in
+    (`core/mesh/spaces_left_out`).
     """
+    empty = spaces_left_out.sentence(list(without))             # DP-9186
     found = []
     if too_large:
         found.append((FINDING_PREFIX + too_large,
@@ -257,7 +261,7 @@ def assess(regions, *, boundaries=(), patches=None, empty_zones=(),
             'its place, or it is smaller than the cells there. Move or '
             'refine it, or give it an inside point in its own space, and '
             'mesh again; Accept anyway keeps the mesh without it.'))
-    missing, unused, _meant, nothing = (
+    missing, unused, meant, nothing = (
         ([], [], (), False) if patches is None
         else absent(boundaries, patches, left_out))
     apart = [row for row in boundaries if row.get('apart')]
@@ -276,11 +280,19 @@ def assess(regions, *, boundaries=(), patches=None, empty_zones=(),
             'grid covers the geometry at the same size, and that the region '
             'points lie in the space to mesh. Then mesh again.'))
     else:
+        # DP-9394. The faces of a space left without a region are out too;
+        # one missing face was named and the others were not.
+        beside = names_text(
+            row['name'] for row in boundaries
+            if row['patch'] in meant and row['patch'] not in (patches or ()))
         for row in missing:
             if row in unused:
                 continue
+            also = (f' (also not meshed: {beside}, of a space without a '
+                    'region)' if beside else '')
+            beside = ''
             found.append((
-                f'{BOUNDARY_PREFIX}{row["name"]}',
+                f'{BOUNDARY_PREFIX}{row["name"]}{also}',
                 f'Boundary {row["name"]} was asked for and has no faces in '
                 'the mesh. It is smaller than the cells there, it does not '
                 'border a meshed region, or another surface lies on the same '
@@ -298,7 +310,11 @@ def assess(regions, *, boundaries=(), patches=None, empty_zones=(),
             'messages': [text for _finding, text in found],
             'missing': [*(row['name'] for row in missing), *lost] + apart,
             'unused': [row['name'] for row in unused] + apart,
-            'not_met': apart}
+            'not_met': apart,
+            **({'without_cells': said} if (
+                said := empty if missing and not nothing
+                else spaces_left_out.sentence([
+                    row for row in without if row.get('beside')])) else {})}
 
 
 def sentences(assessment) -> list:
@@ -314,11 +330,12 @@ def sentences(assessment) -> list:
     said = [f'Not in the mesh: {", ".join(names)}. '
             f'{why[len(names) > 1][0].upper()}{why[len(names) > 1][1:]}.'
             for names, why in ((unused, UNUSED), (apart, NOT_MET)) if names]
-    if unused:                                                  # DP-8954
+    without = str(assessment.get('without_cells') or '')
+    if unused and not without:                                  # DP-8954
         many = len(unused) > 1
         said[0] += (f' If {"they were" if many else "it was"} to be meshed, '
                     f'{FINER[many]} and mesh again.')
-    return said
+    return said + ([without] if without else [])
 
 
 def _of_run(payload) -> dict:

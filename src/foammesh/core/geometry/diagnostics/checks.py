@@ -383,9 +383,10 @@ def triangle_quality(polydata) -> list[Finding]:
                 tuple(degenerate[:50]),
                 math.sqrt(area_limit), 'm', ('tess.dedupe',),
                 {'snappy': 'Degenerate facets destabilize feature extraction.'}),
+        # DP-9376. Never an error: a long thin triangle is no fault that
+        # stops a mesher, and Proceed said there was nothing to fix.
         Finding('needle_triangles', len(needles),
-                Severity.ERROR if len(needles) > threshold else
-                (Severity.WARNING if needles else Severity.OK),
+                Severity.WARNING if needles else Severity.OK,
                 f'{count_text(len(needles), "needle triangle")} with aspect '
                 'ratio above 1000.',
                 tuple(needles[:50]), repairable_by=('tess.collapse_slivers',),
@@ -454,12 +455,20 @@ def orientation(polydata) -> Finding:
     # to offer rather than a run to stop; on a closed one it is the run.
     severity = (Severity.ERROR if inward or (closed and disagreements)
                 else Severity.WARNING if count else Severity.OK)
+    impact = {'snappy': 'Inconsistent normals impair inside/outside classification.'}
+    details = _enclosed(polydata, edge_directions, signed_volume, area)
+    if closed and disagreements:
+        # DP-9143. MEASURED on `heated_duct.stl`: Gmsh refuses such a surface
+        # in the run, with layers and without. One wound inward all over, and
+        # an open one, it meshes or refuses for another reason.
+        impact['gmsh'] = ('Gmsh cannot mesh a closed surface whose faces are '
+                          'wound two ways: apply "Point every triangle the '
+                          'same way" on the Repair tab.')
+        details = {**(details or {}), 'wound_two_ways': True}
     return Finding(
         'inconsistent_orientation', count, severity,
         _orientation_sentence(disagreements, inward),
-        repairable_by=('tess.orient',),
-        engine_impact={'snappy': 'Inconsistent normals impair inside/outside classification.'},
-        details=_enclosed(polydata, edge_directions, signed_volume, area))
+        repairable_by=('tess.orient',), engine_impact=impact, details=details)
 
 
 def _enclosed(polydata, edges, volume, area) -> dict | None:
@@ -608,9 +617,9 @@ def planar_section(polydata) -> Finding:
         planar = off_plane <= PLANAR_TOLERANCE * diagonal and spread[1] > 0
     return Finding(
         'planar_section', int(planar), Severity.INFO if planar else Severity.OK,
-        ('Every point lies on one plane, so this is a section and bounds no '
-         'volume. Gmsh meshes it in 2D or axisymmetric mode, set on Generate '
-         'mesh; snappy cannot mesh it.') if planar else
+        ('Every point lies on one plane, so this is a flat section and bounds '
+         'no volume. It can only be meshed by Gmsh in 2D or axisymmetric '
+         'mode, set on Generate mesh; snappy cannot mesh it.') if planar else
         'The surface is not a single planar section.',
         details=({'normal': [float(value) for value in normal]}
                  if planar else None),
@@ -762,38 +771,54 @@ def _within_shell_intersections(polydata, budget, *, sample_limit: int = 50):
     lower = triangles.min(axis=1)
     upper = triangles.max(axis=1)
 
-    locator = vtkStaticCellLocator()
-    # Left automatic this is the difference between 32 candidates a triangle
-    # and 224, which is the difference between minutes and half an hour.
-    locator.SetNumberOfCellsPerNode(4)
-    locator.SetDataSet(polydata)
-    locator.BuildLocator()
+    # DP-9277. Triangles sorted along the axis they are shortest in have few
+    # that start inside each one's extent: a wing drawn as long slivers got
+    # 400 candidates a triangle from the bins, and 11 this way.
+    sweep = None
+    for axis in range(3):
+        order = np.argsort(lower[:, axis], kind='stable')
+        ends = np.searchsorted(lower[order, axis], upper[order, axis], 'right')
+        total = int((ends - np.arange(cells) - 1).sum())
+        if sweep is None or total < sweep[0]:
+            sweep = (total, order, ends)
+    swept = sweep[0] <= 64 * cells
+    if not swept:
+        locator = vtkStaticCellLocator()
+        # Left automatic this is the difference between 32 candidates a
+        # triangle and 224, the difference between minutes and half an hour.
+        locator.SetNumberOfCellsPerNode(4)
+        locator.SetDataSet(polydata)
+        locator.BuildLocator()
+        neighbours = vtkIdList()
+        bounds = [0.0] * 6
 
-    found = 0
-    locations: list[tuple] = []
-    neighbours = vtkIdList()
-    bounds = [0.0] * 6
+    crossing: list[tuple] = []
 
-    for index in range(cells):
-        if index % 256 == 0:
-            progress = f'{index:,} of {cells:,} triangles'
+    for step in range(cells):
+        if step % 256 == 0:
+            progress = f'{step:,} of {cells:,} triangles'
             try:
                 budget.check_in(progress=progress)
             except (BudgetExceeded, Cancelled):
                 return None
-            budget.observe(within_shell_workload(cells, index))
-            budget.report(progress, index / max(cells, 1))
+            budget.observe(within_shell_workload(cells, step))
+            budget.report(progress, step / max(cells, 1))
 
-        polydata.GetCellBounds(index, bounds)
-        locator.FindCellsWithinBounds(bounds, neighbours)
-        total = neighbours.GetNumberOfIds()
-        if total < 2:
-            continue
-        candidates = np.fromiter(
-            (neighbours.GetId(slot) for slot in range(total)),
-            dtype=np.int64, count=total)
-        # Each pair is looked at once, from its lower index.
-        candidates = candidates[candidates > index]
+        if swept:
+            index = int(sweep[1][step])
+            candidates = sweep[1][step + 1:sweep[2][step]]
+        else:
+            index = step
+            polydata.GetCellBounds(index, bounds)
+            locator.FindCellsWithinBounds(bounds, neighbours)
+            total = neighbours.GetNumberOfIds()
+            if total < 2:
+                continue
+            candidates = np.fromiter(
+                (neighbours.GetId(slot) for slot in range(total)),
+                dtype=np.int64, count=total)
+            # Each pair is looked at once, from its lower index.
+            candidates = candidates[candidates > index]
         if candidates.size == 0:
             continue
         # A bin is coarser than a bounding box; this is the exact overlap.
@@ -809,17 +834,18 @@ def _within_shell_intersections(polydata, budget, *, sample_limit: int = 50):
         if candidates.size == 0:
             continue
 
-        left = triangles[index]
         for candidate in candidates:
-            right = triangles[candidate]
+            first, second = sorted((index, int(candidate)))
+            left, right = triangles[first], triangles[second]
             if (vtkTriangle.TrianglesIntersect(left[0], left[1], left[2],
                                                right[0], right[1], right[2])
                     and _crossing_confirmed(left, right)):
-                found += 1
-                if len(locations) < sample_limit:
-                    locations.append(tuple(float(value)
-                                           for value in left.mean(axis=0)))
-    return found, locations, cells
+                crossing.append((first, second))
+    # in the order of the triangles, whichever way they were gone through
+    crossing.sort()
+    locations = [tuple(float(value) for value in triangles[first].mean(axis=0))
+                 for first, _second in crossing[:sample_limit]]
+    return len(crossing), locations, cells
 
 
 def _crossing_confirmed(left, right) -> bool:
@@ -1754,17 +1780,35 @@ def check_all(polydata, *, target_cell_size: float | None = None,
     # it to say which way the surface failed to close. Handing the finding on
     # costs nothing, spares a second walk of every edge on every import, and
     # means the two sentences cannot disagree about the same surface.
+    findings: list = []
+    closure = None
+
+    def said(part, words):
+        # DP-9089: a large surface stayed under one unmoving bar for minutes
+        if budget is not None:
+            budget.report(f'Checking the surface: {words}', part / 8)
+
+    said(0, 'open edges')
     closure = surface_not_closed(polydata)
-    return [
-        open_edges(polydata), closure,
-        non_manifold_edges(polydata), duplicate_points(polydata),
-        dropped_facets(polydata, source_file),
-        *triangle_quality(polydata), orientation(polydata), shells_and_fragments(polydata),
-        self_intersections(polydata, budget=budget), unit_sanity(polydata),
-        fluid_seed(polydata, closure),
-        small_features_vs_target(polydata, target_cell_size),
-        planar_section(polydata),
-    ]
+    findings += [open_edges(polydata), closure]
+    said(1, 'edges and points')
+    findings += [non_manifold_edges(polydata), duplicate_points(polydata)]
+    said(2, 'facets')
+    findings += [dropped_facets(polydata, source_file)]
+    said(3, 'triangle quality')
+    findings += [*triangle_quality(polydata)]
+    said(4, 'face directions')
+    findings += [orientation(polydata)]
+    said(5, 'separate parts')
+    findings += [shells_and_fragments(polydata)]
+    said(6, 'crossing triangles')
+    findings += [self_intersections(polydata, budget=budget),
+                 unit_sanity(polydata)]
+    said(7, 'inside and small features')
+    findings += [fluid_seed(polydata, closure),
+                 small_features_vs_target(polydata, target_cell_size),
+                 planar_section(polydata)]
+    return findings
 
 
 def _distance(a, b):

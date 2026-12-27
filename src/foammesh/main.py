@@ -509,6 +509,9 @@ def main():
     # DP-6120: the wheel scrolls a settings column, not the box under it.
     from foammesh.view import wheel_guard
     wheel_guard.install(application)
+    # DP-9447: a list's menu and tooltip show its entries whole.
+    from foammesh.view.theming import combo_lists
+    combo_lists.install(application)
     # DP-6589: no dialog or pop-up opens taller than the screen's free area.
     from foammesh.view.theming import fit_screen
     fit_screen.install(application)

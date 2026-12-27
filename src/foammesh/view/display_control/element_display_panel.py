@@ -30,6 +30,7 @@ from foammesh.view.label_note import LabelNote
 from foammesh.view.theming.metrics import GAP, GAP_TIGHT, CompactDoubleSpinBox
 from foammesh.core.gmsh import session_display as sd
 from foammesh.core.mesh import element_display as ed
+from foammesh.core.quantities import count_text
 
 LEGEND_KEY = 'elementColours'
 #: DP-6603. Number boxes hold 1-6 digit values, so they are about 80 px wide.
@@ -53,6 +54,20 @@ def _spin(name, low, high, value, decimals=2, step=1.0):
 class _Bridge(QObject):
     done = Signal(object)
     failed = Signal(str)
+
+
+#: DP-9291. A mesh of more cells than this is read off the GUI thread.
+BACKGROUND_CELLS = 500_000
+
+
+def sceneCells() -> int:
+    """The cells of the mesh in the viewport, 0 when that is not known."""
+    try:
+        from foammesh.app import app
+
+        return int(app.window.meshManager.getNumberOfCells())
+    except Exception:                                       # noqa: BLE001
+        return 0
 
 
 def sceneSource(manager) -> ed.ElementSource:
@@ -544,6 +559,24 @@ class ElementDisplayPanel(QWidget):
             threading.Thread(target=work, name='element-display',
                              daemon=True).start()
             return
+        cells = sceneCells()
+        if self._provider is not None and cells > BACKGROUND_CELLS:
+            # DP-9291. Read and built aside, so the window answers meanwhile.
+            self._busy = True
+            self._say(self.tr('Building the elements of {0}…').format(
+                count_text(cells, 'cell')))
+            provider = self._provider
+
+            def read():
+                try:
+                    self._bridge.done.emit(provider())
+                except Exception as error:               # noqa: BLE001
+                    self._bridge.failed.emit(str(error)
+                                             or type(error).__name__)
+
+            threading.Thread(target=read, name='element-display',
+                             daemon=True).start()
+            return
         try:
             if self._provider is None:
                 raise ValueError('There is no mesh in the viewport yet.')
@@ -595,6 +628,38 @@ class ElementDisplayPanel(QWidget):
             self.request()
         return True
 
+    def sessionMeshShown(self) -> bool:
+        """DP-9348. The mesh on screen is the Gmsh session's, and its
+        elements can be read."""
+        return self._gmshHandover is not None and self._onGmshSession()
+
+    def showElements(self) -> None:
+        """Tick *Show elements*; ``changed`` says when they are drawn."""
+        self._show.setChecked(True)
+
+    #: DP-9309. A colouring asked for before the elements were drawn.
+    _wantColour = None
+
+    def showColoured(self, mode) -> None:
+        """Show the elements, coloured by *mode* once they are drawn."""
+        self._wantColour = mode
+        if self._source is None:
+            self._tick(True)
+            self.setShown(True)
+        else:
+            self._pickColour()
+
+    def _pickColour(self) -> None:
+        mode, self._wantColour = self._wantColour, None
+        if mode is None:
+            return
+        index = self._colour.findData(mode)
+        if index >= 0:
+            self._colour.setCurrentIndex(index)
+        else:
+            self._say(self.tr('This mesh has not been partitioned.'))
+        self.changed.emit()
+
     def showSource(self, source) -> dict:
         """Draw *source* and fit the controls to it."""
         from foammesh.rendering.gmsh_mesh_view import GmshMeshView
@@ -608,7 +673,9 @@ class ElementDisplayPanel(QWidget):
             self._tick(True)
         self._setNotice('')
         self.updateGeometry()
-        return self._draw()
+        drawn = self._draw()
+        self._pickColour()
+        return drawn
 
     def clear(self) -> None:
         self._turn += 1
@@ -621,6 +688,18 @@ class ElementDisplayPanel(QWidget):
             offer(False)
         self._dropLegend()
         self._say('')
+        self._fadeFullMesh()
+
+    def _fadeFullMesh(self) -> None:
+        """DP-9095. The full mesh fades while shrunk elements are drawn."""
+        from foammesh.rendering.actor_info import setMeshShrunk
+
+        setMeshShrunk(self._source is not None
+                      and self._show.isChecked()
+                      and self._options.explode < 1.0)
+        refresh = getattr(self._view, 'refresh', None)
+        if callable(refresh):
+            refresh()
 
     def forgetCase(self) -> None:
         """DP-8168. What was drawn of the last mesh, and how, goes with it."""
@@ -753,6 +832,7 @@ class ElementDisplayPanel(QWidget):
             said += ' ' + self.tr('Its nodes have no numbers to show: only '
                                   'the patches of this mesh are loaded.')
         self._say(said)
+        self._fadeFullMesh()
         self.changed.emit()
         return report
 

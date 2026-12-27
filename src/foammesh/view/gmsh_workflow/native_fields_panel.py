@@ -82,6 +82,8 @@ class FieldGraphView(QWidget):
         self.setMinimumHeight(max(60, depth * (self.BOX_HEIGHT + self.GAP_Y)
                                   + self.GAP_Y))
         self.setAccessibleDescription(self.description())
+        # DP-9329. A map of one field is an unlabelled box under its values.
+        self.setVisible(len(self._rows) > 1)
         self.update()
 
     def layoutData(self) -> dict:
@@ -490,8 +492,15 @@ class NativeFieldsPanel(StoredListEdit, QWidget):
         # Q3: a greyed type cannot be added; one already in the table stays.
         if gmsh_type in dict(self.listed_types()) and not dict(
                 self.listed_types())[gmsh_type]:
-            raise catalogue.FieldRefusal(
-                catalogue.inactive_reason(gmsh_type, *self._algorithms))
+            reason = catalogue.inactive_reason(gmsh_type, *self._algorithms)
+            kind = catalogue.TYPES[gmsh_type]
+            if kind.needs_build and reason == kind.needs_reason:
+                # DP-9176. The reason says a row is kept; none was added.
+                reason = self.tr(
+                    'Nothing was added: this Gmsh was built without the {0} '
+                    'library, which {1} needs.').format(
+                        kind.needs_build.lower(), kind.title)
+            raise catalogue.FieldRefusal(reason)
         base = gmsh_type[0].lower() + gmsh_type[1:]
         row = catalogue.new_row(gmsh_type,
                                 pa3_routes.next_name(self._rows, base))
@@ -553,6 +562,14 @@ class NativeFieldsPanel(StoredListEdit, QWidget):
                     item.setToolTip(unsupported[:1].upper()
                                     + unsupported[1:] + '.')
                 kindItem.setText(kind.title + self.tr(' (not run here)'))
+                if kind.gmsh == catalogue.AUTOMATIC_TYPE:
+                    # DP-9293. Its computed field does size the mesh.
+                    kindItem.setText(kind.title
+                                     + self.tr(' (computed)'))
+                    for item in (name, kindItem, on):
+                        item.setToolTip(item.toolTip() + ' ' + self.tr(
+                            'The field that Compute works out sizes the '
+                            'mesh.'))
             for column, item in enumerate((name, kindItem, back, on)):
                 self._table.setItem(index, column, item)
         self._filling = False
@@ -566,7 +583,8 @@ class NativeFieldsPanel(StoredListEdit, QWidget):
         self._graph.setRows(self._rows)
         hidden = sum(1 for r in self._rows if not r.get('enabled', True))
         unsupported = sum(1 for r in self._rows
-                          if catalogue.TYPES[r['type']].refusal)
+                          if catalogue.TYPES[r['type']].refusal
+                          and r['type'] != catalogue.AUTOMATIC_TYPE)
         self._summary.setText(
             count_text(len(self._rows), self.tr('size field'))
             + (self.tr(', %1 switched off').replace('%1', str(hidden))

@@ -413,6 +413,8 @@ class SnappyMeshingEngine:
     #: Plan 36 RP11. A snappy region is the space a seed point picks out.
     regions_are_solids = False
     publishes_native_mesh_file = False
+    keeps_wrap_triangles = False
+    empties_nested_zones = True
     in_process_stages = ()
     #: Plan 54 T2/T3. snappy meshes the facets a CAD import is tessellated
     #: into, so how fine they are is its question (Gmsh reads the CAD).

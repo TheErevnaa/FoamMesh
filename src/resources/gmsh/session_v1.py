@@ -171,6 +171,7 @@ _MUTATING_SESSION = ('session.import', 'session.script',
                      'session.regularize', 'session.remove_elements',
                      'session.delete_entity_mesh',
                      'session.reclassify_subset', 'session.quad_layout',
+                     'session.mend_poor_cells',              # DP-9210
                      # Plan 48 GM16b: the CVT apply, logged and replayed
                      # (cvt_run only writes files and stays out).
                      'session.cvt_apply',
@@ -674,10 +675,26 @@ def changes_the_mesh(request: dict) -> bool:
     return last not in _SET_A_VIEW
 
 
+def _box_without_free_points(gmsh):
+    """DP-9321. The box of the model, a point that bounds no curve left out:
+    a point placed by hand does not change the size of the model."""
+    curves = gmsh.model.getEntities(1)
+    used = {tag for _dim, tag in gmsh.model.getBoundary(
+        curves, combined=False, oriented=False)} if curves else set()
+    if all(tag in used for _dim, tag in gmsh.model.getEntities(0)):
+        return gmsh.model.getBoundingBox(-1, -1)
+    boxes = [gmsh.model.getBoundingBox(dim, tag)
+             for dim, tag in gmsh.model.getEntities() if dim > 0]
+    if not boxes:
+        return ()
+    return ([min(box[at] for box in boxes) for at in range(3)]
+            + [max(box[at] for box in boxes) for at in range(3, 6)])
+
+
 def _model_bounds(gmsh):
     """``[xmin, xmax, ymin, ymax, zmin, zmax]`` of the model, or ``None``."""
     try:
-        box = [float(v) for v in gmsh.model.getBoundingBox(-1, -1)]
+        box = [float(v) for v in _box_without_free_points(gmsh)]
     except Exception:                                      # noqa: BLE001
         return None
     if len(box) != 6 or not all(abs(v) < 1e30 for v in box):
@@ -2113,6 +2130,8 @@ class Session(SessionOptionsMixin, SessionReadersMixin, SessionGeometryMixin,
         try:
             result = builder.apply(gmsh, kind, params)
         except builder.BuildError as error:
+            if getattr(error, 'emptied', False):
+                self._put_back()                               # DP-9445
             raise ValueError(str(error)) from error
         finally:
             gmsh.option.setNumber('General.AbortOnError', abort)

@@ -17,6 +17,8 @@ the entry is good.
 """
 from __future__ import annotations
 
+from itertools import count
+
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QFormLayout, QGridLayout, QLabel, QWidget,
@@ -27,6 +29,12 @@ from foammesh.core import display_unit
 INVALID_PROPERTY = 'foammeshInvalid'
 _NOTE = 'inlineNote'
 _BANNER = 'inlineBanner'
+#: DP-9056. On a field and on its note: the number that joins the two. The
+#: note itself was kept in a property of the field. That is a bare pointer:
+#: the note is deleted with its window, a form's field goes on into the next
+#: window, and reading the property then ended the program.
+_LINK = '_inlineNoteId'
+_ids = count(1)
 
 
 def _repolish(widget) -> None:
@@ -69,24 +77,34 @@ class _Follower(QObject):
         return False
 
 
+def _held_note(field: QWidget) -> QLabel | None:
+    """The note of *field* in the window that shows it now, if it has one."""
+    link = field.property(_LINK)
+    if not link:
+        return None
+    for note in field.window().findChildren(
+            QLabel, _NOTE, Qt.FindChildOption.FindDirectChildrenOnly):
+        if note.property(_LINK) == link:
+            return note
+    return None
+
+
 def _note_for(field: QWidget) -> QLabel | None:
     window = field.window()
     if window is None:
         return None
-    note = field.property('_inlineNote')
-    if isinstance(note, QLabel):
-        try:
-            note.objectName()
-            return note
-        except RuntimeError:
-            pass
+    note = _held_note(field)
+    if note is not None:
+        return note
     note = QLabel(window)
     note.setObjectName(_NOTE)
     note.setTextFormat(Qt.TextFormat.PlainText)
     note.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
     note.setAutoFillBackground(True)
     note.hide()
-    field.setProperty('_inlineNote', note)
+    if not field.property(_LINK):
+        field.setProperty(_LINK, next(_ids))
+    note.setProperty(_LINK, field.property(_LINK))
     _Follower(field, note)
     return note
 
@@ -135,12 +153,9 @@ def is_invalid(field: QWidget) -> bool:
 
 
 def message_of(field: QWidget) -> str:
-    note = field.property('_inlineNote')
-    try:
-        return note.text() if isinstance(note, QLabel) and note.isVisibleTo(
-            note.parentWidget()) else ''
-    except RuntimeError:
-        return ''
+    note = _held_note(field)
+    return note.text() if note is not None and note.isVisibleTo(
+        note.parentWidget()) else ''
 
 
 def clear_invalid(field: QWidget) -> None:
@@ -150,13 +165,10 @@ def clear_invalid(field: QWidget) -> None:
         field.setProperty(INVALID_PROPERTY, False)
         field.setAccessibleDescription('')
         _repolish(field)
-    note = field.property('_inlineNote')
-    try:
-        if isinstance(note, QLabel):
-            note.hide()
-            note.setText('')
-    except RuntimeError:
-        pass
+    note = _held_note(field)
+    if note is not None:
+        note.hide()
+        note.setText('')
 
 
 # -- a refusal that belongs to no single field ------------------------------ #

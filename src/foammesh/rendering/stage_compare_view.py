@@ -97,6 +97,12 @@ class StageCompareView:
             label.PickableOff()
             label.GetTextProperty().SetFontSize(14)
             label.GetTextProperty().SetJustificationToCentered()
+            # DP-9182. White on its own dark ground: the name is read over
+            # the mesh and on a light background.
+            label.GetTextProperty().SetColor(1.0, 1.0, 1.0)
+            label.GetTextProperty().SetBold(True)
+            label.GetTextProperty().SetBackgroundColor(0.1, 0.1, 0.12)
+            label.GetTextProperty().SetBackgroundOpacity(0.8)
             bounds = data.GetBounds() if data.GetNumberOfPoints() else (
                 0, 0, 0, 0, 0, 0)
             centre = np.array([(bounds[0] + bounds[1]) / 2,

@@ -36,6 +36,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping, Sequence
 
+from foammesh.core.geometry.prepared import written_names
 from foammesh.core.quantities import agreeing
 
 #: The six faces of one hexahedral block, as *local* vertex indices, in
@@ -788,11 +789,16 @@ class BackgroundTopology:
             if patch.role and patch.role in ROLE_TYPES:
                 allowed = ROLE_TYPES[patch.role]
                 if patch.patch_type not in allowed:
+                    label = str(patch.origin_label or '')
+                    control = (
+                        f'on the Base grid page, under Expert settings, set '
+                        f'"{label[0].upper()} {label[1:].lower()} type" to '
+                        if len(label) == 4 and label[1:] in ('Min', 'Max')
+                        else 'give the patch the type ')
                     found.append(
                         f'background patch {patch.name!r} is declared '
                         f'{patch.role} but written as an OpenFOAM '
-                        f'{patch.patch_type!r} patch; {patch.role} needs '
-                        f'{" or ".join(sorted(allowed))}')
+                        f'{patch.patch_type!r} patch; {control}{" or ".join(sorted(allowed))}')
             for face in patch.faces:
                 key = frozenset(face)
                 if key not in owners:
@@ -1062,28 +1068,6 @@ def block_grading(item, axis: str) -> GradingSpec:
     return parse_grading(_read(item, f'grading{axis}'))
 
 
-def written_names(names) -> dict[str, str]:
-    """``{name typed: name written}`` for the boundaries of one background mesh.
-
-    DP-7810. The names went into blockMeshDict as typed: a space, a slash or a
-    leading digit stopped blockMesh, and a letter with a mark on it made a
-    mesh the export could not read. They are written as the names of surfaces
-    are. Of two names that make one word the second is numbered; one name
-    typed twice stays one, for the check of the topology to refuse.
-    """
-    from foammesh.core.geometry.prepared import solver_stem
-
-    names = list(dict.fromkeys(name for name in names if name))
-    words: dict[str, str] = {}
-    for name in sorted(names, key=lambda name: solver_stem(name) != name):
-        word = stem = solver_stem(name)
-        number = 2
-        while word in words.values():
-            word, number = f'{stem}_{number}', number + 1
-        words[name] = word
-    return words
-
-
 def typed_names(document) -> list[str]:
     """The names of the background boundaries of *document*, as typed."""
     base = (document or {}).get('baseGrid') or {}
@@ -1113,8 +1097,14 @@ def from_records(base_grid, *, scale=1) -> 'BackgroundTopology | None':
             'the background mesh names blocks but no vertices')
 
     blocks = []
-    for item in blocks_raw:
-        indices = parse_indices(_read(item, 'vertices'), expected=8)
+    for number, item in enumerate(blocks_raw, start=1):
+        # DP-9073. The words say which block, or patch, they are about.
+        name = str(_read(item, 'name', '') or '').strip()
+        try:
+            indices = parse_indices(_read(item, 'vertices'), expected=8)
+        except BackgroundMeshError as error:
+            raise BackgroundMeshError(
+                f'block {name or number}: {error}') from error
         counts = (_read(item, 'numCellsX', 1), _read(item, 'numCellsY', 1),
                   _read(item, 'numCellsZ', 1))
         grading = tuple(block_grading(item, axis) for axis in 'XYZ')
@@ -1132,9 +1122,13 @@ def from_records(base_grid, *, scale=1) -> 'BackgroundTopology | None':
     words = written_names(str(_read(item, 'name', '') or '').strip()
                           for item in _records(base_grid('patches')))
     for item in _records(base_grid('patches')):
-        faces = tuple(
-            tuple(parse_indices(chunk, expected=4))
-            for chunk in _face_chunks(_read(item, 'faces')))
+        try:
+            faces = tuple(
+                tuple(parse_indices(chunk, expected=4))
+                for chunk in _face_chunks(_read(item, 'faces')))
+        except BackgroundMeshError as error:
+            raise BackgroundMeshError(
+                f'patch {_read(item, "name", "")!r}: {error}') from error
         role = str(_read(item, 'category', '') or '')
         name = str(_read(item, 'name', '') or '').strip()
         boundary.append(BoundaryFace(
@@ -1165,4 +1159,3 @@ def _face_chunks(text) -> list[str]:
     return [chunk for chunk in
             (part.strip().lstrip('(').strip() for part in raw.split(')'))
             if chunk]
-

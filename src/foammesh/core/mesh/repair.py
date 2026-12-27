@@ -100,6 +100,22 @@ class RepairRequest:
                 raise ValueError(f'cell set does not exist: {self.cell_set}')
 
 
+def named_cell_sets(case) -> list[str]:
+    """The names of the cell sets the mesh of *case* holds (DP-9088)."""
+    folder = Path(case) / 'constant' / 'polyMesh' / 'sets'
+    if not folder.is_dir():
+        return []
+    found = []
+    for path in sorted(folder.iterdir()):
+        if not path.is_file() or not _SET_NAME.fullmatch(path.name):
+            continue
+        with path.open('rb') as stream:
+            head = stream.read(2000)
+        if b'faceSet' not in head and b'pointSet' not in head:
+            found.append(path.name)
+    return found
+
+
 @dataclass(frozen=True)
 class RepairRun:
     request: RepairRequest

@@ -982,17 +982,20 @@ class MeshingMethodBranch(QObject):
     def rowActions(self, token: str) -> list:
         """``(object name, label, enabled, tooltip, callback)`` per action."""
         token = self.resolveToken(token)
-        if self._branch is None or token is None:
+        if self._branch is None:
             return []
         undo = self._branch.undoAvailable()
         restore = (
             'outlineUndoUnlock', self.tr(self.UNDO_ACTION), bool(undo),
             '' if undo else self.tr('There is no unlock to undo.'),
             self._branch.requestUndoUnlock if undo else None)
-        if not str(token).startswith(TASK_TOKEN_PREFIX):
+        if token is None or not str(token).startswith(TASK_TOKEN_PREFIX):
             # DP-8260. A step before the mesher's own (1. Geometry): its
             # unlock says that a right click on a step takes it back.
-            return [restore] if undo else []
+            # DP-9341. The same menu as on every other step.
+            return [('outlineUnlockStep', self.tr(self.UNLOCK_ACTION), False,
+                     self.tr('A locked step here is unlocked by its padlock.'),
+                     None), restore]
         target = self.unlockTarget(token)
         actions = [(
             'outlineUnlockStep', self.tr(self.UNLOCK_ACTION), target is not None,

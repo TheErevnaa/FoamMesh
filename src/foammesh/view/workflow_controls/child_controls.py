@@ -12,7 +12,8 @@ from collections.abc import Mapping
 from math import isclose
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QCoreApplication, QEvent, QPoint, QSize, Qt, QTimer, Signal)
 from PySide6.QtGui import QColor, QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QGroupBox, QHBoxLayout, QHeaderView,
@@ -927,6 +928,35 @@ class ChildControlPanel(QGroupBox):
         layout = self._editorHost.layout()
         layout.invalidate()
         layout.activate()
+        QTimer.singleShot(0, self._showOpenForm)
+
+    def _showOpenForm(self) -> None:
+        """DP-9337. Bring the form just opened into the view of its page.
+
+        It opens under the table, near the foot of a page that scrolls: only
+        its first two rows were in sight, and nothing said there were more.
+        """
+        try:
+            host = self._editorHost
+            if self._inlineDialog is None or not host.isVisible():
+                return
+            area = self.parentWidget()
+            while area is not None and not isinstance(area, QScrollArea):
+                area = area.parentWidget()
+            if area is None or area.widget() is None:
+                return
+            # The page grows by the form first, or it cannot scroll to it.
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+            top = host.mapTo(area.widget(), QPoint(0, 0)).y()
+            bar = area.verticalScrollBar()
+            view = area.viewport().height()
+            if bar.value() <= top and (
+                    top + host.height() <= bar.value() + view):
+                return
+            bar.setValue(max(0, top - max(0, view - host.height()))
+                         if host.height() < view else top)
+        except RuntimeError:                  # the page went meanwhile
+            pass
 
     def _inlineFinished(self, result) -> None:
         accepted, before = self._inlineAccepted, self._openValues
@@ -1094,7 +1124,9 @@ class ChildControlPanel(QGroupBox):
                 ChildEditorDialog, greying_rules, relevance_rules)
 
             self._dialog = ChildEditorDialog(
-                self.title(), self._editors, self,
+                # DP-9082: a panel under a fold header has no title of its
+                # own, and its window had none either.
+                self.title() or self.accessibleName(), self._editors, self,
                 relevance=relevance_rules(self.collection_id),
                 annotations=self._annotations,
                 hidden=self.unread_rows,
@@ -1630,7 +1662,8 @@ class ChildControlPanel(QGroupBox):
                     getattr(entity, 'status', None))))
         if self._unscopedNote:
             # Whether there is prepared geometry at all: `_awaitsItsSides`.
-            state.append(('prepared', bool(self._scope_choices())))
+            state.append(('prepared', any(
+                choice[3] for choice in self._scope_choices())))
         return tuple(state)
 
     def _awaitsItsSides(self, row) -> bool:
@@ -1651,7 +1684,9 @@ class ChildControlPanel(QGroupBox):
         if not fields or any(not str(row.get(key) or '').strip()
                              for key in fields):
             return False
-        return not self._scope_choices(fields[0])
+        # DP-9354. After Unlock the prepared surfaces are still listed, as
+        # missing: none of them is one to judge the row against.
+        return not any(choice[3] for choice in self._scope_choices(fields[0]))
 
     def refresh(self) -> None:
         if self._live:
@@ -1965,7 +2000,11 @@ class ChildControlPanel(QGroupBox):
         # nothing to scroll. `rangeChanged` re-fits when one is needed.
         bar = self.table.horizontalScrollBar()
         scrollbar = bar.sizeHint().height() if bar.maximum() > 0 else 0
-        self.table.setFixedHeight(header + rows * row_height + scrollbar
+        # A row that wraps its words stands taller than the others.
+        drawn = min(self.table.rowCount(), rows)
+        body = (sum(self.table.rowHeight(row) for row in range(drawn))
+                + (rows - drawn) * row_height)
+        self.table.setFixedHeight(header + body + scrollbar
                                   + 2 * self.table.frameWidth())
 
     def _is_scope_field(self, key: str) -> bool:
@@ -2237,6 +2276,15 @@ class ChildControlPanel(QGroupBox):
             return
         if self._refuseWhileLocked():
             return
+        # DP-9081. A step that holds the row refuses the removal: said now,
+        # not after "Remove?" has been answered.
+        refusal = getattr(getattr(self, '_client', None),
+                          'removal_refusal', None)
+        if callable(refusal) and self.collection_id != 'geometry.items':
+            said = refusal(self.collection_id, keys)
+            if said:
+                self._tell(self.tr('Step locked'), said)
+                return
         question = (
             self.tr('Remove the selected item? The mesh made from it '
                     'is then out of date.') if len(keys) == 1 else

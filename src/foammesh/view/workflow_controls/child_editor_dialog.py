@@ -373,6 +373,9 @@ class ChildEditorDialog(QDialog):
     the viewport stays live while the form is open.
     """
 
+    #: DP-9073. A number box here says its own name in a refusal.
+    namesRefusals = True
+
     def __init__(self, title: str, editors: dict, parent=None,
                  relevance=None, annotations=None, hidden=None,
                  greyed=None, twoColumn=False, fieldWidgets=None):
@@ -720,6 +723,16 @@ class ChildEditorDialog(QDialog):
             # 14-row form (name, scope, mode, segments, law, coefficient ...).
             # The page scrolls; the form must not shrink to a slit inside it.
         self._compact = bool(compact)
+        # DP-9408. The panel has its own margins; the form's sides on top of
+        # them made the Volume form 12 px wider than the settings column.
+        outer = self.layout()
+        if outer is not None:
+            if not hasattr(self, '_floatingMargins'):
+                self._floatingMargins = outer.contentsMargins()
+            sides = self._floatingMargins
+            outer.setContentsMargins(
+                0 if compact else sides.left(), sides.top(),
+                0 if compact else sides.right(), sides.bottom())
         self._fitVectorRows()
         self._fitDockedHeight()
 
@@ -977,7 +990,10 @@ class ChildEditorDialog(QDialog):
                         self._hiddenByRules.add(note)
             self._form.setRowVisible(row, visible)
         self._applyGreying()
-        self.adjustSize()
+        # DP-9312. Docked, the column gives the width; sizing the form to
+        # its hint left it 370 px wide in a 281 px page.
+        if not self.isCompact():
+            self.adjustSize()
         self._fitDockedHeight()   # DP-6620
 
     def _applyGreying(self) -> None:

@@ -24,6 +24,7 @@ from shell_topology import bounding_box, point_in_shell
 
 from .common import (LayerFold, LayerPlanRefusal, MeshFailure)
 from . import flat_faces
+from .extruding import extrude_once, with_shared_sides
 from .roles import BAFFLE, INTERNAL
 from .sharp_tips import words
 from .threads import draw, mesh
@@ -588,10 +589,12 @@ class LayersStage:
                 calls.extend((stack, signed, tags, scales, again)
                              for signed, tags, _flipped in groups)
         self.layer_scale_views, self.layer_scales_due = [], []
+        self.layer_view_walls = {}
         self.layer_scale_fillers = []
         self.layer_calls = []
         try:
             extruded = []
+            merged = False
             columns = []
             column_volumes = []
             for stack, signed, tags, scales, again in calls:
@@ -605,8 +608,8 @@ class LayersStage:
                     # Plan 50 IP28: the view scales the stack node by node.
                     # DP-8295: the second set of normals.
                     arguments += [again] + ([view] if view >= 0 else [])
-                produced = list(gmsh.model.geo.extrudeBoundaryLayer(
-                    *arguments))
+                produced, once = extrude_once(gmsh, arguments)
+                merged = merged or once
                 extruded.extend(produced)
                 # DP-74. The inner face of each stack, paired with the wall it
                 # grew from. The pairing only holds within one call: the two
@@ -640,6 +643,8 @@ class LayersStage:
             # A surface pass that finds no view at the place stops in Gmsh.
             self.place_layer_views(self.layer_scales_due)
             gmsh.model.geo.synchronize()
+            if merged:
+                extruded = with_shared_sides(gmsh, extruded)
         except Exception as error:
             # DP-404. Where the two senses were put in one call and the call
             # still would not run, the contact is the thing to say: it is the
@@ -656,6 +661,7 @@ class LayersStage:
                 'the boundary-layer extrusion produced no inner surfaces, so '
                 'the core volume cannot be rebuilt')
         top_tags = [tag for _dim, tag in tops]
+        inner = set(top_tags)
         # DP-8368. Gmsh also gives back the wall itself where the normal was
         # turned with the sign of its tag. A wall is no side of the layers:
         # its edges lost their mesh with them, and a volume pass after a
@@ -663,7 +669,7 @@ class LayersStage:
         walls = {base for base, _top in columns}
         laterals = list(dict.fromkeys(
             tag for dim, tag in extruded
-            if dim == 2 and tag not in set(top_tags)
+            if dim == 2 and tag not in inner
             and abs(int(tag)) not in walls))
         core_planes = {}
         if many:
@@ -2168,6 +2174,8 @@ class LayersStage:
             radius = 3.0 * total
         view = gmsh.view.add('foammesh-layer-scale')
         self.layer_scale_views.append(view)
+        self.layer_view_walls = {
+            **getattr(self, 'layer_view_walls', {}), view: len(tags)}
         index = int(gmsh.view.getIndex(view))
         if uniform and not later and not self.layer_scales_due:
             self.write_layer_scale(view, (), caps, radius)
@@ -2186,12 +2194,19 @@ class LayersStage:
 
     def write_layer_scale(self, view, samples, caps, radius):
         """The field of :mod:`layer_scale` as the list data of *view*."""
-        from layer_scale import ScaleField, list_data, octree_leaves
-        field = ScaleField(samples, caps, radius)
-        # A quarter radius: the plateau of a cut is half a radius wide.
-        leaves = octree_leaves(field, self.gmsh.model.getBoundingBox(-1, -1),
-                               radius / 4.0)
+        from layer_scale import fitted_leaves, list_data
+        field, leaves = fitted_leaves(
+            samples, caps, radius, self.gmsh.model.getBoundingBox(-1, -1),
+            getattr(self, 'layer_view_walls', {}).get(view, 1))
         self.gmsh.view.addListData(view, 'SH', *list_data(leaves))
+        if caps and field.radius > radius:
+            wider = (
+                'the model has so many small surfaces that the boundary layer '
+                f'is thin up to {field.radius:.4g} m around each place where '
+                f'it folded, not {radius:.4g} m: Gmsh would need too much '
+                'memory for less')
+            if wider not in self.warnings:
+                self.warnings.append(wider)
         return field
 
     def fill_layer_scales(self):

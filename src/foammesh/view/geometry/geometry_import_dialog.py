@@ -4,7 +4,8 @@
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt
-from PySide6.QtWidgets import (QAbstractSpinBox, QDialog, QDialogButtonBox,
+from PySide6.QtWidgets import (QAbstractSpinBox, QComboBox, QDialog,
+                               QDialogButtonBox,
                                QFileDialog, QFormLayout, QLabel,
                                QListWidgetItem, QMessageBox, QWidget)
 
@@ -126,8 +127,20 @@ class ImportDialog(QDialog):
 
         for label, value in UNIT_CHOICES:
             self._ui.unit.addItem(label, value)
-        self._ui.unit.setCurrentIndex(
-            self._ui.unit.findData(app.settings.getRecentImportUnit()))
+        # DP-9331. No unit stands chosen: a file that carries none is brought
+        # in only with the unit the person picked.
+        self._ui.unit.setPlaceholderText(self.tr('Choose a unit'))
+        self._ui.unit.setCurrentIndex(-1)
+        #: DP-9331. ``{file: its own unit box}``, offered when the files'
+        #: sizes point to different units.
+        self._ownUnits = {}
+        self._ownUnitRows = QWidget(self)
+        self._ownUnitRows.setObjectName('fileUnits')
+        self._ownUnitForm = QFormLayout(self._ownUnitRows)
+        self._ownUnitForm.setContentsMargins(0, 0, 0, 0)
+        self._ownUnitRows.setVisible(False)
+        layout.insertWidget(layout.indexOf(self._ui.unitRow) + 1,
+                            self._ownUnitRows)
         self._ui.buttonBox.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
         # DP-6596 (dialog review 2026-12-04). Feature angle was a text box
         # with an integer validator and no unit; DP-637 had to refuse at OK
@@ -316,7 +329,63 @@ class ImportDialog(QDialog):
         """
         if all(path.suffix.lower() in SELF_DESCRIBING for path in self.files()):
             return 'm'
-        return self._ui.unit.currentData() or 'm'
+        chosen = self._ui.unit.currentData()
+        if chosen:
+            return chosen
+        own = [box.currentData() for box in self._ownUnits.values()]
+        return next((unit for unit in own if unit), 'm')
+
+    def unitFor(self, path) -> str:
+        """DP-9331. The unit of *path*: its own where one was picked for it,
+        else the one chosen for all the files."""
+        box = self._ownUnits.get(Path(path))
+        return (box.currentData() if box is not None else None) or self.unit()
+
+    def _unitMissing(self) -> bool:
+        """A file without a unit of its own has none chosen for it."""
+        if self._ui.unit.currentData():
+            return False
+        return any(
+            self._ownUnits.get(path) is None
+            or not self._ownUnits[path].currentData()
+            for path in self.files()
+            if path.suffix.lower() not in SELF_DESCRIBING)
+
+    def _allowOk(self, *_args):
+        self._ui.buttonBox.button(
+            QDialogButtonBox.StandardButton.Ok).setEnabled(
+                bool(self.files()) and not self._unitMissing())
+
+    def _offerOwnUnits(self, boxes):
+        """DP-9331. A unit box per file, where the files' sizes point to
+        different units; "As above" takes the one chosen for all."""
+        while self._ownUnitForm.rowCount():
+            self._ownUnitForm.removeRow(0)
+        self._ownUnits = {}
+        guesses = {}
+        for path, box in boxes.items():
+            size = _diagonalOf(box)
+            if size and path.suffix.lower() not in SELF_DESCRIBING:
+                guesses[path] = suggest_unit(size, _modelDiagonal()).unit
+        differ = len(set(guesses.values())) > 1 or bool(self._apart)
+        self._ownUnitRows.setVisible(differ)
+        if not differ:
+            return
+        for path in boxes:
+            if path.suffix.lower() in SELF_DESCRIBING:
+                continue
+            choice = QComboBox(self._ownUnitRows)
+            choice.setObjectName(f'fileUnit_{len(self._ownUnits)}')
+            choice.addItem(self.tr('As above'), None)
+            for label, value in UNIT_CHOICES:
+                choice.addItem(label, value)
+            choice.currentIndexChanged.connect(self._showSize)
+            choice.currentIndexChanged.connect(self._allowOk)
+            choice.currentIndexChanged.connect(self._growToFit)
+            name = QLabel(path.name, self._ownUnitRows)
+            name.setWordWrap(True)
+            self._ownUnitForm.addRow(name, choice)
+            self._ownUnits[path] = choice
 
     def featureAngle(self):
         # DP-6596. The box holds a whole number of degrees; it reaches the
@@ -328,6 +397,9 @@ class ImportDialog(QDialog):
         self._ui.select.clicked.connect(self._openFileDialog)
         self._ui.unit.currentIndexChanged.connect(self._showSize)
         self._ui.unit.currentIndexChanged.connect(self._refreshHint)
+        self._ui.unit.currentIndexChanged.connect(self._allowOk)
+        # DP-9331: the size line comes with the unit.
+        self._ui.unit.currentIndexChanged.connect(self._growToFit)
 
     def _openFileDialog(self):
         self._dialog = QFileDialog(self, self.tr('Select geometry file'), app.settings.getRecentImportDirectory(), ';;'.join(FILE_FILTERS))
@@ -347,8 +419,7 @@ class ImportDialog(QDialog):
         self._ui.files.clear()
         for f in files:
             self._ui.files.addItem(QListWidgetItem(f))
-
-        self._ui.buttonBox.button(QDialogButtonBox.StandardButton.Ok).setEnabled(True)
+        self._ui.unit.setCurrentIndex(-1)          # DP-9331: for these files
         self._refreshFilesHint()
 
         app.settings.updateRecentImportDirectory(Path(files[0]).parent)
@@ -356,24 +427,36 @@ class ImportDialog(QDialog):
                           if path.suffix.lower() in MEASURABLE}
         self._suggestUnit()
         self._showSize()
+        self._allowOk()
         self._growToFit()
 
-    def _growToFit(self):
+    def _growToFit(self, *_args):
         """DP-7601. Make room for what choosing the files put on the sheet.
 
         The unit hint and the size line appear then, and the sheet kept its
         size: "Split surface" stood in 57 of the 76 pixels it needs. It never
         gets smaller here, so a size the person gave it stays.
         """
+        # A row on screen keeps its old size hint until its own layout is
+        # asked again: the sheet was measured without the new unit hint.
+        for row in (self._ui.unitRow, self._ownUnitRows):
+            if row.layout() is not None:
+                row.layout().activate()
+                row.updateGeometry()
         layout = self.layout()
+        layout.invalidate()
         layout.activate()
+        screen = self.screen()
+        room = None if screen is None else screen.availableSize()
         wanted = self.size().expandedTo(self.sizeHint())
+        if room is not None:
+            wanted = wanted.boundedTo(room)
         if layout.hasHeightForWidth():
+            # For the width it will have, which the screen may have cut.
             wanted.setHeight(max(wanted.height(),
                                  layout.totalHeightForWidth(wanted.width())))
-        screen = self.screen()
-        if screen is not None:
-            wanted = wanted.boundedTo(screen.availableSize())
+        if room is not None:
+            wanted = wanted.boundedTo(room)
         self.resize(wanted.expandedTo(self.size()))
 
     def _receiveFoamCad(self, path, leftOut=0):
@@ -403,12 +486,20 @@ class ImportDialog(QDialog):
         if not paths:
             return ''
         cad = [path for path in paths if path.suffix.lower() not in MEASURABLE]
-        bounds = union_bounds(box for box in self._measured.values()
-                              if box is not None)
+        measured = {path: box for path, box in self._measured.items()
+                    if box is not None}
+        if measured and self._unitMissing():
+            return ''                     # DP-9331: no size before a unit
         size = ''
-        if bounds is not None:
-            unit = self._ui.unit.currentData() or 'm'
-            size = format_size(bounds, UNIT_TO_M.get(unit, 1.0))
+        if measured:
+            unit = self.unit()
+            factor = UNIT_TO_M.get(unit, 1.0)
+            # Each file in its own unit, written as one box.
+            bounds = union_bounds(
+                tuple(value * UNIT_TO_M.get(self.unitFor(path), 1.0) / factor
+                      for value in box)
+                for path, box in measured.items())
+            size = format_size(bounds, factor)
         if size:
             text = self.tr('Size: {0}').format(size)
             if len(paths) > 1:
@@ -448,6 +539,8 @@ class ImportDialog(QDialog):
         # import is the same for both engines; a mesher that cannot take the
         # mix refuses it on its own first page (choosing the engine), and the
         # Convert CAD to surface button on Geometry is the way through.
+        if self.files() and self._unitMissing():          # DP-9331
+            return self.tr('Choose the unit the files are written in.')
         return None
 
     def accept(self):
@@ -457,7 +550,7 @@ class ImportDialog(QDialog):
             return
         # Remembered so the next import opens on what this one used; the
         # measured suggestion still overrides it once files are chosen.
-        app.settings.updateRecentImportUnit(self._ui.unit.currentData() or 'mm')
+        app.settings.updateRecentImportUnit(self.unit())
         if self._routeRows is None:
             super().accept()
             return
@@ -517,6 +610,8 @@ class ImportDialog(QDialog):
         self._ui.unitRow.setVisible(not selfDescribing)
         if selfDescribing:
             self._ui.unitHint.setText('')
+            self._apart = []
+            self._offerOwnUnits({})
             return
 
         # The boxes read when the files were chosen (DP-1182), so no file is
@@ -528,20 +623,22 @@ class ImportDialog(QDialog):
             box for box in boxes.values() if box is not None))
         if diagonal is None:
             self._ui.unitHint.setText('')
+            self._offerOwnUnits({})
             return
         suggestion = suggest_unit(diagonal, _modelDiagonal())
         self._suggested = (suggestion, diagonal)
         self._apart = _tooSmallBeside(boxes, diagonal)
-        if suggestion.unit in UNIT_TO_M:
-            index = self._ui.unit.findData(suggestion.unit)
-            if index >= 0:
-                self._ui.unit.setCurrentIndex(index)
+        self._offerOwnUnits(boxes)
         self._showSuggestion(suggestion)
 
     def _showSuggestion(self, suggestion):
-        self._showHint(
-            suggestion.message if suggestion.confident
-            else self.tr('{0} Please check.').format(suggestion.message))
+        text = (suggestion.message if suggestion.confident
+                else self.tr('{0} Please check.').format(suggestion.message))
+        if not self._ui.unit.currentData():
+            label = dict((value, label) for label, value in UNIT_CHOICES)
+            text = self.tr('Suggested: {0}. {1}').format(
+                label.get(suggestion.unit, suggestion.unit), text)
+        self._showHint(text)
 
     def _showHint(self, text):
         """DP-8472. *text*, and after it the files whose own size does not
@@ -549,7 +646,7 @@ class ImportDialog(QDialog):
         files in millimetres came in as 0.005 mm without a word."""
         if self._apart:
             _suggestion, diagonal = self._suggested
-            unit = self._ui.unit.currentData()
+            unit = self._ui.unit.currentData() or _suggestion.unit
             shown = ', '.join(
                 f'{name} ({format_length_in(size, unit)})'
                 for name, size in self._apart[:3])
@@ -557,8 +654,8 @@ class ImportDialog(QDialog):
                 shown += self.tr(' and {0} more').format(len(self._apart) - 3)
             text = self.tr(
                 '{0} Very small beside the rest ({1}): {2}. All files here '
-                'get one unit; a file in another unit has to be imported on '
-                'its own. Please check.').format(
+                'get one unit unless one is picked for a file below. Please '
+                'check.').format(
                     text.removesuffix(self.tr(' Please check.')),
                     format_length_in(diagonal, unit), shown)
         self._ui.unitHint.setText(text)
@@ -574,7 +671,7 @@ class ImportDialog(QDialog):
             return
         suggestion, diagonal = held
         chosen = self._ui.unit.currentData()
-        if chosen == suggestion.unit:
+        if chosen is None or chosen == suggestion.unit:
             self._showSuggestion(suggestion)
             return
         if chosen not in UNIT_TO_M:
@@ -607,37 +704,9 @@ def format_length_in(raw_diagonal, unit) -> str:
 
 def _fileBounds(path):
     """The box of one STL/OBJ file in file units, or ``None``."""
-    import math
+    from foammesh.core.geometry.units import surface_bounds
 
-    from vtkmodules.vtkIOGeometry import vtkOBJReader, vtkSTLReader
-
-    from foammesh.core.geometry.importers.stl_importer import readable_stl
-
-    suffix = Path(path).suffix.lower()
-    if suffix == '.stl':
-        reader = vtkSTLReader()
-    elif suffix == '.obj':
-        reader = vtkOBJReader()
-    else:
-        return None
-    try:
-        if suffix == '.stl':
-            with readable_stl(path) as readable:                   # DP-7431
-                reader.SetFileName(str(readable))
-                reader.Update()
-        else:
-            reader.SetFileName(str(path))
-            reader.Update()
-        data = reader.GetOutput()
-        if data is None or data.GetNumberOfPoints() == 0:
-            return None
-        box = tuple(float(value) for value in data.GetBounds())
-        # DP-8864: a corner that is no number has no size to show.
-        return box if all(map(math.isfinite, box)) else None
-    except Exception:                                          # noqa: BLE001
-        # A file the reader cannot open is the import's problem to report,
-        # not the unit hint's. Fall through and leave the combo alone.
-        return None
+    return surface_bounds(path)
 
 
 def _diagonalOf(bounds):

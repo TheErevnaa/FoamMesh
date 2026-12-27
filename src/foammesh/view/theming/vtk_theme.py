@@ -232,9 +232,12 @@ def apply_triad_theme(cube, axes, tokens) -> None:
         cube.GetCubeProperty().SetColor(*fill)
         cube.GetTextEdgesProperty().SetColor(*stroke)
         cube.GetCubeProperty().SetEdgeColor(*stroke)
-        for face in ('X', 'Y', 'Z'):
+        # DP-9041. Each face is named, in the colour of its axis.
+        for face, token in (('X', 'triad.x'), ('Y', 'triad.y'),
+                            ('Z', 'triad.up')):
             for sign in ('Plus', 'Minus'):
-                getattr(cube, f'Get{face}{sign}FaceProperty')().SetColor(*fill)
+                getattr(cube, f'Get{face}{sign}FaceProperty')().SetColor(
+                    *rgb(tokens.value(token)))
     if axes is not None:
         colours = [rgb(tokens.value(name))
                    for name in ('triad.x', 'triad.y', 'triad.up')]

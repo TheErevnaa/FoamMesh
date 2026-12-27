@@ -94,13 +94,26 @@ def place_text(point) -> str:
         round(float(value), 9) + 0.0 for value in point)) + ') m'
 
 
+def _written_out(numbers) -> list[str]:
+    """DP-9406. Sizes too small (or large) for ``%.4g`` without an exponent:
+    "0.0001 x 9.972e-05" was two ways of writing one size. One decimal count,
+    enough for four figures of the largest."""
+    largest = max(map(abs, numbers))
+    places = max(places_for(largest, 4), 0)
+    return [f'{number:.{places}f}' for number in numbers]
+
+
 def format_group(values, separator: str = ' × ') -> str:
     """The aligned numbers joined, in the unit the largest of them wants."""
     numbers = [float(value) for value in values]
     if not numbers:
         return ''
     scale, suffix = unit_for(max(abs(number) for number in numbers))
-    body = separator.join(aligned(number * scale for number in numbers))
+    scaled = [number * scale for number in numbers]
+    texts = aligned(scaled)
+    if any('e' in text for text in texts):
+        texts = _written_out(scaled)
+    body = separator.join(texts)
     return f'{body} {suffix}'
 
 

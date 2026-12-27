@@ -180,6 +180,49 @@ def move_boundary(poly_mesh, matrix) -> bool:
     return True
 
 
+def turn_faces(poly_mesh, matrix) -> bool:
+    """Turn every face of a mirrored mesh; whether that was needed.
+
+    DP-9287. A face points from its owner to its neighbour by the order of
+    its points, and the mirror image of that order points the other way, so
+    every cell was inside out. The first point stays the first, by which the
+    two sides of a periodic pair know each other. Written as text whatever
+    the file was: each file of a mesh names its own format.
+    """
+    if not _mirrors(matrix):
+        return False
+    from foammesh.support.utils import replace_retrying
+
+    from . import poly_mesh_topology as topology
+
+    poly_mesh = Path(poly_mesh)
+    head = topology._head(poly_mesh, 'faces')
+    flat, offsets = topology._faces(poly_mesh, head, topology._Widths(), {})
+    offsets = np.asarray(offsets, dtype=np.int64)
+    sizes = np.diff(offsets)
+    first = np.repeat(offsets[:-1], sizes)
+    place = np.arange(len(flat), dtype=np.int64)
+    turned = np.asarray(flat)[np.where(
+        place == first, place, first + np.repeat(offsets[1:], sizes) - place)]
+    new = head.path.with_name('faces.turned')
+    with new.open('w', encoding='ascii', newline='\n') as stream:
+        stream.write(
+            'FoamFile\n{\n    format      ascii;\n    class       faceList;\n'
+            '    location    "constant/polyMesh";\n    object      faces;\n}\n\n'
+            f'{len(sizes)}\n(\n')
+        for start in range(0, len(sizes), 1 << 16):
+            part = sizes[start:start + (1 << 16)].tolist()
+            text = ''.join(f'{size}(' + ' '.join(['%d'] * size) + ')\n'
+                           for size in part)
+            stream.write(text % tuple(
+                turned[offsets[start]:offsets[start + len(part)]].tolist()))
+        stream.write(')\n')
+    replace_retrying(new, poly_mesh / 'faces')
+    if head.path.suffix == '.gz':
+        head.path.unlink()
+    return True
+
+
 def turned_pairs(case_path) -> list[tuple[str, list, float | None]]:
     """``[(name, axis, degrees)]`` of every pair of the current mesh whose
     sides are a turn apart: made in the mesh, or left for the export."""

@@ -252,14 +252,16 @@ def describe(found: BackgroundEstimate | None, *,
             'it.'.format(_length(found.cell), _length(found.largest_cell)))
     elif found.method and found.level and found.cell and found.near_cell:
         lines.append(
-            'Meshed at {0} ({1} levels coarser) outside the fine zone, and '
+            'Meshed at {0} ({1} {3} coarser) outside the fine zone, and '
             'refined back to {2} inside it.'.format(
-                _length(found.cell), found.level, _length(found.near_cell)))
+                _length(found.cell), found.level, _length(found.near_cell),
+                'level' if found.level == 1 else 'levels'))     # DP-9301
     elif found.level and found.cell and found.near_cell:
         lines.append(
-            'Far field meshed at {0} ({1} levels coarser); the box around the '
+            'Far field meshed at {0} ({1} {3} coarser); the box around the '
             'bodies is refined back to {2}.'.format(
-                _length(found.cell), found.level, _length(found.near_cell)))
+                _length(found.cell), found.level, _length(found.near_cell),
+                'level' if found.level == 1 else 'levels'))     # DP-9301
     elif found.cell:
         lines.append(f'Background cell: {_length(found.cell)}.')
     lines.append(

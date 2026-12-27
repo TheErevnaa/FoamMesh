@@ -589,6 +589,7 @@ class ViewportRail(QObject):
     #: The place of the bar along the top of the view, which the rail stands
     #: under where the two meet; ``ViewportToolEdges`` gives it.
     topBarRect = None
+    bottomBarRect = None
 
     def _ceiling(self) -> int:
         """The highest the rail may begin.
@@ -1015,8 +1016,9 @@ class ViewportRail(QObject):
                 top = under
                 size = popover.wantedSize(
                     QSize(room.width(), floor - top + POPOVER_MARGIN))
-            popover.setGeometry(right - size.width(), top,
-                                size.width(), size.height())
+            popover.setGeometry(right - size.width(), top, size.width(),
+                                self._aboveBottomBar(
+                                    top, right - size.width(), size.height()))
             popover.raise_()
             top += size.height() + POPOVER_MARGIN
         if self._transient:
@@ -1041,9 +1043,21 @@ class ViewportRail(QObject):
                 # Level with its button, clamped inside the clear rectangle.
                 high = floor - size.height() - POPOVER_MARGIN
                 y = max(low, min(anchor.y() - POPOVER_MARGIN, high))
-                popover.setGeometry(right - shift - size.width(), y,
-                                    size.width(), size.height())
+                left = right - shift - size.width()
+                popover.setGeometry(left, y, size.width(),
+                                    self._aboveBottomBar(y, left,
+                                                         size.height()))
                 popover.raise_()
+
+    def _aboveBottomBar(self, top: int, left: int, height: int) -> int:
+        """DP-9140. The height of a popover at (*left*, *top*) that ends
+        above the bottom bar where the bar reaches it."""
+        asked = getattr(self, 'bottomBarRect', None)
+        bar = asked() if callable(asked) else None
+        if bar is None or bar.isEmpty() or bar.right() < left \
+                or bar.top() <= top:
+            return height
+        return max(120, min(height, bar.top() - top - POPOVER_MARGIN))
 
     def _underTopBar(self, top: int, left: int) -> int:
         """DP-8836. Where a popover that begins at *left* may start: *top*, or

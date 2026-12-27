@@ -12,6 +12,7 @@ import copy
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
+import math
 import re
 
 from foammesh.core.quantities import count_text
@@ -615,6 +616,9 @@ class Farfield:
     radius: float = 1.0
     length: float = 2.0
     axis: tuple = (1.0, 0.0, 0.0)
+    #: DP-9111. The sides of the box one by one, as the specification has them.
+    each_side: bool = False
+    sides: tuple = ()
     #: DP-7715. How cells grow from the bodies to this domain
     #: (``core/gmsh/domain_growth``); empty while one size is kept.
     growth: dict = field(default_factory=dict)
@@ -626,7 +630,8 @@ class Farfield:
             enabled=self.enabled, shape=self.shape,
             centre_mode=self.centre_mode, centre=tuple(self.centre),
             padding=self.padding, radius=self.radius, length=self.length,
-            axis=tuple(self.axis), sealed_cavities=self.sealed_cavities)
+            axis=tuple(self.axis), sealed_cavities=self.sealed_cavities,
+            each_side=self.each_side, sides=tuple(self.sides))
 
     def to_dict(self) -> dict:
         # Plan 37 UF13. The padded box writes exactly the three keys it
@@ -1445,7 +1450,8 @@ def derive_farfield(values: dict, bbox=None) -> Farfield:
     enabled = bool(values.get('enabled', False))
     padding = float(values.get('padding', 2.0) or 0.0)
     shape = _enum(values.get('shape'), 'box')
-    if enabled and shape == 'box' and padding <= 0:
+    spec = FarfieldSpec.from_values(dict(values, enabled=enabled))
+    if enabled and shape == 'box' and padding <= 0 and not spec.sided:
         raise PlanDerivationError(
             'the farfield padding must be greater than zero; a box the size '
             'of the geometry has no room for flow around it')
@@ -1454,7 +1460,6 @@ def derive_farfield(values: dict, bbox=None) -> Farfield:
         raise PlanDerivationError(
             f'unknown sealed-cavity policy {policy!r}; expected one of '
             + ', '.join(SEALED_CAVITY_POLICIES))
-    spec = FarfieldSpec.from_values(dict(values, enabled=enabled))
     if enabled:
         problems = spec.problems()
         if problems:
@@ -1468,7 +1473,8 @@ def derive_farfield(values: dict, bbox=None) -> Farfield:
     return Farfield(enabled=enabled, padding=padding, sealed_cavities=policy,
                     shape=spec.shape, centre_mode=spec.centre_mode,
                     centre=tuple(spec.centre), radius=spec.radius,
-                    length=spec.length, axis=tuple(spec.axis))
+                    length=spec.length, axis=tuple(spec.axis),
+                    each_side=spec.each_side, sides=spec.sides)
 
 
 def _sized_for_domain(sizing, farfield: Farfield, bounds, proposed: bool,
@@ -2056,6 +2062,14 @@ def derive_native_fields(values, algorithms, size_fields=None,
             + ' give a metric, which cannot share the background with the '
               'sizes of the other size fields and surface sizes; turn those '
               'off, or put everything in one anisotropic field')
+    # DP-9317. A boundary layer is all a BoundaryLayer field is for, and one
+    # that is not in the background grows none.
+    idle = [n.name for n in plan.nodes
+            if n.enabled and not n.background and n.gmsh == 'BoundaryLayer']
+    if idle:
+        plan = replace(plan, warnings=(*plan.warnings, (
+            'boundary layer field ' + ', '.join(repr(n) for n in idle)
+            + ' has Background off, so it grows no layer')))
     return plan
 
 
@@ -2141,6 +2155,41 @@ def automatic_first_layer(size_preset, bbox, target_size=None, inside=True,
     return min([first, *(SLIM_SHARE * extents[axis] for axis in counted)])
 
 
+#: Cells along the inner body under which it is said to be coarse.
+COARSE_BODY_CELLS = 20
+
+
+def coarse_inner_body(prepared_geometry, target) -> str:
+    """DP-9431. One file encloses the others (a far field given as its own
+    surface), so an Auto size is measured on the far field. Said when that
+    leaves the bodies inside with few cells; the size is not changed."""
+    manifest = getattr(prepared_geometry, 'manifest', None) or {}
+    boxes = []
+    for record in manifest.get('sources') or ():
+        try:
+            x0, x1, y0, y1, z0, z1 = (float(v) for v in record['bbox'])
+        except (KeyError, TypeError, ValueError):
+            return ''
+        boxes.append(((x0, y0, z0), (x1, y1, z1)))
+    if len(boxes) < 2 or not target:
+        return ''
+    boxes.sort(key=lambda box: math.dist(*box), reverse=True)
+    outer, inner = boxes[0], boxes[1:]
+    low = [min(box[0][axis] for box in inner) for axis in range(3)]
+    high = [max(box[1][axis] for box in inner) for axis in range(3)]
+    if not (all(outer[0][a] <= low[a] and high[a] <= outer[1][a]
+                for a in range(3))
+            and math.dist(*outer) >= 3 * math.dist(low, high)):
+        return ''
+    cells = max(h - l for l, h in zip(low, high)) / float(target)
+    if cells >= COARSE_BODY_CELLS:
+        return ''
+    return (f'the body inside the outer surface is coarse: the automatic '
+            f'target size, {float(target):.3g} m, comes from the outer '
+            f'surface and gives about {max(cells, 1):.0f} cells along the '
+            'body; type a smaller target size or add a size on the body')
+
+
 def derive_from_native(native: dict, *, bbox=None, metadata=None,
                        target_solver='unselected',
                        prepared_geometry=None,
@@ -2190,6 +2239,11 @@ def derive_from_native(native: dict, *, bbox=None, metadata=None,
         sizing, farfield = _sized_for_domain(
             sizing, farfield, _bounds_of(bbox), proposed_size,
             field_gradation)
+    if (sizing.sources.get('targetSize') == 'derived' and not outer.enabled
+            and not dimensionality.planar):
+        coarse = coarse_inner_body(prepared_geometry, sizing.target_size)
+        if coarse:
+            sizing = replace(sizing, warnings=(*sizing.warnings, coarse))
     structuring = derive_structuring(native.get('structuring'), target_solver)
     algorithms = derive_algorithms(
         native.get('algorithms'), target_solver,
@@ -2274,6 +2328,15 @@ def derive_from_native(native: dict, *, bbox=None, metadata=None,
                 'dropped.'))
         # DP-8940. The run grows cells from the holes as from the bodies.
         farfield = replace(farfield, growth=dict(sizing.section_growth))
+
+    if solver_token(target_solver) == 'openfoam' and any(
+            op.kind == 'embed' and op.dim == 2 and op.enabled
+            for op in entity_controls.ops):
+        # DP-9316. The mesh conforms to the sheet, and the polyMesh has no
+        # patch, faceZone or baffle for it.
+        entity_controls = replace(entity_controls, warnings=(
+            *entity_controls.warnings,
+            'an embedded surface is not carried into the OpenFOAM mesh'))
 
     warnings = (
         *sizing.warnings, *healing.warnings, *layers.warnings,

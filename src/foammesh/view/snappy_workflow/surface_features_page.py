@@ -451,6 +451,33 @@ class _FeatureFilterGroup(FieldGroupPage):
         button.setToolTip(action.text())
         self._browse = button
 
+    def _on_changed(self, field_id: str, value) -> None:
+        super()._on_changed(field_id, value)
+        if (field_id == 'meshing.surface_features.subset_box'
+                and str(value) != 'none'):
+            self._box_from_model()
+
+    def _box_from_model(self) -> None:
+        """DP-9044. An untouched box starts round the model, not 0 to 1 m."""
+        from foammesh.view.workflow_controls.effective_values import (
+            model_bounds)
+
+        bounds = model_bounds()
+        editors = [self._editors.get(field) for field in SUBSET_BOX_FIELDS]
+        if bounds is None or any(
+                editor is None
+                or editor.value() != editor.descriptor.default
+                for editor in editors):
+            return
+        low, high = bounds[::2], bounds[1::2]
+        pad = 0.1 * max(hi - lo for lo, hi in zip(low, high))
+        for field, editor in zip(SUBSET_BOX_FIELDS, editors):
+            end, axis = field.rsplit('subset_box_', 1)[1].split('.')
+            at = 'xyz'.index(axis)
+            number = low[at] - pad if end == 'min' else high[at] + pad
+            editor.set_value(float(f'{number:.4g}'))
+            self._on_changed(field, editor.value())
+
     def _browse_added_features(self, editor) -> None:
         def chosen(path, _selected=''):
             if path:

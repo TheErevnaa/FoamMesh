@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QFileDialog, QLabel, QLineEdit, QSizePolicy,
 
 from foammesh.support import shares
 
+from .fit_to_text import keep_paths_narrow
 from .new_project_widget_ui import Ui_NewProjectWidget
 
 
@@ -180,6 +181,15 @@ def _isTaken(path, emptyIsFree):
     return not (emptyIsFree and path.is_dir() and not any(path.iterdir()))
 
 
+def _canBeMade(folder) -> bool:
+    """Whether *folder* is not there and can be: it is a full path, and the
+    nearest part of it that exists is a folder."""
+    if not folder.is_absolute() or folder.exists():
+        return False
+    return next((part.is_dir() for part in folder.parents if part.exists()),
+                False)
+
+
 def _diskFacts(location, written, creatable=None, emptyIsFree=False):
     """What the disk says about a destination, as `_applyValidation` reads it.
 
@@ -197,7 +207,7 @@ def _diskFacts(location, written, creatable=None, emptyIsFree=False):
     isFolder = ask(Path(location).is_dir)
     if (not isFolder and creatable is not None
             and Path(location) == Path(creatable)
-            and not ask(Path(location).exists)):
+            and ask(lambda: _canBeMade(Path(location)))):
         # DP-7069. The folder the host offers and makes when it writes
         # (Export's <project>/FoamMesh/exports/<model>-vN) is not there
         # until the first export; it is a place to write, not a refusal.
@@ -374,6 +384,7 @@ class NewProjectWidget(QWidget):
             label.setSizePolicy(QSizePolicy.Policy.Ignored,
                                 QSizePolicy.Policy.Minimum)
         self._ui.validationMessage.setWordWrap(True)
+        keep_paths_narrow(self._ui.validationMessage)         # DP-9452
         self._ui.validationMessage.setVisible(False)
         # R43/R105/R125. The destination used to be told in two labels sitting
         # side by side in one row: "Will be created in <location>/" wrapped to
@@ -608,6 +619,11 @@ class NewProjectWidget(QWidget):
         (DP-7069). ``None`` takes the permission back."""
         self._creatableLocation = (str(Path(location)) if location
                                    else None)
+        self._updateProjectPath()
+
+    def setFoldersAreMade(self) -> None:
+        """DP-9174. Whatever folder is typed is made when the host writes."""
+        self._foldersAreMade = True
         self._updateProjectPath()
 
     def setEmptyFolderFree(self, free: bool) -> None:
@@ -906,7 +922,8 @@ class NewProjectWidget(QWidget):
                 'location': location, 'path': path, 'written': written,
                 'overwriteAllowed': self._overwriteAllowed,
                 'isFile': self._destinationIsFile,
-                'creatable': getattr(self, '_creatableLocation', None),
+                'creatable': (location if getattr(self, '_foldersAreMade', False)
+                              else getattr(self, '_creatableLocation', None)),
                 'emptyIsFree': self._emptyIsFree()}
 
     def _validate(self):

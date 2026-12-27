@@ -211,10 +211,12 @@ class SizeFieldOverlay:
         colours stay those of the actor: only the numbers are converted.
         """
         self._field_scale = (title, low, high)
-        table = lookup_table(display_unit.to_display(low),
-                             display_unit.to_display(high))
+        ends = (display_unit.to_display(low), display_unit.to_display(high))
+        table = lookup_table(*ends)
+        # DP-9332. One size everywhere is one number, not five alike.
+        alike = f'{ends[0]:.3g}' == f'{ends[1]:.3g}'
         bar = _legend(table, f'{title} ({display_unit.current()})',
-                      FIELD_LEGEND_KEY, self._tokens)
+                      FIELD_LEGEND_KEY, self._tokens, labels=1 if alike else 5)
         if self.field_legend_key in self._legends:
             self._display.removeLegend(self.field_legend_key)
         else:

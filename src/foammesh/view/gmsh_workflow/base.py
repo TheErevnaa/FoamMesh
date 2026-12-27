@@ -4,7 +4,8 @@ from __future__ import annotations
 from PySide6.QtWidgets import QPushButton
 
 from foammesh.core.gmsh.execution import (
-    canonical_patch_names, elastic_order_refusal, grade_layer_selection,
+    built_face_refusal, canonical_patch_names, elastic_order_refusal,
+    grade_layer_selection,
     high_order_prism_refusal,
     layer_selection_refusal, measured_faces, prepared_regions,
     regions_by_patch, section_refusal, sources_that_span_volumes,
@@ -284,11 +285,12 @@ class GmshTaskPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
         solid gets, in the runner's words, or ``''``. *mode* is the dimension
         on screen; ``None`` reads the stored one."""
         mode = self.dimensionOnFile() if mode is None else mode
+        case_path = getattr(self._client, 'case_path', None)
         if str(getattr(mode, 'value', mode) or '').split('.')[-1] not in (
                 'two_d', 'axisymmetric'):
-            return ''
-        return section_refusal(self.preparedRevision(), mode,
-                               getattr(self._client, 'case_path', None))
+            # DP-9415. The other way round: a built face, meshed in 3D.
+            return built_face_refusal(case_path, mode) if case_path else ''
+        return section_refusal(self.preparedRevision(), mode, case_path)
 
     def runAllRefusal(self) -> str:
         """DP-123. The pre-flight, asked of the button that starts the run.

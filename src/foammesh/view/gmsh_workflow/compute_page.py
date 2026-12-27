@@ -1,6 +1,7 @@
 """Gmsh workflow page: gmsh.compute."""
 from __future__ import annotations
 
+import re
 import threading
 import weakref
 from contextlib import contextmanager
@@ -276,6 +277,7 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         'gmsh.compute.quality_type', 'gmsh.compute.allowed_fraction',
         'gmsh.compute.allowed_count', 'gmsh.compute.min_quality',
         'gmsh.boundary_layers.enabled',
+        'gmsh.global_sizing.cell_shape',
         # DP-7086. A section grows no layer, and a solid is refused.
         'gmsh.dimensionality.mode',
         # DP-7187. An order above 2 is shown by its corner nodes.
@@ -350,6 +352,7 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
             'model, each from its own button and with its own options.'))
         self._generatePanel = GmshGeneratePanel(self.generateController, self)
         self._generatePanel.storeTyped = self._storeTyped
+        self._generatePanel.elements_provider = self.sharedElements
         self._generatePanel.setVisible(False)
         self._generateHeader.toggled.connect(self._generatePanel.setVisible)
         self._generatePanel.stageFinished.connect(self.showSessionMesh)
@@ -786,6 +789,8 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         lines += self.missingShapeNotes()
         if self.gateCondemnsLayers():
             lines.append(self.gateNoteText())
+        lines += self.hexahedralNotes()
+        lines += self.changedSettingNotes()
         order_note = self.orderNoteText()
         if order_note:
             lines.append(order_note)
@@ -813,7 +818,7 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         """
         order = self.elementOrder()
         if order <= self.HIGHEST_PLAIN_ORDER:
-            return ''
+            return self.firstOrderTargetNote(order)
         refusal = self.highOrderRefusalOnScreen()
         if refusal and refusal == self.elasticRefusalOnScreen():
             return refusal[0].upper() + refusal[1:]
@@ -830,6 +835,16 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
             '.msh. FoamMesh counts it and draws every element from its corner '
             'nodes, without the curved sides. Choose order 1 for OpenFOAM or '
             'SU2.') % order
+
+    def firstOrderTargetNote(self, order: int) -> str:
+        """DP-9216, DP-9170. Order 2 writes no mesh for OpenFOAM or SU2, and
+        Generate took it without a word."""
+        name = {'openfoam': 'OpenFOAM', 'su2': 'SU2'}.get(self.targetSolver())
+        if order < 2 or not name:
+            return ''
+        return self.tr(
+            'Element order %d: no %s mesh is written. The native .msh keeps '
+            'it. Choose order 1 for %s.') % (order, name, name)
 
     @staticmethod
     def _planar(values) -> bool:
@@ -880,15 +895,32 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         return self.assemblyRefusal()
 
     def gateNoteText(self) -> str:
+        # DP-9377. What may happen and what to press, in plain words.
         return self.tr(
-            'Boundary layers are enabled and this gate rejects every element '
-            'below the sicn limit. A thin prism scores low on sicn by '
-            'construction: on a measured test case a four-layer stack put '
-            '20.4% of elements below the default 0.1 and a gentler stack made '
-            'it worse (41.7%), while the same case without layers passed. '
-            'Set a Share of cells allowed below it or a Number of cells '
-            'allowed below it on Quality that you can defend, or turn layers '
-            'off on Layers, before running.')
+            'Boundary layers are thin cells, and the quality limit allows none '
+            'below it, so the run may be refused (a measured test had 20.4% '
+            'of its elements below it). Set Share of cells allowed '
+            'below it or Number of cells allowed below it on Quality, or turn '
+            'layers off on Layers, before running.')
+
+    def hexahedralNotes(self) -> list:
+        """DP-9395, DP-9063, DP-9227. What Hexahedral does to a 3D mesh, and
+        what it does not go together with, said before the run."""
+        values = self.gateValues()
+        shape = values.get('gmsh.global_sizing.cell_shape')
+        shape = str(getattr(shape, 'value', shape) or '').split('.')[-1]
+        if shape.lower() != 'hexahedral' or self._planar(values):
+            return []
+        lines = [self.tr(
+            'Hexahedral cells: every tetrahedron is cut into four, so edges '
+            'come out at about half the target size and there are about four '
+            'times as many cells.')]
+        if values.get('gmsh.boundary_layers.enabled'):
+            lines.append(self.tr(
+                'Hexahedral cells and boundary layers often give inverted '
+                'cells, and the run is then refused. Turn layers off on '
+                'Layers, or choose Tetrahedral.'))
+        return lines
 
     def gateNoteSummary(self, refusal: str, lines: list) -> str:
         """The one line the folded note shows."""
@@ -899,9 +931,53 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
             return self.tr('Not meshed by Gmsh: %s') % added_shape_names(
                 missing[0])
         if self.gateCondemnsLayers():
-            return self.tr('Layers are on and the sicn gate allows no cell '
-                           'below it: the run will likely be refused.')
+            return self.tr('Layers are on and the quality limit allows no '
+                           'thin cell: the run may be refused.')
+        hexahedral = self.hexahedralNotes()
+        if hexahedral:
+            return hexahedral[-1].split('. ')[0].rstrip('.') + '.'
+        changed = self.changedSettingNotes()
+        if changed:
+            return changed[0].split('. ')[0].rstrip('.') + '.'
         return ''
+
+    def changedSettingNotes(self) -> list:
+        """DP-9195, DP-9424. A setting the run will not use as typed."""
+        lines = []
+        for text in self.warningTexts():
+            found = re.match(r'minimum size (\S+) exceeded the target (\S+?);',
+                             text)
+            if found:
+                lines.append(self.tr(
+                    'Minimum size %s is above the target size. The run uses '
+                    'the target size, %s, as the minimum.')
+                    % (display_unit.short_length(float(found[1])),
+                       display_unit.short_length(float(found[2]))))
+            elif text.startswith('the body inside the outer surface is coarse'):
+                lines.append(self.tr(
+                    'The body inside the outer surface is coarse: the Auto '
+                    'target size comes from the outer surface. Type a smaller '
+                    'one on Sizing.'))
+            elif 'the field has no effect' in text:
+                lines.append(self.tr(
+                    'The automatic size field has no effect: all its sizes '
+                    'are above the largest element size. Raise the target '
+                    'size on Sizing.'))
+            elif text.endswith('has Background off, so it grows no layer'):
+                lines.append(self.tr(
+                    'A Boundary layer size field has Background off, so it '
+                    'grows no layer. Tick Background on Sizing.'))
+            elif text == ('an embedded surface is not carried into the '
+                          'OpenFOAM mesh'):
+                lines.append(self.tr(
+                    'An embedded surface only shapes the cells: the OpenFOAM '
+                    'mesh has no patch or face zone for it. For a baffle, set '
+                    'its role on Geometry.'))
+            elif text.endswith('The farfield request was dropped.'):
+                lines.append(self.tr(
+                    'A two-dimensional mesh gets no outer domain here. Draw '
+                    'the far field around the body in the CAD face.'))
+        return lines
 
     def gateLines(self) -> list:
         """DP-7193. The note above the run, without the element-order line.
@@ -924,6 +1000,12 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
             # DP-7217. Refused, not merely drawn by its corners.
             return self.tr('Order %d with layers on: Gmsh crashes; the run '
                            'is refused.') % self.elementOrder()
+        target = {'openfoam': 'OpenFOAM', 'su2': 'SU2'}.get(self.targetSolver())
+        if target:
+            # DP-9170. The line is cut off after a few words: what matters
+            # first is that the run writes no mesh for the solver.
+            return self.tr('Order %d: no %s mesh.') % (self.elementOrder(),
+                                                      target)
         return self.tr('Order %d: drawn from the corner nodes; not for '
                        'OpenFOAM or SU2.') % self.elementOrder()
 

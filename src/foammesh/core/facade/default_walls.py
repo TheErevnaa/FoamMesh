@@ -135,7 +135,7 @@ class RefinementFollower:
                     return None
                 state = state or IN
                 if (state == JOINED and gId not in walls
-                        and category != model.UNKNOWN):
+                        and category not in (model.UNKNOWN, model.HELPER)):
                     changes[path], state = None, OTHER
             elif held:
                 state = ELSEWHERE

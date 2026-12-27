@@ -38,7 +38,8 @@ from PySide6.QtWidgets import (
 
 from foammesh.core import display_unit
 from foammesh.core.facade import applicability
-from foammesh.core.geometry.prepared import THE_MESH_WRITES
+from foammesh.core.geometry.prepared import (THE_MESH_WRITES,
+                                             written_names)
 from foammesh.core.mesh import grading as background_mesh
 from foammesh.view.theming.metrics import ReflowGrid, apply_form_metrics
 from foammesh.view.workflow_controls.child_controls import ChildControlPanel
@@ -530,6 +531,7 @@ class SnappyBaseGridPage(FilledInItsOwnTurn, SnappyTaskPage):
             self._faces_box.setVisible(not custom and fold.isChecked())
         for panel in self.authoring_panels():
             panel.setVisible(custom)
+        self._say_no_block()
         self._refresh_sizing_rows()
 
     # -- the six derived faces --------------------------------------------- #
@@ -895,9 +897,29 @@ class SnappyBaseGridPage(FilledInItsOwnTurn, SnappyTaskPage):
                 found.append(key)
         return found
 
+    def _say_written_names(self) -> None:
+        """DP-9033. A name OpenFOAM cannot take is written changed: its own
+        box says as what, while it goes on holding what was typed."""
+        editors = {key: self._editors.get(
+            'meshing.base_grid.boundary_names.' + key)
+            for key, _label, _side in FACES}
+        typed = {key: str(editor.value() or '').strip()
+                 for key, editor in editors.items() if editor is not None}
+        written = written_names(typed.values())
+        for key, name in typed.items():
+            box = editors[key]._editor                      # noqa: SLF001
+            if not hasattr(self, '_name_tips'):
+                self._name_tips = {}
+            plain = self._name_tips.setdefault(key, box.toolTip())
+            changed = name and written[name] != name
+            box.setToolTip(
+                self.tr('The mesh writes this name as {0}.').format(
+                    written[name]) if changed else plain)
+
     def sync_faces_fold(self, *, reposition: bool = True) -> None:
         """Relabel the unset purposes and say on the fold how many faces
         are set and how many cannot be written yet."""
+        self._say_written_names()
         for key, _label, _side in FACES:
             editor = self._editors.get(
                 'meshing.base_grid.boundary_categories.' + key)
@@ -1090,6 +1112,12 @@ class SnappyBaseGridPage(FilledInItsOwnTurn, SnappyTaskPage):
         if field_id in (self.SIZING_MODE, ZONE_METHOD) \
                 or field_id.startswith(ZONE + 'axes.'):
             self._refresh_sizing_rows()
+        if (field_id == self.SIZING_MODE
+                and str(getattr(value, 'value', value)) == 'counts'
+                and getattr(self, '_advancedHeader', None) is not None):
+            # DP-9125. The three counts are Advanced rows: choosing counts
+            # opens them, or nothing to type appears where it was chosen.
+            self._advancedHeader.setChecked(True)
         if field_id == ZONE_METHOD:
             self._refresh_grading_report()
         elif field_id in ZONE_GROWTHS:
@@ -1264,6 +1292,16 @@ class SnappyBaseGridPage(FilledInItsOwnTurn, SnappyTaskPage):
 
     # -- the authored multi-block topology --------------------------------- #
 
+    def _say_no_blocks(self) -> None:
+        """DP-9330. Without a block the run makes the automatic box."""
+        label = getattr(self, '_no_blocks', None)
+        if label is not None:
+            # With vertices written, the warning above says it (DP-9109).
+            vertices = getattr(self, 'vertex_panel', None)
+            label.setVisible(self.authoring_is_chosen()
+                             and not self.block_panel.rows()
+                             and not (vertices and vertices.rows()))
+
     def _build_authoring(self, layout) -> None:
         """The five collections blockMesh reads, as five sections of the page.
 
@@ -1272,6 +1310,14 @@ class SnappyBaseGridPage(FilledInItsOwnTurn, SnappyTaskPage):
         the mode choice above now, so each collection is a section in its own
         right and says what it is by its own title.
         """
+        self._noBlockNote = QLabel(self.tr(
+            'No block is written yet, so the run makes the one block around '
+            'the geometry.'), self)
+        self._noBlockNote.setObjectName('baseGridNoBlockNote')
+        self._noBlockNote.setWordWrap(True)
+        self._noBlockNote.setProperty('foammeshStatus', 'warning')
+        self._noBlockNote.setVisible(False)
+        layout.addWidget(self._noBlockNote)
         self.vertex_panel = TypedLengthPanel(
             self._client, 'base_grid.vertices', self.tr('Vertices'),
             columns=self.VERTEX_COLUMNS, parent=self)
@@ -1281,6 +1327,14 @@ class SnappyBaseGridPage(FilledInItsOwnTurn, SnappyTaskPage):
             self._client, 'base_grid.blocks', self.tr('Blocks'),
             columns=self.BLOCK_COLUMNS, parent=self)
         layout.addWidget(self.block_panel)
+        self._no_blocks = QLabel(self.tr(
+            'No block yet. Without one the mesh starts from the automatic '
+            'box.'), self)
+        self._no_blocks.setObjectName('baseGridNoBlocks')
+        self._no_blocks.setWordWrap(True)
+        self._no_blocks.hide()
+        layout.addWidget(self._no_blocks)
+        self.block_panel.childrenChanged.connect(self._say_no_blocks)
 
         self.edge_panel = TypedLengthPanel(
             self._client, 'base_grid.edges', self.tr('Curved edges'),
@@ -1296,7 +1350,7 @@ class SnappyBaseGridPage(FilledInItsOwnTurn, SnappyTaskPage):
             columns=self.PATCH_COLUMNS, parent=self)
         layout.addWidget(self.patch_panel)
 
-        self.merge_panel = ChildControlPanel(
+        self.merge_panel = MergePanel(
             self._client, 'base_grid.merge_pairs', self.tr('Merge pairs'),
             columns=self.MERGE_COLUMNS, parent=self,
             choice_sources={'master': self._patch_choices,
@@ -1309,6 +1363,8 @@ class SnappyBaseGridPage(FilledInItsOwnTurn, SnappyTaskPage):
 
         for panel in self.authoring_panels():
             panel.childrenChanged.connect(self.refresh_keeping_edits)
+        self.block_panel.childrenChanged.connect(self._say_no_block)
+        self.vertex_panel.childrenChanged.connect(self._say_no_block)
         self._say_typed_unit()
 
     def authoring_panels(self) -> tuple:
@@ -1330,9 +1386,29 @@ class SnappyBaseGridPage(FilledInItsOwnTurn, SnappyTaskPage):
         """
         if getattr(self, '_custom', None) is None:
             return
-        if any(panel.rows() for panel in self.authoring_panels()):
+        written = any(panel.rows() for panel in self.authoring_panels())
+        case = getattr(self._client, 'case_id', None)
+        if case != getattr(self, '_authoring_case', None):
+            # DP-9109. The window keeps this page from project to project:
+            # the next one does not take the choice of the last.
+            self._authoring_case = case
+            (self._custom if written else self._automatic).setChecked(True)
+        elif written:
             self._custom.setChecked(True)
         self._apply_mode()
+
+    def _say_no_block(self) -> None:
+        """DP-9109. Vertices written and no block: the run still makes the
+        one box. With nothing written the page adds no sentence."""
+        self._say_no_blocks()
+        note = getattr(self, '_noBlockNote', None)
+        if note is None:
+            return
+        panel = getattr(self, 'block_panel', None)
+        written = getattr(self, 'vertex_panel', None)
+        note.setVisible(self.authoring_is_chosen()
+                        and written is not None and bool(written.rows())
+                        and panel is not None and not panel.rows())
 
     def _patch_choices(self) -> list:
         """The authored patch names a merge pair may name.
@@ -1362,11 +1438,22 @@ class SnappyBaseGridPage(FilledInItsOwnTurn, SnappyTaskPage):
 class TypedLengthPanel(ChildControlPanel):
     """Places written by hand, in the unit the mesh's Scale gives (DP-8121).
 
+    DP-9072: the vertices stand under their numbers, which blocks, edges and
+    faces name them by.
+
     They named no unit. The numbers stay as typed: blockMesh scales them.
     """
 
     LENGTHS = ('x', 'y', 'z', 'points')
     typed_unit = 'm'
+
+    def refresh(self) -> None:
+        super().refresh()
+        if self.collection_id == 'base_grid.vertices':
+            header = self.table.verticalHeader()
+            self.table.setVerticalHeaderLabels(
+                [str(row) for row in range(self.table.rowCount())])
+            header.setVisible(self.table.rowCount() > 0)
 
     def _heading(self, name: str, full: bool = False) -> str:
         text = super()._heading(name, full)
@@ -1388,6 +1475,20 @@ class TypedLengthPanel(ChildControlPanel):
         for key, editor in self._editors.items():
             self._name_unit(key, editor)
         self._on_display_unit()
+
+
+class MergePanel(ChildControlPanel):
+    """The merge pairs. DP-9086: a new pair starts on two different patches."""
+
+    def fresh_value(self, key, descriptor):
+        if key in ('master', 'slave'):
+            names = [value for _label, value, *_rest
+                     in self._choices.get(key) or ()]
+            index = 0 if key == 'master' else 1
+            if len(names) > index:
+                return names[index]
+            return ''
+        return super().fresh_value(key, descriptor)
 
 
 class BlockPanel(ChildControlPanel):

@@ -101,6 +101,9 @@ def _volume_columns(grid, count: int):
     zone = column('cellZone')
     zone_names = []
     labels = grid.GetFieldData().GetAbstractArray('cellZoneNames')
+    if zone is None:                                        # DP-9259
+        zone = column('foammeshRegion')
+        labels = grid.GetFieldData().GetAbstractArray('foammeshRegionNames')
     if labels is not None:
         zone_names = [labels.GetValue(i)
                       for i in range(labels.GetNumberOfValues())]

@@ -128,14 +128,17 @@ def thin_faces_text(faces, layered) -> str:
     listed = (named[0] if len(named) == 1
               else ', '.join(named[:-1]) + ' and ' + named[-1])
     one = len(faces) == 1
-    cure = (' Take ' + ('it' if one else 'them') + ' away with "Remove faces '
-            'too small to mesh" on Preparation, at a tolerance larger than '
-            'that width')
     if any(face['any'] for face in faces):
         why = 'too small for a mesh to follow'
+        cure = (' Take ' + ('it' if one else 'them') + ' away with "Remove '
+                'faces too small to mesh" on Preparation, at a tolerance '
+                'larger than that width')
     else:
+        # DP-9153. Small only beside the layer: the layer is what to change,
+        # and taking faces away could take the whole model.
         why = f'a small part of the first boundary layer of {layered:.3g} m'
-        cure += ', or turn the boundary layers off'
+        cure = (' Make the first layer thinner on Layers, or turn the '
+                'boundary layers off')
     return f'{listed}, {why}.{cure}.'
 
 
@@ -162,9 +165,26 @@ def overlap_words(run) -> str:
             'other, or turn layers off.')
 
 
+def _repaired_poles(run) -> str:
+    """DP-9185. MEASURED (4.15.2): any repair of a CAD import, at the import
+    or in the healing pass, takes the poles off a ball or the tip off a cone,
+    and Gmsh then has no mesh for that face."""
+    healing = (getattr(run, 'intent', None) or {}).get('healing') or {}
+    on = [name for key, name in (
+        ('sewFaces', 'Sew faces'), ('makeSolids', 'Make solids'),
+        ('fixDegenerated', 'Fix degenerated'),
+        ('fixSmallEdges', 'Fix small edges'),
+        ('fixSmallFaces', 'Fix small faces')) if healing.get(key)]
+    return (f'. A repair can take the poles off a ball or the tip off a cone, '
+            f'which then cannot be meshed. Turn off {", ".join(on)} on '
+            'Preparation') if on else ''
+
+
 def failure_words(run, error, detail, first=None) -> str:
     """What :func:`_refused_words` says, and the bodies that overlap."""
     detail = _refused_words(run, error, detail, first)
+    if 'Impossible to mesh periodic surface' in detail:
+        detail += _repaired_poles(run)
     if run is None or not (getattr(run, 'meshing', False)
                            or getattr(run, 'layering', False)
                            or isinstance(error, LayerPlanRefusal)):

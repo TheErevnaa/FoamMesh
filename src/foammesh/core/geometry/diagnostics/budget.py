@@ -405,10 +405,10 @@ class DiagnosticBudget:
                 f'{name} needs about {self.expected_seconds:,.0f}s for this '
                 f'input ({self.workload:,.0f} work units), which is beyond the '
                 f'{self.maximum_seconds:,.0f}s allowed for one check{where}')
-        return (
-            f'{name} is running at {self.ratio:.1f}x the '
-            f'expected cost for this input{where} '
-            f'({self.workload:,.0f} work units)')
+        # DP-9308: plain words; an operation id means nothing to a person
+        name = 'the surface check' if '.' in name else name
+        return (f'{name} is taking {self.ratio:.1f} times the expected cost '
+                f'for this input{where}')
 
     def not_evaluated_reason(self, progress: str = '') -> str:
         return (

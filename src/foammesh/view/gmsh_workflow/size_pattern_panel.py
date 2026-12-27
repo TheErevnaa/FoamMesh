@@ -313,6 +313,10 @@ class SizeFieldPanel(ChildControlPanel):
         if key != 'name':
             return super().fresh_value(key, descriptor)
         held = {str(row.get('name') or '') for row in self.rows()}
+        # DP-9135. A row whose OK is not stored yet has its name already.
+        for write in tuple(self.__dict__.get('_pending_writes') or ()):
+            values = (write.get('form') or {}).get('values') or {}
+            held.add(str(values.get('name') or ''))
         number = 1
         while self.tr('Size field {0}').format(number) in held:
             number += 1

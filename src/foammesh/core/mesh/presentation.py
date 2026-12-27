@@ -382,6 +382,18 @@ def grid_line_fade(cell_px) -> float:
     return (pixels - GRID_FADE_GONE_PX) / (GRID_FADE_FULL_PX - GRID_FADE_GONE_PX)
 
 
+def mesh_line_fade(cell_px) -> float:
+    """DP-9284. How strongly a mesh wall's lines are drawn: full at 3 pixels
+    a cell or more, gone at 1 or less, where they would cover every pixel."""
+    try:
+        pixels = float(cell_px)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(pixels):
+        return 1.0
+    return min(max((pixels - 1.0) / 2.0, 0.0), 1.0)
+
+
 def grid_edge_mix(line_opacity, fade, default_opacity) -> float:
     """How much of the line colour a base-grid wall's edges carry, 0 to 1.
 

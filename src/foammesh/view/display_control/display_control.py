@@ -691,7 +691,9 @@ class DisplayControl(QObject):
         hide those patches -- "1 of 1 hidden" -- while every one of their
         faces stayed on screen in the volume's own selection highlight. The
         patches a kept volume draws are kept with it; a row this control
-        took out of the scene, or a region seed marker, is no part to hide.
+        took out of the scene is no part to hide. DP-9342: a region seed
+        marker goes too, so that only the chosen part is on screen; *Show
+        all* brings it back.
         """
         keep = set(ids) if ids is not None else set(self.selectedActorIds())
         if not keep:
@@ -703,8 +705,7 @@ class DisplayControl(QObject):
         for key, item in self._items.items():
             if key in keep:
                 item.setActorVisible(True)
-            elif key in drawn or _rowHidden(item) or isinstance(
-                    item.actorInfo(), RegionMarkerActor):
+            elif key in drawn or _rowHidden(item):
                 continue
             else:
                 item.setActorVisible(False)
@@ -1068,8 +1069,9 @@ class DisplayControl(QObject):
             # Shift asks for the volume this face belongs to. The service
             # owns that decision, and its renderer callback selects the rows
             # back here, so the answer is the same from every source.
-            app.selectionService.viewport_picked(
-                [actorInfoId], expand='volume')
+            if not app.selectionService.viewport_picked(
+                    [actorInfoId], expand='volume'):
+                self._selectAllAround(actorInfoId)          # DP-9175
             return
 
         item = self._items[actorInfoId]
@@ -1080,6 +1082,23 @@ class DisplayControl(QObject):
             item.setSelected(not item.isSelected())
         else:
             item.setSelected(True)
+
+    def _selectAllAround(self, picked) -> None:
+        """DP-9175. A mesh has no geometry volume: Shift+click takes every
+        surface of the region the picked one belongs to."""
+        manager = getattr(app.window, 'meshManager', None)
+        regions = getattr(manager, 'regions', None)
+        groups = regions().values() if callable(regions) else ()
+        def kind_of(item):
+            return getattr(item.actorInfo(), 'type', lambda: None)()
+
+        kind = kind_of(self._items[picked])
+        keys = next((group for group in (list(map(str, g)) for g in groups)
+                     if picked in group), list(self._items))
+        for key in keys:
+            item = self._items.get(key)
+            if item is not None and kind_of(item) == kind:
+                item.setSelected(True)
 
     def _actorSourceUpdated(self, id_):
         option = self._cutTool.option()

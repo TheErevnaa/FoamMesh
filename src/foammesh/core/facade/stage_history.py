@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import logging
 import shutil
 import tempfile
@@ -1101,6 +1102,16 @@ def manifest_text(case_path) -> str | None:
         return manifest_path(case_path).read_text(encoding='utf-8')
     except OSError:
         return None
+
+
+def restore_manifest(case_path, text: str | None) -> None:
+    """Put the geometry manifest back as :func:`manifest_text` read it."""
+    if text is None or text == manifest_text(case_path):
+        return
+    path = manifest_path(case_path)
+    temporary = path.with_name(path.name + '.tmp')
+    temporary.write_text(text, encoding='utf-8')
+    replace_retrying(temporary, path)
 
 
 def manifest_artifacts(text: str | None) -> set[str]:

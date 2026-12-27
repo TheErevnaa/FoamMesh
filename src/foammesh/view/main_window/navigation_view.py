@@ -1277,6 +1277,17 @@ class NavigationView(QObject):
         walk(self._tree.rootIndex())
         return rows
 
+    def previousRow(self):
+        """DP-9300. The open row before the one stood on; None at the first."""
+        current = self._tree.currentIndex()
+        before = None
+        for _text, enabled, index in self.outlineRows():
+            if index == current:
+                return before
+            if enabled:
+                before = index
+        return None
+
     def ribbonEntries(self) -> list:
         """Plan 43 LY2. Every visible step in walk order, for the ribbon.
 

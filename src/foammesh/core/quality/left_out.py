@@ -39,6 +39,48 @@ def on_zone_faces(case_path) -> set:
         return set()
 
 
+def on_an_outer_side(case_path) -> set:
+    """DP-9111. The patch ids of the surfaces that lie wholly on a side of
+    the outer domain which stands on the model: the base of a building on the
+    ground. The mesh ends there, so they have no faces in it."""
+    from foammesh.openfoam.case_builder import group_manifest_path
+
+    try:
+        planes = json.loads(group_manifest_path(case_path).read_text(
+            encoding='utf-8')).get('sides_on_the_model') or ()
+    except (OSError, ValueError, AttributeError):
+        return set()
+    if not planes:
+        return set()
+    from foammesh.core.geometry import GeometryArtifactStore
+    from foammesh.core.geometry.moves import _corners, numbers_by_patch
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    store = GeometryArtifactStore(case_path)
+    found = set()
+    for entry in store.entries():
+        polydata = store._polydata(entry)
+        if polydata is None or not polydata.GetNumberOfCells():
+            continue
+        triangles, places = _corners(polydata)
+        size = float(np.linalg.norm(np.ptp(places, axis=0)))
+        tags = polydata.GetCellData().GetArray('cadFaceId')
+        rows = numbers_by_patch(entry, polydata) or (
+            {str(entry['patch_uuid']): ()} if entry.get('patch_uuid') else {})
+        for uuid, numbers in rows.items():
+            held = triangles
+            if tags is not None and numbers:
+                held = triangles[np.isin(vtk_to_numpy(tags), sorted(numbers))]
+            elif len(rows) > 1:
+                continue
+            corners = places[held].reshape(-1, 3)
+            if len(corners) and any(
+                    np.abs(corners[:, axis] - value).max() <= 1e-5 * size
+                    for axis, value in planes):
+                found.add(uuid)
+    return found
+
+
 _OUTSIDE = re.compile(r'\boutsidePoints?\b')
 
 

@@ -17,6 +17,8 @@ belong to the solver set-up.
 """
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout,
                                QHBoxLayout, QLabel, QLineEdit, QMenu,
@@ -93,10 +95,10 @@ class _Box(QWidget):
         form = QFormLayout(self)
         form.setContentsMargins(0, 0, 0, 0)
         self.low = VectorRow(self, unit=unit, decimals=_DECIMALS,
-                             grows=True)
+                             grows=True, stacked=True)
         self.low.setObjectName('boxMinimum')
         self.high = VectorRow(self, unit=unit, decimals=_DECIMALS,
-                              grows=True)
+                              grows=True, stacked=True)
         self.high.setObjectName('boxMaximum')
         form.addRow(self.tr('Minimum'), self.low)
         form.addRow(self.tr('Maximum'), self.high)
@@ -176,7 +178,7 @@ class ValueEditor(QWidget):
                 control.addItem(self.tr(humanise_option(choice)), choice)
         elif kind == 'point':
             control = VectorRow(self, unit=unit, decimals=_DECIMALS,
-                                grows=True)
+                                grows=True, stacked=True)
         elif kind in ('direction', 'normal'):
             control = DirectionPicker(self)
             control.combo.setAccessibleName(label)
@@ -264,6 +266,16 @@ class ValueEditor(QWidget):
         return problem() if callable(problem) else ''
 
 
+def _measured(values) -> list:
+    """DP-9274. *values* to seven figures of the largest of them: points
+    held in single precision read 50.000000745 where the part says 50."""
+    largest = max((abs(float(value)) for value in values), default=0.0)
+    if not largest:
+        return [float(value) for value in values]
+    places = 6 - math.floor(math.log10(largest))
+    return [round(float(value), places) + 0.0 for value in values]
+
+
 class SetupSheet(QDialog):
     """The Set-up data sheet."""
 
@@ -294,7 +306,7 @@ class SetupSheet(QDialog):
         self.setObjectName('setupSheet')
         self.setWindowTitle(self.tr('Set-up data'))
         self.setModal(False)
-        self.resize(960, 520)
+        self.resize(600, 520)          # DP-9381: half the window clear
 
         page = QVBoxLayout(self)
         sides = QHBoxLayout()
@@ -536,8 +548,16 @@ class SetupSheet(QDialog):
             form.addRow(self.tr('Solid'), self._body)
         if row is not None and row['section'] not in ('surfaces', 'regions'):
             # A surface or a region is named by its own row.
+            linked = row['links']
+            if row['section'] == 'rotatingParts':
+                # DP-9273. The form for adding asks for the solid; the form
+                # for changing says which one it is, read-only.
+                self._words(form, 'setupSolid', self.tr('Solid'), ', '.join(
+                    link['name'] for link in linked
+                    if link['role'] == 'zone') or self.tr('None'))
+                linked = [link for link in linked if link['role'] != 'zone']
             self._words(form, 'setupLinks', self.tr('Belongs to'), ', '.join(
-                dict.fromkeys(link['name'] for link in row['links'])))
+                dict.fromkeys(link['name'] for link in linked)))
         # Not setWidget alone: that deletes the old side at once, and a
         # press of its reset arrow is still running in it.
         old = self._scroll.takeWidget()
@@ -746,7 +766,7 @@ class SetupSheet(QDialog):
             inline_error.show(self, str(error))
             return
         for key in ('origin', 'axis'):
-            self._editors[key].fill(found[key])
+            self._editors[key].fill(_measured(found[key]))
 
     def _send(self, operation: str, parameters: dict, *, choose=None):
         """Write through *operation*, then show the item it wrote."""

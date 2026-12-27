@@ -13,10 +13,11 @@ from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (QHBoxLayout, QHeaderView, QLabel,
                                QMessageBox, QMenu, QPushButton, QSizePolicy,
                                QSpacerItem, QWidget)
-from PySide6.QtCore import QEvent, QObject, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QTimer, Signal
 
 from foammesh.app import app
 from foammesh.view.outside_task import modal
+from foammesh.core.facade.geometry_settle import numbered_suffix
 from foammesh.core.project import Event
 from foammesh.core.quantities import count_text, names_text
 from foammesh.db.configurations_schema import CFDType, Shape, GeometryType
@@ -133,6 +134,13 @@ def _volumeName(surfaces):
     return surfaces[0].fName
 
 
+def _unitOf(unit, source) -> str:
+    """The unit of *source*: *unit* is one for all, or ``{file: unit}``."""
+    if isinstance(unit, dict):
+        return unit.get(str(source), 'm')
+    return unit
+
+
 def _toMetres(volumes, surfaces, unit):
     """Rescale imported surfaces from the declared unit into metres.
 
@@ -189,6 +197,19 @@ class _LeftPageWatcher(QObject):
 
 def _stepManager():
     return getattr(getattr(app, 'window', None), '_stepManager', None)
+
+
+def _pairsStayOpen() -> bool:
+    """DP-9054. The locked page's periodic pairs stay open. Never while
+    something is running."""
+    job = getattr(_stepManager(), 'stepHeldByJob', None)
+    if callable(job) and job():
+        return False
+    try:
+        from foammesh.core.facade.facade import periodic_pairs_open
+        return periodic_pairs_open(app.facadeClient.session())
+    except Exception:                                        # noqa: BLE001
+        return False
 
 
 def _taskTitle(task_id: str) -> str:
@@ -1247,6 +1268,8 @@ class GeometryPage(StepPage):
                 'first, then come back here and add the pair: adding it '
                 'keeps the prepared geometry.'))
         self._interfacePairs.setObjectName('geometryInterfacePairsPanel')
+        if self._locked:
+            self._lockPairRows(True)
         # Plan 44 FIT (DP-2668). The fold header names the section; the box
         # inside said it again in 25 px. The sentence is the header's tooltip.
         self._interfacePairsFolder.setToolTip(pairsTitle)
@@ -1259,6 +1282,7 @@ class GeometryPage(StepPage):
             # their contents, so neither is clipped and nothing scrolls.
             header = table.horizontalHeader()
             header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+            header.setMinimumSectionSize(72)    # DP-9065: a name is read
             for column in range(1, table.columnCount()):
                 header.setSectionResizeMode(
                     column, QHeaderView.ResizeMode.ResizeToContents)
@@ -1888,8 +1912,15 @@ class GeometryPage(StepPage):
         sheet.finished.connect(self._setupSheetClosed)
         self._setupSheet = sheet
         sheet.reload()
+        self._besideTheModel(sheet)
         sheet.show()
         return sheet
+
+    def _besideTheModel(self, sheet):
+        """DP-9381. Over the settings column, so the model can be clicked."""
+        window = self._widget.window()
+        sheet.move(window.mapToGlobal(window.rect().topLeft())
+                   + QPoint(8, 80))
 
     def _setupSheetClosed(self, _result=None):
         sheet, self._setupSheet = self._setupSheet, None
@@ -2339,8 +2370,8 @@ class GeometryPage(StepPage):
             messages.warning(
                 self._widget, self.tr('Geometry locked'),
                 self.tr('The outer domain is part of the prepared geometry, '
-                        'so it can no longer be changed here. The padlock on '
-                        'this step\'s tab unlocks it; unlocking discards the '
+                        'so it can no longer be changed here. Unlock, at the '
+                        'foot of this page, unlocks it; unlocking discards the '
                         'prepared geometry and everything meshed from it.'))
             return None
         if self._farfieldDialog is not None:
@@ -2497,7 +2528,7 @@ class GeometryPage(StepPage):
             self.load()
         await self._importClicked()
 
-    async def importFiles(self, files):
+    async def importFiles(self, files, unit=None):
         """Import these files as the Import dialog's OK would (Plan 40 UXA8).
 
         Opening an example brings a model in without asking for a file. The
@@ -2510,6 +2541,21 @@ class GeometryPage(StepPage):
         dialog = ImportDialog(self._widget)
         for path in files:
             dialog._ui.files.addItem(str(path))
+        if dialog._locked:
+            # DP-8656: said before any question, the unit among them.
+            raise ValueError(dialog._locked)
+        if unit:
+            # DP-9331: a file without a unit is not read at a guess.
+            dialog._ui.unit.setCurrentIndex(dialog._ui.unit.findData(unit))
+        elif dialog._unitMissing():
+            # A dropped file without a unit: the person chooses it in the
+            # window, and its OK imports.
+            dialog._ui.files.clear()
+            dialog._filesSelected([str(path) for path in files])
+            self._dialog = dialog
+            dialog.accepted.connect(lambda: self._importSTL(dialog))
+            dialog.open()
+            return False
         refusal = dialog.refusal()
         if refusal:
             raise ValueError(refusal)
@@ -2692,6 +2738,10 @@ class GeometryPage(StepPage):
         # and a case where they disagree about scale is worse than one that
         # is uniformly wrong.
         unit = dialog.unit()
+        # DP-9331. A file given a unit of its own keeps it.
+        each = getattr(dialog, 'unitFor', None)
+        if each is not None:
+            unit = {str(source): each(source) for source in self._toImport}
         # F-10. The deflection the CAD panel shows is the one the part is
         # faceted at. Nothing could set it before: the importer's constant
         # decided it, and the tessellation the mesher read was not even the
@@ -2773,7 +2823,26 @@ class GeometryPage(StepPage):
             # an error that is not told leaves them there unseen.
             await self._sayImportFailed(ex)
             return False
+        await self._sayGmshMix()
         return True
+
+    async def _sayGmshMix(self) -> None:
+        """DP-9221. On a Gmsh case, say at import that CAD and surfaces
+        together are not meshed; the run was the first to say it. The files
+        stay: the import itself reads no mesher (SG22)."""
+        if not self._onGmsh():
+            return
+        from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.geometry.store import gmsh_mixed_sources_refusal
+
+        try:
+            reason = gmsh_mixed_sources_refusal(
+                GeometryArtifactStore(app.project.path).entries())
+        except (AttributeError, OSError, ValueError):
+            return
+        if reason:
+            await modal(messages.warning, self._widget,
+                        self.tr('Import geometry'), reason)
 
     async def _sayImportFailed(self, error) -> None:
         """Say why nothing more was imported.
@@ -2944,7 +3013,7 @@ class GeometryPage(StepPage):
             if seq == '' and name in RESERVED_NAMES:
                 seq = 1
 
-            return db.getUniqueSeq('geometry', 'name', name, seq)
+            return numbered_suffix(db, name, seq)
 
         seq = ''
         for volume in volumes:
@@ -2965,7 +3034,7 @@ class GeometryPage(StepPage):
             sseq = ''
             for surface in volume:
                 name = surface.sName if surface.sName and surface.sName != volumeName else sName
-                sseq = db.getUniqueSeq('geometry', 'name', name, sseq)
+                sseq = numbered_suffix(db, name, sseq)
                 surfaceName = name + getUniqueSeq(name, sseq)
                 element = db.newElement('geometry')
                 element.setValue('gType', GeometryType.SURFACE.value)
@@ -3071,7 +3140,8 @@ class GeometryPage(StepPage):
         volumes, surfaces = [], []
         for source in files:
             _begun(self, source)
-            parameters = {'source': str(source), 'unit': unit}
+            parameters = {'source': str(source),
+                          'unit': _unitOf(unit, source)}
             if tessellation and source.suffix.lower() in CAD_SUFFIXES:
                 parameters['tessellation'] = dict(tessellation)
             imported = await app.facadeClient.run('geometry.import', parameters)
@@ -3120,7 +3190,8 @@ class GeometryPage(StepPage):
         for source in files:
             _begun(self, source)
             imported = await app.facadeClient.run(
-                'geometry.import', {'source': str(source), 'unit': unit})
+                'geometry.import', {'source': str(source),
+                                    'unit': _unitOf(unit, source)})
             entry = imported.payload
             geometryId = entry['geometry_id']
             artifact = Path(entry['artifact'])
@@ -3323,6 +3394,16 @@ class GeometryPage(StepPage):
         section = self.gmshSection()
         if section is not None:
             section.setEnabled(True)
+        self._lockPairRows(False)
+
+    def _lockPairRows(self, locked):
+        """DP-9428: a locked page offers no change of a periodic pair.
+        DP-9054: Proceed alone does not hold one, only a mesh made from it."""
+        rows = getattr(getattr(self, '_interfacePairs', None),
+                       'setRowsLocked', None)
+        if callable(rows):
+            locked = bool(locked) and not _pairsStayOpen()
+            rows(locked, self.lockReason() if locked else '')
 
     def _disableStep(self):
         # self._ui.geometryList.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
@@ -3340,6 +3421,7 @@ class GeometryPage(StepPage):
         # DP-B3. The banner stays enabled while the step is locked: it is the
         # page saying it is locked.
         self.refreshLockBanner(locked=True)
+        self._lockPairRows(True)
 
     def lockReason(self) -> str:
         """DP-6730. Why the page is locked, in one sentence: the step that
@@ -3355,7 +3437,7 @@ class GeometryPage(StepPage):
                 'it.').format(_taskTitle(task))
         return self.tr(
             'Locked: this geometry has been prepared, so its surfaces cannot '
-            'be changed. The padlock on this step\'s tab unlocks it and '
+            'be changed. Unlock, at the foot of this page, unlocks it and '
             'discards what was made from it.')
 
     def refreshLockBanner(self, locked=None) -> None:

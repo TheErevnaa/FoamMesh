@@ -126,7 +126,8 @@ class Bodies:
                 # Named surfaces of one file may only touch in space.
                 label = _pieces(_welded(triangles, points), len(points))
             _, label = np.unique(label, return_inverse=True)
-            self._files.append((str(identity), str(name or identity),
+            self._files.append((str(identity), str(
+                identity if name is None else name),
                                 points[triangles], label.reshape(-1)))
 
     def bounds(self, leave_out=()):
@@ -176,7 +177,8 @@ class Bodies:
         if closed_together:
             names = dict((row[0], row[1]) for row in open_)
             found.append({
-                'ids': sorted(names), 'name': ', '.join(names.values()),
+                'ids': sorted(names),
+                'name': ', '.join(filter(None, names.values())),
                 'rank': 0,
                 'size': _size(np.concatenate([row[3] for row in open_]))})
         return (sorted(found, key=lambda shell: shell['size']),
@@ -312,7 +314,11 @@ def _entries(session) -> list[dict]:
 
 
 def _staged(entries) -> list:
-    return sorted([str(entry.get('geometry_id')), str(entry.get('name') or ''),
+    # DP-9439. An interface closes a body with its skins and is no body: it
+    # has no name here, so no message calls it one.
+    return sorted([str(entry.get('geometry_id')),
+                   '' if entry.get('interface_of')
+                   else str(entry.get('name') or ''),
                    str(entry.get('artifact') or '')] for entry in entries)
 
 

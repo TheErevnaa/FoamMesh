@@ -69,13 +69,6 @@ def fold_key(title: str) -> str:
     return re.sub(r'[^a-z0-9]+', '_', text).strip('_')
 
 
-HELP_ELEMENT_PICK = (
-    'Reverse and Delete take element numbers: pick single elements in the '
-    'viewport with the Cells filter of the Pick tool (offered while a mesh '
-    'is on screen), pick entities, or fill the poor elements, on the '
-    'Generate panel.')
-
-
 def _scrollTo(scroll, box) -> None:
     if scroll is None or box is None:
         return
@@ -200,7 +193,11 @@ class GmshToolsPanel(QWidget):
 
     def waitsForPick(self) -> bool:
         """DP-8837. The Entities section has a pick open: its clicks are made
-        in the view, and the panel stays for them."""
+        in the view, and the panel stays for them. DP-9320: so does placing
+        points."""
+        placement = getattr(getattr(self, '_dock', None), 'placement', None)
+        if placement is not None and placement.active():
+            return True
         panel = self.hosted('entities')
         return panel is not None and panel.pickIsOpen()
 
@@ -302,10 +299,6 @@ class GmshToolsPanel(QWidget):
             button = self._button(
                 text, 'gmshTools_' + key, lambda k=key: self._link(k), tip)
             inner.addWidget(button)
-        note = QLabel(self.tr(HELP_ELEMENT_PICK), self)
-        note.setObjectName('gmshToolsElementPickNote')
-        note.setWordWrap(True)
-        inner.addWidget(note)
         return box
 
     def _link(self, key: str) -> bool:
@@ -384,7 +377,25 @@ class GmshToolsPanel(QWidget):
         self._size.modelValueChanged.connect(self._sizeChanged)
         grid.addWidget(length_cell(self._size))
         inner.addLayout(grid)
+        placed = QHBoxLayout()                                # DP-9321
+        self._pointCount = QLabel('', self)
+        self._pointCount.setObjectName('gmshToolsPointCount')
+        placed.addWidget(self._pointCount, 1)
+        self._undoPoint = self._button(
+            self.tr('Undo last point'), 'gmshToolsUndoPoint',
+            self._undoLastPoint,
+            self.tr('Remove the point built last. After another step, use '
+                    'Remove last command under Build solid.'))
+        placed.addWidget(self._undoPoint)
+        inner.addLayout(placed)
         return box
+
+    def _undoLastPoint(self) -> None:
+        try:
+            self._dock.undo_last_point()
+        except Exception as error:                            # noqa: BLE001
+            self._dock._say(str(error))                       # noqa: SLF001
+        self.refresh()
 
     def _placeToggled(self, on: bool) -> None:
         if self._building:
@@ -489,6 +500,9 @@ class GmshToolsPanel(QWidget):
             self._offset.setModelValue(placement.offset)
             self._grid.setModelValue(placement.grid)
             self._size.setModelValue(placement.size)
+            self._pointCount.setText(                         # DP-9321
+                self.tr('Points: {0}').format(dock.point_count()))
+            self._undoPoint.setEnabled(dock.can_undo_point())
             self._partition.setChecked(dock.partition_colour())
             self._ghost.setChecked(dock.ghost_cells())
             self._previewNote.setText(self.tr(

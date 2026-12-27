@@ -35,7 +35,7 @@ from foammesh.core.meshing.layers_default import is_no_wall
 from foammesh.core.quantities import (
     agreeing, count_text, format_group, names_text, place_text)
 from foammesh.core.mesh import body_bore, fine_zone
-from foammesh.core.naming import split_words
+from foammesh.core.naming import humanise_option, split_words
 from foammesh.support.error_words import error_words
 from foammesh.core.mesh.zone_names import (  # noqa: F401 - CHT2: one rule, re-exported
     cell_zone_names, cell_zone_word, cell_zone_words, shape_word)
@@ -598,8 +598,13 @@ class CaseBuilder:
             # from a snapped mesh made with the old limits. Only when they
             # differ from the shipped ones, so a run recorded before this at
             # the defaults keeps the fingerprint it recorded.
-            quality = document.get('meshQuality', {})
-            if quality != _default_mesh_quality():
+            # DP-9233. All but the relaxed block, which only the layers
+            # read: hashed, it made Snap out of date after a relaxed limit.
+            default = _default_mesh_quality()
+            quality = dict(document.get('meshQuality', {}) or {})
+            if 'relaxed' in default:
+                quality['relaxed'] = default['relaxed']
+            if quality != default:
                 payloads[stage]['meshQuality'] = quality
         if stage == 'surfaceFeatures':
             # DP-1056. The payload above predates every surfaceFeatures
@@ -848,10 +853,27 @@ class CaseBuilder:
         spec = snappy_farfield.active(self.db)
         if spec is None:
             return None
+        if spec.sided and (self._bounding_hex6_key() is not None
+                           or self._elements('baseGrid/blocks')):
+            raise ValueError(
+                'the outer domain has a distance for each side, so its box is '
+                'the base grid, and this case has a base grid of its own '
+                '(a Bounding Hex6, or blocks written by hand). Take that out '
+                'on Base grid, or give the outer domain one padding for all '
+                'sides')
         try:
             return snappy_farfield.resolve(spec, self.bbox)
         except ValueError as error:
             raise ValueError(f'farfield: {error}') from None
+
+    def _cut_farfield(self):
+        """The farfield snappy cuts the mesh to, or ``None``.
+
+        DP-9111, DP-9379. A box set side by side is not cut: it is the base
+        grid, and its sides are the faces of the block.
+        """
+        farfield = self._farfield()
+        return None if farfield is None or farfield.sided else farfield
 
     def _farfield_boundaries(self) -> list[dict]:
         """The farfield patch, declared the way the block's faces are.
@@ -862,7 +884,7 @@ class CaseBuilder:
         built, which the dictionary writer refuses).
         """
         try:
-            farfield = self._farfield()
+            farfield = self._cut_farfield()
         except ValueError:
             return []
         if farfield is None:
@@ -878,7 +900,7 @@ class CaseBuilder:
         """DP-8949. The edges file of the outer domain, or ``''``."""
         from foammesh.core.mesh import snappy_farfield
 
-        farfield = self._farfield()
+        farfield = self._cut_farfield()
         return ('' if farfield is None
                 else snappy_farfield.edges_text(farfield.primitive))
 
@@ -922,7 +944,7 @@ class CaseBuilder:
                     return float(stored)
                 from foammesh.core.mesh.sizing import auto_target_cell_size
                 return auto_target_cell_size(
-                    tuple(bounds), self._size_divisor())
+                    tuple(self._auto_extent(bounds)), self._size_divisor())
             counts = (self._int('baseGrid/numCellsX', 10),
                       self._int('baseGrid/numCellsY', 10),
                       self._int('baseGrid/numCellsZ', 10))
@@ -930,6 +952,24 @@ class CaseBuilder:
                        for span, count in zip(spans, counts))
         except (TypeError, ValueError):
             return None
+
+    def _auto_follows_body(self) -> bool:
+        """DP-9402. Whether Auto is measured on the box round the bodies and
+        not on the block: with an Outer domain the block is the domain, and a
+        cell of its diagonal left a building two cells wide. Only where the
+        far field can be meshed coarser: a typed box, a fine zone and a
+        grading each keep the rule they had."""
+        return (self.bbox is not None and self._has_farfield()
+                and self._target_mode() and self._typed_target() is None
+                and self._fine_zone_method() == fine_zone.NONE
+                and self._bounding_hex6_key() is None
+                and self._uniform_grading())
+
+    def _auto_extent(self, bounds):
+        """The six numbers an Auto size is measured on, for a block *bounds*."""
+        if self._auto_follows_body():
+            return self._bbox_tuple(self._stood_off_bbox())
+        return bounds
 
     def farfield_block(self, base):
         """*base* grown to hold the farfield, or ``None`` with no farfield.
@@ -1083,6 +1123,8 @@ class CaseBuilder:
                     base, block, farfield, target, zone))
             return plan
         target = self._typed_target()
+        if target is None and self._auto_follows_body():
+            target = self._farfield_cell(block)        # DP-9402
         if target is not None and self._uniform_grading():
             plan.update(self._coarsened(base, block, farfield, target))
         return plan
@@ -1101,10 +1143,12 @@ class CaseBuilder:
 
         Plan 58: *farfield* is ``None`` for a block that holds no Outer
         domain, *zone* is the fine zone the user set, and *fixed* says the
-        block is the user's own Hex6, whose corners stay.
+        block is the user's own Hex6, whose corners stay, as those of an
+        Outer domain set side by side do.
         """
         from foammesh.core.mesh import snappy_farfield
 
+        fixed = fixed or (farfield is not None and farfield.sided)
         reach = self.NEAR_BODY_MARGIN * max(
             base[2 * axis + 1] - base[2 * axis] for axis in range(3))
         near = tuple(float(f'{value:.12g}') for axis in range(3)
@@ -1145,13 +1189,18 @@ class CaseBuilder:
                        for axis in range(3)) / cell
 
         chosen = 0
+        # DP-9433. The box refined back picks cells by their centres: one
+        # narrower than a coarse cell may hold none, and nothing is refined.
+        narrowest = min(near[2 * axis + 1] - near[2 * axis]
+                        for axis in range(3))
         wanted = zone.levels if zone is not None else None
         if wanted:
             chosen = wanted
         for level in (() if wanted else
                       range(1, self._MAX_FARFIELD_LEVEL + 1)):
             if (across(target * 2 ** level)
-                    < self.FARFIELD_MIN_COARSE_ACROSS):
+                    < self.FARFIELD_MIN_COARSE_ACROSS
+                    or zone is None and target * 2 ** level >= narrowest):
                 break
             chosen = level
             coarse_block, cell = snapped(level)
@@ -1308,12 +1357,20 @@ class CaseBuilder:
                     else self.farfield_plan(self._stood_off_bbox()))
         if farfield is not None:
             target = farfield['target']
+            fixed = self._sided_farfield()
         else:
             target = self._fine_target(self._bbox_tuple(b))
             if not fixed:
                 b = self._with_default_clearance(b, target, standoff)
         return fine_zone.block_bands(
             self._bbox_tuple(b), zone, target, keep_ends=fixed), target
+
+    def _sided_farfield(self) -> bool:
+        """Whether the base grid is an Outer domain set side by side."""
+        from foammesh.core.mesh import snappy_farfield
+
+        spec = snappy_farfield.active(self.db)
+        return spec is not None and spec.sided
 
     @staticmethod
     def _coarse_counts(plan) -> tuple[int, int, int]:
@@ -1431,7 +1488,8 @@ class CaseBuilder:
                 'cell counts or type a target cell size',
                 field_id='meshing.base_grid.target_cell_size',
                 requested=snappy_farfield.FEW_CELLS_ACROSS)
-        note = snappy_farfield.naming_note(farfield.shape)
+        note = ('' if farfield.sided
+                else snappy_farfield.naming_note(farfield.shape))
         if note:
             self.warn('farfield.one_patch', note,
                       field_id='gmsh.farfield.shape', severity='info')
@@ -1578,11 +1636,12 @@ class CaseBuilder:
         # A drawn shape (a refinement box, a sphere) has no artifact and so
         # no prepared group; it must not spoil the count the ordinal
         # fallback below depends on (DP-661).
-        remaining = [
-            (key, geometry) for key, geometry in geometries if key not in used
-            and (self._item_value(geometry, 'geometryId') or
-                 self._item_value(geometry, 'shape', 'triSurfaceMesh') in
-                 (None, 'triSurfaceMesh'))]
+        imported = [
+            (key, geometry) for key, geometry in geometries
+            if (self._item_value(geometry, 'geometryId') or
+                self._item_value(geometry, 'shape', 'triSurfaceMesh') in
+                (None, 'triSurfaceMesh'))]
+        remaining = [pair for pair in imported if pair[0] not in used]
         if unmatched and len(unmatched) == len(remaining):
             for group, (key, geometry) in zip(
                     sorted(unmatched, key=lambda item: item['solver_name']),
@@ -1590,7 +1649,9 @@ class CaseBuilder:
                 bindings[group['solver_name']] = (key, geometry)
                 used.add(key)
             unmatched = []
-        if unmatched and geometries:
+        # An import over the local API writes no row for its surface, so
+        # drawn shapes alone are no surface rows to map onto (DP-9128).
+        if unmatched and imported:
             raise ValueError(
                 'prepared surface groups cannot be mapped unambiguously to '
                 'configuration geometry: ' +
@@ -1638,11 +1699,15 @@ class CaseBuilder:
     def _surface_angle(self, surface: dict) -> float:
         bindings = self._group_geometry_bindings()
         angles = []
+        held = {}           # (group name, angle) -> the surfaces it holds
         for group in self._surface_groups(surface):
             _, refinement = self._surface_refinement(group, bindings)
             if refinement is not None:
                 angles.append(float(
                     self._item_value(refinement, 'includedAngle', 150.0)))
+                held.setdefault(
+                    (str(self._item_value(refinement, 'groupName', '') or ''),
+                     angles[-1]), []).append(str(group['solver_name']))
         # Plan 40 UXA2. A surface no group names is extracted at the
         # project feature angle, not at a number of its own.
         from foammesh.core.facade.feature_angle import included_angle
@@ -1658,10 +1723,18 @@ class CaseBuilder:
             return max(angles) if angles else fallback
         unique = sorted(set(angles))
         if len(unique) > 1:
-            raise ValueError(
-                f'Feature edges takes one included angle for each surface '
-                f'file. Split {surface["file"]} into one file for each group, '
-                f'or use one angle (set: {unique})')
+            # DP-9045. Named by what the person sees: the surfaces, the
+            # groups and the box to change, not the staged file.
+            said = '; '.join(
+                f'{", ".join(names)} in group "{name}" at {angle:g}'
+                for (name, angle), names in held.items())
+            raise SurfaceRoleRefusal(
+                ', '.join(sorted({n for names in held.values()
+                                  for n in names})),
+                f'they belong to one body, which takes one Included angle, '
+                f'but have {len(unique)}: {said}',
+                'On the Refinement page give those groups the same Included '
+                'angle.', on_refinement=True)
         return unique[0] if unique else fallback
 
     def _surface_feature_level(self, surface: dict) -> int:
@@ -1782,11 +1855,12 @@ class CaseBuilder:
                 requested=zone.method, applied=fine_zone.NONE)
         typed_box = self._bounding_hex6_key() is not None
         if self._target_mode():
+            fixed = typed_box or self._sided_farfield()
             target = self._target_cell_size(b)
-            if not typed_box:
+            if not fixed:
                 b = self._with_default_clearance(b, target)
             counts = self._background_cell_counts(b, target)
-            if not typed_box:
+            if not fixed:
                 b = self._padded_to_cells(b, counts, target)
         else:
             counts = self._background_cell_counts(b)
@@ -1866,6 +1940,8 @@ class CaseBuilder:
             plan = self._zoned_block(zone, b, standoff)
             if plan is not None and plan['level'] > 0:
                 return BBox(*plan['block'])
+        if self._sided_farfield():
+            return b                    # its limits are the ones typed
         target = self._target_cell_size(b)
         b = self._with_default_clearance(b, target, standoff)
         return self._padded_to_cells(
@@ -2072,7 +2148,8 @@ class CaseBuilder:
         divisor = self._size_divisor()
         zone = self._fine_zone()
         size = auto_target_cell_size(
-            (b.xmin, b.xmax, b.ymin, b.ymax, b.zmin, b.zmax)
+            self._auto_extent((b.xmin, b.xmax, b.ymin, b.ymax,
+                               b.zmin, b.zmax))
             if zone is None else zone.bounds, divisor)
         if size is None:
             raise ValueError(
@@ -2080,6 +2157,8 @@ class CaseBuilder:
                 'block has no extent to derive it from; type a target cell '
                 'size')
         source = 'background block' if zone is None else 'fine zone'
+        if self._auto_follows_body():
+            source = 'box round the bodies'
         rule = f'the {source} diagonal (/ {divisor:g})'
         if zone is None and not self._has_farfield():
             fits = body_bore.largest_cell(                  # DP-8967
@@ -2107,9 +2186,12 @@ class CaseBuilder:
         record says so, so nothing downstream can present a generated label as
         an intended inlet, outlet or wall.
         """
-        patches = []
         typed = {label: str(self._v(f'baseGrid/boundaryNames/{label}', '')
                             or '').strip() for label, _faces in BOUNDARY_FACES}
+        farfield = self._farfield()
+        if farfield is not None and farfield.sided:
+            return self._outer_side_patches(farfield, typed)
+        patches = []
         words = background_mesh.written_names(
             name or label for label, name in typed.items())
         for label, faces in BOUNDARY_FACES:
@@ -2121,10 +2203,8 @@ class CaseBuilder:
                 role = ''
             if role and not authored_name:
                 raise ValueError(
-                    f'the background face {label} is declared a {role} but '
-                    f'still carries the name this product generated for it. '
-                    f'Name it, so the delivered boundary says whose {role} it '
-                    f'is rather than offering {label} as one.')
+                    f'Give the background face {label} a name: it is '
+                    f'{"an" if role[0] in "aeio" else "a"} {role}.')
             patches.append(background_mesh.BoundaryFace(
                 name=words[authored_name or label], typed=authored_name,
                 patch_type=str(self._enum_value(
@@ -2137,6 +2217,64 @@ class CaseBuilder:
         self._say_written_names(
             patches, 'meshing.base_grid.boundary_names.x_min')
         return tuple(patches)
+
+    def _sides_on_the_model(self) -> list:
+        """``[axis, coordinate]`` of each side of the outer domain at
+        distance 0: a surface lying there has no faces in the mesh."""
+        from foammesh.core.mesh import farfield_spec
+        try:
+            farfield = self._farfield()
+        except ValueError:
+            return []
+        if farfield is None or not farfield.sided:
+            return []
+        rows = farfield.primitive['sides'].values()
+        return [[axis, value] for (axis, value), row in zip(
+            farfield_spec.primitives().planes(farfield.primitive), rows)
+            if row['distance'] == 0]
+
+    #: What a side of the outer domain is written as; any other is ``patch``.
+    _SIDE_PATCH_TYPES = {'wall': 'wall', 'symmetry': 'symmetry'}
+
+    def _outer_side_patches(self, farfield, typed) -> tuple:
+        """The six faces of the block as the sides of the outer domain.
+
+        DP-9111. The sides have the names and the types given on Geometry;
+        those of the base grid are said not to be used.
+        """
+        sides = farfield.primitive['sides']
+        taken = {str(group.get('solver_name')) for group
+                 in self._prepared_groups()} & {
+                     row['name'] for row in sides.values()}
+        if taken:
+            raise ValueError(
+                'the outer domain has a side called '
+                f'{", ".join(sorted(taken))}, and so has the model; give the '
+                'side another name')
+        if any(typed.values()):
+            self.warn(
+                'farfield.sides.base_grid_names',
+                'the names of the base grid faces were not used: the sides of '
+                'the outer domain have names of their own',
+                field_id='meshing.base_grid.boundary_names.x_min',
+                requested=', '.join(name for name in typed.values() if name),
+                applied=', '.join(row['name'] for row in sides.values()),
+                severity='info')
+        given = {label: name for label, _distance, name, _kind
+                 in farfield.spec.sides if name}
+        patches = tuple(background_mesh.BoundaryFace(
+            name=sides[label]['name'], typed=given.get(label, ''),
+            patch_type=self._SIDE_PATCH_TYPES.get(
+                sides[label]['type'], 'patch'),
+            faces=(tuple(int(item) for item in faces.strip('()').split()),),
+            group=BACKGROUND_PATCH_GROUP,
+            role=('' if sides[label]['type'] == 'patch'
+                  else sides[label]['type']),
+            authored=label in given, origin_label=label)
+            for label, faces in BOUNDARY_FACES)
+        self._say_written_names(
+            patches, 'gmsh.describe_geometry.sides.x_min.name')
+        return patches
 
     def background_topology(self):
         """The background domain as a validated topology.
@@ -2200,8 +2338,21 @@ class CaseBuilder:
         # the same `patchInfo` shape snappy writes for a meshed surface -- a
         # type and an `inGroups` owner -- so the background domain owns them
         # by name and a solver can address all six at once as `background`.
-        return format_dictionary_file(
-            'blockMeshDict', self.background_topology().render())
+        topology = self.background_topology()
+        # DP-9107. blockMesh builds an `empty` or `wedge` face and
+        # castellation then stops. Said, not refused: the base grid alone is
+        # a two-dimensional or wedge mesh a person may want.
+        for face in topology.boundary:
+            if face.patch_type in self._MESH_CONSTRAINED_PATCH_TYPES:
+                self.warn(
+                    'blockmesh.patch.flat',
+                    f'the background patch {face.name} is of type '
+                    f'{humanise_option(face.patch_type)}: the base grid is built with '
+                    'it, but Refinement and Snap cannot run on it, since '
+                    'they build a three-dimensional mesh',
+                    field_id='blockMesh/boundary')
+                break
+        return format_dictionary_file('blockMeshDict', topology.render())
 
     def _number(self, path, default):
         """A stored number, rendered the way it was typed.
@@ -2633,6 +2784,7 @@ class CaseBuilder:
                   if key not in ('maxNonOrtho', 'nSmoothScale',
                                  'errorReduction')))
         self._hold_split_zone_faces(quality)
+        self._hold_skewness_at_the_body_cell(quality)
         return quality
 
     #: DP-6678. checkMesh's limit on a boundary face's skewness.
@@ -2699,6 +2851,31 @@ class CaseBuilder:
                 'and checkMesh judges them by the boundary skewness limit '
                 '(4). maxBoundarySkewness is written as 4 for this case.',
                 field_id=field, requested=asked, applied='4')
+
+    def _hold_skewness_at_the_body_cell(self, quality: dict) -> None:
+        """DP-9402. Where the Auto cell follows the body, hold boundary
+        faces to the skewness checkMesh judges them by (4).
+
+        At the body's own cell snapping left one face of skewness 4.2 on
+        buildings and 5.1 on drivaer; at 4 neither has one, with the same
+        cells. Only the shipped 20 is replaced; a value the project sets is
+        written as set.
+        """
+        asked = quality.get('maxBoundarySkewness')
+        try:
+            shipped = float(asked) == 20
+        except (TypeError, ValueError):
+            return
+        if not shipped or not self._auto_follows_body():
+            return
+        quality['maxBoundarySkewness'] = '4'
+        self.warn(
+            'meshQuality.maxBoundarySkewness.auto_follows_body',
+            'With an outer domain the Auto cell is sized on the bodies, and '
+            'maxBoundarySkewness is written as 4, the limit checkMesh judges '
+            'boundary faces by.',
+            field_id='quality.thresholds.max_boundary_skewness',
+            requested=asked, applied='4', severity='info')
 
     def wants_mesh_quality_dict(self) -> bool:
         """Whether the project asked checkMesh to use its own criteria."""
@@ -3647,7 +3824,7 @@ class CaseBuilder:
         # Plan 37 UF14. The farfield is a boundary -- ``patchInfo``, no
         # ``faceZone`` -- so snappy keeps only the seeded side of it. Every
         # other primitive keeps DP-668's internal faceZone.
-        if self._farfield() is not None:
+        if self._cut_farfield() is not None:
             from foammesh.core.mesh import snappy_farfield
             result[snappy_farfield.GEOMETRY_KEY] = (
                 snappy_farfield.refinement_entry())
@@ -3695,6 +3872,20 @@ class CaseBuilder:
             if not names:
                 continue
             one = len(names) == 1
+            if all(intent.role(key) == model.JUMP for key in rows
+                   if str(key) in own and str(key) in walls):
+                # DP-9085. Set on an outer wall of the only solid there.
+                refused.append(SurfaceRoleRefusal(
+                    ', '.join(names), f'{"it is a" if one else "they are"} '
+                    f'jump {"surface" if one else "surfaces"}, and '
+                    'nothing that is meshed lies on '
+                    f'{"its" if one else "their"} other side, so there is no '
+                    'flow through it',
+                    f'On the Geometry page make {"it an" if one else "them"} '
+                    f'external {"boundary" if one else "boundaries"}, and set '
+                    'the jump on a wall two solids share or on a sheet '
+                    'inside the body.'))
+                continue
             refused.append(SurfaceRoleRefusal(
                 ', '.join(names), f'{"it is an" if one else "they are"} '
                 f'internal {"face" if one else "faces"}, and nothing that is '
@@ -4648,6 +4839,7 @@ class CaseBuilder:
         given, entries = self._bindings_of_a_dry_pass(intent), {}
         for surface in self.surfaces if given else ():
             try:
+                self._surface_angle(surface)              # DP-9045
                 entry = self._surface_refinement_entry(surface, *given)
                 if entry is not None:
                     entries[surface['name']] = entry
@@ -5069,6 +5261,29 @@ class CaseBuilder:
                     str(key))
         return found
 
+    def _sheet_rows(self, intent) -> dict:
+        """``{surface row key: its body's row key}`` of the jump surfaces
+        and internal faces that share a file with other surfaces and carve no
+        cell zone.
+
+        DP-9085. A jump surface on one face of an imported body was refused:
+        "it shares the surface file with surfaces of another role", and no
+        page cuts one face out of a body.
+        """
+        from foammesh.db import surface_intent as model
+
+        rows = intent.document.get('geometry') or {}
+        zoned = {key for faces in self._zone_face_rows(intent).values()
+                 for key in faces}
+        files = [model._text(row.get('geometryId')) for row in rows.values()
+                 if model._is_surface(row) and row.get('path')]
+        return {str(key): model._text(row.get('volume'))
+                for key, row in rows.items()
+                if model._is_surface(row) and row.get('path')
+                and intent.role(key) in model.ZONE_FACE_ROLES
+                and str(key) not in zoned
+                and files.count(model._text(row.get('geometryId'))) > 1}
+
     def _judged_zone(self, intent, what, volume, faces):
         """What ``zone_faces`` says of a body, measured once for as long as
         the shapes, the region points and the faces are the same."""
@@ -5095,7 +5310,10 @@ class CaseBuilder:
     def _zone_contacts(self, intent) -> list:
         """``(body row key, faces, left out, in part, past)`` of each."""
         found = []
-        for volume, faces in self._zone_face_rows(intent).items():
+        asked = [*self._zone_face_rows(intent).items(), *(
+            (volume, [key]) for key, volume
+            in self._sheet_rows(intent).items() if volume)]
+        for volume, faces in asked:
             try:
                 found.append((volume, faces, *self._judged_zone(
                     intent, 'contacts', volume, faces)))
@@ -5107,16 +5325,33 @@ class CaseBuilder:
         """The refusals of the contacts of a zone body that cannot be cut."""
         from foammesh.core.geometry.touching_walls import SPLIT_THE_CONTACT
 
-        refused = []
-        for volume, _faces, _left, partly, past in self._zone_contacts(intent):
+        refused, sheets = [], self._sheet_rows(intent)
+        said = set()
+        for volume, faces, left, partly, past in self._zone_contacts(intent):
+            twins = [key for key in left if key in sheets
+                     and faces[0] in sheets and key not in said]
+            if twins:
+                # DP-9085. One wall of two solids makes one pair.
+                said.update(faces)
+                refused.append(SurfaceRoleRefusal(
+                    ', '.join(self._surface_label(intent.row(key), {})
+                              for key in (*faces, *twins)),
+                    'they are one wall, the face two solids share, and each '
+                    'of them is set as a face inside the mesh',
+                    'Keep the role on one of them and make the other an '
+                    'external boundary; it is left out of the mesh.'))
+                continue
             if not partly and not past:
                 continue
             name = str(intent.row(volume).get('name'))
+            inner = self._surface_label(intent.row(faces[0]), {})
             refused.append(SurfaceRoleRefusal(
                 ', '.join(self._surface_label(intent.row(key), {})
                           for key in partly or past),
-                f'it lies on a face of {name}, which is a cell zone, only in '
-                'part' if partly else
+                (f'it lies on {inner}, a face inside the mesh, only in part'
+                 if faces[0] in sheets else
+                 f'it lies on a face of {name}, which is a cell zone, only in '
+                 'part') if partly else
                 f'it is an internal face of {name}, and only a part of it '
                 'lies on another body',
                 SPLIT_THE_CONTACT))
@@ -5136,12 +5371,14 @@ class CaseBuilder:
         leaves out whole files only. The faces of a cell zone that share a
         file with walls, and the walls of a neighbour that lie on them, were
         refused; each becomes a file of its own here. Every other file stays
-        as it is.
+        as it is. DP-9085. So does each jump surface or internal face that
+        shares a file.
         """
         try:
             intent = self._surface_intent()
             contacts = self._zone_contacts(intent)
-            if not contacts:
+            sheets = self._sheet_rows(intent)
+            if not contacts and not sheets:
                 return self.surfaces
             keys = self._group_geometry_binding_keys()
         except Exception as error:  # noqa: BLE001 - said when it is written
@@ -5151,6 +5388,8 @@ class CaseBuilder:
         for volume, faces, left, _partly, _past in contacts:
             kind.update(dict.fromkeys(left, 'left_out'))
             kind.update(dict.fromkeys(faces, f'zone{volume}'))
+        # DP-9085. A face zone of its own each: a jump surface is one pair.
+        kind.update((key, f'sheet{key}') for key in sheets)
         found = []
         for surface in self.surfaces:
             pieces = {}
@@ -6417,6 +6656,7 @@ class CaseBuilder:
             return
         values = self._canonical_layer_values(layer)
         if values is None:                       # inherit: not mentioned
+            self._layers_left_out.add(name)
             return
         if not values.get('nSurfaceLayers'):     # freeze: mentioned as zero
             frozen.add(name)
@@ -6486,7 +6726,7 @@ class CaseBuilder:
                 if key == name or name in patterns.get(key, ()):
                     applied = values            # v13: the last key wins
             entry = dict(applied) if applied else {'nSurfaceLayers': 0}
-            if entry.get('nSurfaceLayers') and name in walls:
+            if int(entry.get('nSurfaceLayers') or 0) > 0 and name in walls:
                 # DP-7571. MEASURED on a free, a standing and a spanning
                 # plate: "Set displacement to zero for all 289 non-manifold
                 # points", and not one of its faces extruded.
@@ -6516,7 +6756,7 @@ class CaseBuilder:
         layers a person asked for on it, else gets none.
         """
         try:
-            if self._farfield() is None:
+            if self._cut_farfield() is None:
                 return layer_surfaces
         except ValueError:                  # the launch gate names the reason
             return layer_surfaces
@@ -6573,7 +6813,8 @@ class CaseBuilder:
         asked = {}
         for name in names:
             entry = self._layer_entry_of(layer_surfaces, patterns, name)
-            asked[name] = int((entry or {}).get('nSurfaceLayers') or 0) \
+            asked[name] = max(
+                0, int((entry or {}).get('nSurfaceLayers') or 0)) \
                 or unwritten.get(name, 0)
         for front, back in zip(names[::2], names[1::2]):
             if asked[front] and asked[back]:
@@ -7005,6 +7246,7 @@ class CaseBuilder:
                     severity='warning')
             values = self._canonical_layer_values(layer)
             if values is None:                   # inherit: not mentioned
+                self._layers_left_out.update(matched)
                 continue
             self._layer_pattern_patches[key] = matched
             if not values.get('nSurfaceLayers'):  # freeze: mentioned as zero
@@ -7040,7 +7282,42 @@ class CaseBuilder:
             self._record_layer_patch(f'{name}_slave', layer, result,
                                      relative_modes, frozen)
 
+    def _say_covered_twice(self, patch: str, layer) -> None:
+        """DP-9058. A surface picked by geometry that a pattern of another
+        group matches too: one group is used, so say which."""
+        mine = str(self._item_value(layer, 'groupName', '') or '')
+        for key, matched in self._layer_pattern_patches.items():
+            other = self._layer_group_names.get(key, '')
+            if patch in matched and other and mine and other != mine:
+                self.warn(
+                    'layers.group.covered_twice',
+                    f'{patch} is covered by the layer groups {other} and '
+                    f'{mine}; it gets the layers of {mine}, the group it was '
+                    f'picked in',
+                    field_id='addLayers/layers', severity='info')
+                return
+
+    #: What v13 starts every patch from (``layerParameters.C``): not
+    #: mentioned, no layers and free to slide.
+    _LAYERS_LEFT_OUT = -1
+
     def _layer_surfaces(self) -> dict:
+        self._layers_left_out: set[str] = set()
+        result = self._asked_layer_surfaces()
+        # DP-9229. A group that leaves a patch out writes nothing for it, so
+        # a pattern of another group ("Walls") still put its layers there.
+        # Last, for the last key counts; a surface that is itself on a group
+        # that grows keeps that.
+        patterns = dict(getattr(self, '_layer_pattern_patches', {}) or {})
+        for name in sorted(self._layers_left_out - set(result)):
+            if self._layer_entry_of(result, patterns, name) is not None:
+                result[name] = {'nSurfaceLayers': self._LAYERS_LEFT_OUT}
+        self._frozen_layer_patches -= self._layers_left_out - {
+            name for name, entry in result.items()
+            if not entry.get('nSurfaceLayers')}
+        return result
+
+    def _asked_layer_surfaces(self) -> dict:
         self._far_side_not_written: dict[str, int] = {}
         self._layer_group_names: dict[str, str] = {}
         result: dict[str, dict] = {}
@@ -7066,6 +7343,7 @@ class CaseBuilder:
                     name = f'{name}_slave'
                 self._record_layer_patch(
                     name, layer, result, relative_modes, frozen)
+                self._say_covered_twice(name, layer)
             # DP-8134. Groups that differ are put into one unit, lengths,
             # by `_layers_in_one_unit`.
             self._layer_shares = relative_modes
@@ -7090,6 +7368,7 @@ class CaseBuilder:
                 patch_name = f'{patch_name}_slave'
             self._record_layer_patch(
                 patch_name, layer, result, relative_modes, frozen)
+            self._say_covered_twice(patch_name, layer)
         for surface, patch_name in self._drawn_walls():     # DP-7805
             layer = self._collection_item(
                 'addLayers/layers', self._item_value(surface, 'layerGroup'))
@@ -7131,7 +7410,10 @@ class CaseBuilder:
                 patterns = dict(getattr(self, '_layer_pattern_patches', {}))
             count = int(entry.get('nSurfaceLayers') or 0)
             for name in patterns.get(key, (key,)):
-                counts[str(name)] = count
+                if count < 0:       # DP-9229: left out, nothing is asked
+                    counts.pop(str(name), None)
+                else:
+                    counts[str(name)] = count
         return counts
 
     def _canonical_layer_values(self, layer) -> dict | None:
@@ -7167,7 +7449,7 @@ class CaseBuilder:
             return {'nSurfaceLayers': 0}
         first = float(self._item_value(layer, 'firstLayerThickness', 0.3))
         final = float(self._item_value(layer, 'finalLayerThickness', 0.5))
-        total = float(self._item_value(layer, 'thickness', 0.5))
+        total = float(self._item_value(layer, 'thickness', 1.2))
         ratio = float(self._item_value(layer, 'expansionRatio', 1.2))
         minimum = float(self._item_value(layer, 'minThickness', 0.3))
         joined: dict = {}
@@ -7801,7 +8083,7 @@ class CaseBuilder:
             f'the Surface scale factor is {scale}, which would resize the '
             f'surfaces and leave the base grid, the feature edges, the region '
             f'points and the cell sizes as they are, so the mesh would not '
-            f'fit the geometry. Clear it (Domain & regions, Advanced) and '
+            f'fit the geometry. Clear it (3. Regions, Expert settings) and '
             f'scale the geometry itself on the Geometry page, or import the '
             f'file again with the unit it was drawn in')
 
@@ -7980,7 +8262,7 @@ class CaseBuilder:
         # Plan 37 UF14. The farfield is written last, under its own key, and
         # only when there is one, so a project without it writes the bytes it
         # always wrote.
-        farfield = self._farfield()
+        farfield = self._cut_farfield()
         if farfield is not None:
             from foammesh.core.mesh.snappy_farfield import GEOMETRY_KEY
             if GEOMETRY_KEY in data:
@@ -8417,6 +8699,30 @@ class CaseBuilder:
                 f'be written; switch the group to distance mode to use them',
                 field_id='meshing.castellation.volume_bands')
             return []
+        return self._with_own_step(rows, refinement, name)
+
+    def _with_own_step(self, rows, refinement, name: str):
+        """*rows* with the distance and level of the group itself.
+
+        DP-9383. They stand in the same editor as the bands, and were dropped
+        without a word as soon as there was one. The pair a new group starts
+        with is nobody's request; one that cannot stand among the bands is
+        left out, and that is said.
+        """
+        own = (float(self._item_value(refinement, 'distance', 1.0)),
+               int(self._item_value(refinement, 'volumeRefinementLevel', 1)))
+        if not rows or own in rows or own == (1.0, 1):
+            return rows
+        ramp = sorted([*rows, own])
+        if all(near[0] < far[0] and near[1] >= far[1]
+               for near, far in zip(ramp, ramp[1:])):
+            return ramp
+        self.warn(
+            'refinement.volume_bands.own_step_unused',
+            f'volume refinement {name}: its own step (level {own[1]} within '
+            f'{own[0]:g} m) does not fit its distance bands, which must refine '
+            'less the further they reach, so only the bands are written',
+            field_id='meshing.castellation.volume_bands')
         return rows
 
     def _refinement_bands(self, refinement, name: str, mode: str) -> list[list]:
@@ -9277,6 +9583,9 @@ class CaseBuilder:
                 dict(item) for item in self.background_boundaries()]
             + self._farfield_boundaries(),
         }
+        planes = self._sides_on_the_model()
+        if planes:                                              # DP-9111
+            document['sides_on_the_model'] = planes
         path = group_manifest_path(case_dir)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix('.tmp')

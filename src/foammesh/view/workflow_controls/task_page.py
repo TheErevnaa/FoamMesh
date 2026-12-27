@@ -556,7 +556,9 @@ class EngineTaskPage(TypedOverStored, QWidget):
         # Quality were cut on the right.
         body_margins = self._body_layout.contentsMargins()
         self._body_layout.setContentsMargins(
-            0, body_margins.top(), 0, body_margins.bottom())
+            # DP-9051. Half a margin under the last row: with its long list
+            # under the label, Boundary layers must still fit its sheet.
+            0, body_margins.top(), 0, body_margins.bottom() // 2)
         scroll = QScrollArea(self)
         self._scroll = scroll
         scroll.setWidgetResizable(True)
@@ -2054,6 +2056,9 @@ class EngineTaskPage(TypedOverStored, QWidget):
         # for the unit suffixes, so every editor in the column ends at the
         # same x whether its unit is `deg`, `cells` or nothing.
         align_unit_column(forms)
+        # DP-9447. The lists that share a row with buttons.
+        from foammesh.view.theming.combo_lists import give_lists_room
+        give_lists_room(self._body)
         self._dedupe_expert_toggles()
 
     def _contained_forms(self) -> list:

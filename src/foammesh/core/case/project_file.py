@@ -2364,6 +2364,9 @@ class OpenProject:
         self._unchanged = unchanged
         self._saving = threading.Lock()
         self._closed = False
+        #: DP-9139. Why nothing is saved into the file, when it was opened
+        #: for reading only; '' when it may be.
+        self.reading_only = ''
         #: DP-7969. Where close put what had been exported into the folder.
         self.exports_moved: list[Path] = []
         #: DP-7459. The states of the file this folder belongs to.
@@ -2425,6 +2428,9 @@ class OpenProject:
         and nobody removed it here (*mesh_may_go*: the mesh was). *parts* and
         *files* are what the save would write."""
         name = self.path.name
+        if self.reading_only:                             # DP-9139
+            return ProjectFileError('opened_read_only', self.reading_only,
+                                    path=str(self.path))
         if not self.path.is_file():
             if not self._directory.generation:
                 return None               # recovered: there was none to save
@@ -2569,7 +2575,7 @@ class OpenProject:
             target = Path(destination) if destination is not None \
                 else self.path
             own = _path_key(target) == _path_key(self.path)
-            if own and not over:
+            if own and (not over or self.reading_only):
                 refused = self.refusal(
                     (parts,) if isinstance(parts, str) else parts,
                     files=files, mesh_may_go=mesh_may_go)
@@ -2711,13 +2717,31 @@ LEFTOVER_ADOPT = 'adopt'
 LEFTOVER_DISCARD = 'discard'
 
 
+def _since(stamp: str) -> str:
+    """DP-9208. A stored UTC stamp in the time of the person's own clock:
+    ``since 14:05``, with the day when it is not today."""
+    try:
+        moment = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+    except ValueError:
+        return ''
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    moment = moment.astimezone()
+    day = ''
+    if moment.date() != datetime.now().astimezone().date():
+        day = f'{moment.day} {moment.strftime("%b")} '
+    return f'since {day}{moment.strftime("%H:%M")}'
+
+
 def _already_open(path: Path, home: Path) -> ProjectFileError:
     info = _owner(path, home)
     who = ''
     details = {'home': str(home)}
     if info is not None:
-        who = (f' (process {info.pid} on {info.host}, since '
-               f'{info.opened_at})')
+        where = ('' if info.host == socket.gethostname()
+                 else f'on {info.host}')
+        said = ', '.join(filter(None, (where, _since(info.opened_at))))
+        who = f' ({said})' if said else ''
         details.update(info.as_dict())
     return ProjectFileError(
         'already_open',

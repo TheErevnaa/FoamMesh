@@ -78,7 +78,9 @@ def _colours() -> dict:
         'ring': rgb(_FALLBACKS['ring']),
         'frame': rgb(_FALLBACKS['frame']),
         'caption': pick('foreground.primary', 'caption'),
-        'caption.dim': rgb(_FALLBACKS['caption.dim']),
+        # DP-9102. The second line follows the theme: the dark theme's grey
+        # was pale on white.
+        'caption.dim': pick('foreground.secondary', 'caption.dim'),
         'caption.fill': pick('overlay.scrim', 'fill'),
         'caption.frame': pick('border.legend', 'caption.frame'),
     }
@@ -954,8 +956,16 @@ class WorstLabelLayer:
     def _sync_caption(self, wanted) -> None:
         """One actor for each of the lines *wanted* (`_wrapped`)."""
         k = self._scale
-        have = [(a.GetInput(), a._fm_line) for a in self._caption_actors]
-        if have == wanted:
+        colours = _colours()
+        csize = max(int(round(11.5 * k)), 6)
+        # DP-9066. Kept only while the letters are of the size the box is
+        # measured with, and of the theme on screen.
+        have = [(a.GetInput(), a._fm_line, a.GetTextProperty().GetFontSize(),
+                 a.GetTextProperty().GetColor())
+                for a in self._caption_actors]
+        if have == [(text, source, csize, tuple(
+                colours['caption' if source == 0 else 'caption.dim']))
+                for text, source in wanted]:
             return
         for actor in self._caption_actors:
             try:
@@ -965,8 +975,6 @@ class WorstLabelLayer:
             if actor in self._texts:
                 self._texts.remove(actor)
         self._caption_actors = []
-        colours = _colours()
-        csize = max(int(round(11.5 * k)), 6)
         for index, (text, source) in enumerate(wanted):
             actor = _text_actor(
                 text, colours['caption'] if source == 0
@@ -1005,17 +1013,23 @@ class WorstLabelLayer:
         if left + wide > x1 - 2.0:
             left = max(x1 - 2.0 - wide, x0 + 2.0)
         first = bottom = y0 + _CAPTION_ABOVE
+        room = (x0 + 2.0, y0 + 2.0, x1 - 2.0, y1 - 2.0)
         for _turn in range(len(blocked) + 1):
             hits = [b for b in blocked
                     if b[0] < left + wide and left < b[2]
                     and b[1] < bottom + high and bottom < b[3]]
             if not hits:
                 if left + wide <= x1 and bottom + high <= y1:
+                    # DP-9038. Pushed up into the picture: a free place
+                    # lower down, beside what covers the corner, is taken.
+                    lower = lowest_free(size, room, blocked, (left, first)) \
+                        if bottom - first > 1.5 * high else None
+                    if lower is not None and lower[1] < bottom - high:
+                        return lower
                     return left, bottom
                 break
             bottom = max(b[3] for b in hits) + 4.0
-        return lowest_free(size, (x0 + 2.0, y0 + 2.0, x1 - 2.0, y1 - 2.0),
-                           blocked, (left, first))
+        return lowest_free(size, room, blocked, (left, first))
 
     def _caption_spot(self, renderer, bounds, blocked):
         """``(lines, size, place)`` where the caption can be read, wrapped

@@ -59,6 +59,48 @@ def showStackPage(stack, page):
     size_stack_to_current_page(stack)
 
 
+def start_values(shape, bounds) -> dict:
+    """``{stored path: text}`` a new *shape* starts with beside the model.
+
+    DP-9112. The schema's box from 0,0,0 to 1,1,1 m and radius 1 m stood on
+    every model, a 12 cm one as on a building. *bounds* is ``(xmin, xmax,
+    ymin, ymax, zmin, zmax)``; the shape holds the model with a margin.
+    """
+    if not bounds:
+        return {}
+    low, high = bounds[0::2], bounds[1::2]
+    spans = [hi - lo for lo, hi in zip(low, high)]
+    largest = max(spans)
+    if not largest > 0:
+        return {}
+    centre = [(lo + hi) / 2 for lo, hi in zip(low, high)]
+
+    def text(value):
+        return f'{value:.6g}'
+
+    def place(key, point):
+        return {f'{key}/{axis}': text(value)
+                for axis, value in zip('xyz', point)}
+
+    pad = .1 * largest
+    if shape == Shape.HEX:
+        return {**place('point1', [lo - pad for lo in low]),
+                **place('point2', [hi + pad for hi in high])}
+    if shape == Shape.SPHERE:
+        radius = .55 * sum(span * span for span in spans) ** .5
+        return {**place('point1', centre), 'radius': text(radius)}
+    if shape == Shape.CYLINDER:
+        along = spans.index(largest)
+        ends = [list(centre), list(centre)]
+        ends[0][along] = low[along] - pad
+        ends[1][along] = high[along] + pad
+        across = sum(span * span for axis, span in enumerate(spans)
+                     if axis != along) ** .5
+        return {**place('point1', ends[0]), **place('point2', ends[1]),
+                'radius': text(max(.55 * across, pad))}
+    return {}
+
+
 class VolumeDialog(CancelStopsTheWork, QDialog):
     _cfdTypes = {
         'none': CFDType.NONE.value,
@@ -99,6 +141,11 @@ class VolumeDialog(CancelStopsTheWork, QDialog):
         #: DP-6614. Lengths shown in the display unit, stored in metres.
         self._lengths = LengthMemory()
         self._buildShapePages()
+        # DP-9070. The rule is judged while typing: a good value typed over a
+        # wrong one left the sentence and a grey OK until another box was
+        # clicked.
+        for box in self.findChildren(LimitedNumber):
+            box.setKeyboardTracking(True)
         self._typeOnOneRow()
         # DP-6614. OK is the dialog's primary button; Preview is an ordinary
         # one (it used to take the default and be drawn as the main action).
@@ -136,6 +183,11 @@ class VolumeDialog(CancelStopsTheWork, QDialog):
         self._shape = shape
 
         self._dbElement.setValue('shape', shape)
+        from foammesh.view.workflow_controls.effective_values import (
+            model_bounds)
+
+        for path, value in start_values(shape, model_bounds()).items():
+            self._dbElement.setValue(path, value)          # DP-9112
         if shape == Shape.PLATE:
             # DP-6591. Every volume row starts with point2 = (1, 1, 1), which
             # is no plate span (OpenFOAM wants two positive entries and one
@@ -370,9 +422,12 @@ class VolumeDialog(CancelStopsTheWork, QDialog):
             return row
 
         def length(form, label, name, *, positive):
-            box = LimitedNumber(form.parentWidget(), minimum=0.0, maximum=1e9,
-                                value=1.0, decimals=LENGTH_DECIMALS, unit=unit,
-                                positive=positive)
+            # DP-9126. A radius of 0 or below stays as typed and is refused
+            # below; a least value turned it into 1 nm without a word.
+            box = LimitedNumber(form.parentWidget(),
+                                minimum=-1e9 if positive else 0.0,
+                                maximum=1e9, value=1.0,
+                                decimals=LENGTH_DECIMALS, unit=unit)
             box.setObjectName(name)
             box.setAccessibleName(label)
             box.valueChanged.connect(self._refreshValidity)
@@ -439,10 +494,14 @@ class VolumeDialog(CancelStopsTheWork, QDialog):
                 return problem
         elif shape == Shape.SPHERE:
             stored = self._lengths.clipped(self._ui.sphereRadius)
+            if stored is None and self._ui.sphereRadius.value() <= 0:
+                stored = f'{self._ui.sphereRadius.value():g}'
             if stored is not None:
                 return shape_rules.radius_problem(stored)
         elif shape == Shape.CYLINDER:
             stored = self._lengths.clipped(self._ui.outerRadius)
+            if stored is None and self._ui.outerRadius.value() <= 0:
+                stored = f'{self._ui.outerRadius.value():g}'
             if stored is not None:
                 return shape_rules.radius_problem(stored, outer=True)
             problem = shape_rules.axis_points_problem(self._axis1.value(),

@@ -193,6 +193,7 @@ class SnapshotPopover(QFrame):
         self.nameEdit.setToolTip(self.tr(
             'The file name, for example pipe_skewness_2026-10-12_01.png. '
             'Leave it empty to number it; the extension follows the format.'))
+        self.nameEdit.returnPressed.connect(self.saveRequested)  # DP-9367
         self._addRow(grid, self.tr('File name'), self.nameEdit)
 
         where = make(QHBoxLayout)

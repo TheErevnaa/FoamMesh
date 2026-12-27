@@ -62,13 +62,15 @@ def _role_number(role) -> int:
 class _Row:
     """One form row: the objects (widgets or layouts) in its three roles."""
 
-    __slots__ = ('label', 'field', 'span', 'unit')
+    __slots__ = ('label', 'field', 'span', 'unit', 'stacked')
 
     def __init__(self, label=None, field=None, span=None, unit=None):
         self.label = label
         self.field = field
         self.span = span
         self.unit = unit
+        #: DP-9051. The label on a line of its own, above the field.
+        self.stacked = False
 
     def members(self):
         return [item for item in (self.label, self.field, self.span,
@@ -132,6 +134,29 @@ class SheetForm(QGridLayout):
     def setFieldGrowthPolicy(self, policy) -> None: ...
     def setRowWrapPolicy(self, policy) -> None: ...
 
+    def setRowStacked(self, row: int, stacked: bool) -> None:
+        """DP-9051. Put a row's label above its field, or beside it again."""
+        entry = self._rows[row]
+        if entry.stacked != bool(stacked):
+            entry.stacked = bool(stacked)
+            if isinstance(entry.label, QWidget) and _alive(entry.label):
+                # DP-9447. Above its list the label has the whole row; beside
+                # it, the label column again.
+                beside = not entry.stacked and self._labelWidth
+                entry.label.setMaximumWidth(
+                    self._labelWidth if beside else 16777215)
+                if isinstance(entry.label, QLabel):
+                    # A long label wraps in the column, and not above its list.
+                    entry.label.setWordWrap(False)
+                    if beside:
+                        entry.label.setWordWrap(
+                            _natural_width(entry.label) > self._labelWidth)
+                        entry.label.setMaximumWidth(self._labelWidth)
+            self._relayout()
+
+    def isRowStacked(self, row: int) -> bool:
+        return self._rows[row].stacked
+
     def rowWrapPolicy(self):
         return QFormLayout.RowWrapPolicy.DontWrapRows
 
@@ -169,7 +194,7 @@ class SheetForm(QGridLayout):
             return 0
         widest = 0
         for row in self._rows:
-            if row.span is not None or row.label is None:
+            if row.span is not None or row.label is None or row.stacked:
                 continue
             field = need(row.field)
             if not field:
@@ -182,6 +207,9 @@ class SheetForm(QGridLayout):
             return 0
         margins = self.contentsMargins()
         return widest + COLUMN_GAP + margins.left() + margins.right()
+
+    def stackedLabels(self) -> list:
+        return [row.label for row in self._rows if row.stacked]
 
     def labelWidgets(self) -> list:
         return [row.label for row in self._rows
@@ -199,7 +227,10 @@ class SheetForm(QGridLayout):
         return label
 
     def _place(self, index: int, row: _Row) -> None:
-        """Put one row on grid line ``index`` (the grid's own calls)."""
+        """Put row ``index`` on its grid line (the grid's own calls)."""
+        # A stacked row takes two lines, so the rows after it move down.
+        index += sum(r.stacked for r in self._rows[:index])
+
         def put(obj, column, span):
             if obj is None:
                 return
@@ -212,6 +243,11 @@ class SheetForm(QGridLayout):
                                       alignment)
         if row.span is not None:
             put(row.span, 0, 3)
+            return
+        if row.stacked:
+            put(row.label, 0, 3)
+            index += 1
+            put(row.field, 0, 3)
             return
         put(row.label, 0, 1)
         if row.unit is None:
@@ -760,7 +796,14 @@ def share_label_width(forms, available: int = 0, room: int = 0) -> int:
     for form, group in per_form:
         if isinstance(form, SheetForm):
             in_sheet_form.update(id(label) for label in group)
+    above = {id(label) for form, _group in per_form
+             if isinstance(form, SheetForm)
+             for label in form.stackedLabels()}
     for label, own in zip(labels, naturals):
+        if id(label) in above:
+            label.setMaximumWidth(16777215)     # DP-9447: the whole row
+            label.setMinimumWidth(0)
+            continue
         if isinstance(label, QLabel):
             wrap = own > width
             if label.wordWrap() != wrap:

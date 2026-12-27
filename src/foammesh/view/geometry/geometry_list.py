@@ -4,6 +4,7 @@
 from enum import IntEnum, auto
 
 from PySide6.QtWidgets import (QColorDialog, QHBoxLayout, QHeaderView, QLabel,
+                               QStyledItemDelegate,
                                QToolButton, QTreeWidget, QTreeWidgetItem,
                                QWidget)
 from PySide6.QtCore import Qt, Signal, QObject, QCoreApplication, QSize
@@ -302,6 +303,34 @@ def readFarfield(db):
     return spec if spec.enabled else None
 
 
+#: DP-9365. What the Name column keeps, indent and icon included, when a long
+#: type would take it.
+NAME_WIDTH_KEPT = 140
+#: The least the Type column is held to, however narrow the list.
+TYPE_WIDTH_KEPT = 70
+
+
+class _TypeCell(QStyledItemDelegate):
+    """DP-9365. A type asks for no more width than leaves the names readable.
+
+    'Interface (non-conformal)' took the column to 146 px and Name to 68 px,
+    where no surface name showed at all. A type drawn narrower than it is
+    elides, and the tooltip of the cell says it whole.
+    """
+
+    def __init__(self, tree):
+        super().__init__(tree)
+        self._tree = tree
+
+    def sizeHint(self, option, index):  # noqa: N802
+        size = super().sizeHint(option, index)
+        header = self._tree.header()
+        room = (self._tree.viewport().width() - NAME_WIDTH_KEPT
+                - header.sectionSize(int(Column.COLOUR_COLUMN)))
+        size.setWidth(min(size.width(), max(TYPE_WIDTH_KEPT, room)))
+        return size
+
+
 class GeometryList(QObject):
     selectedItemsChanged = Signal()
 
@@ -360,6 +389,8 @@ class GeometryList(QObject):
                                     QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(int(Column.TYPE_COLUMN),
                                     QHeaderView.ResizeMode.ResizeToContents)
+        self._tree.setItemDelegateForColumn(int(Column.TYPE_COLUMN),
+                                            _TypeCell(self._tree))
         self._tree.setTextElideMode(Qt.TextElideMode.ElideMiddle)
 
     def _setupColourColumn(self):

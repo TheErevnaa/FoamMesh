@@ -83,7 +83,9 @@ def _cmd_generate(args) -> int:
     })
     if selected is None:
         return 1
-    imported = _execute(args.out, 'geometry.import', {'source': str(args.stl)})
+    imported = _execute(args.out, 'geometry.import', {
+        'source': str(args.stl),
+        **({'unit': args.unit} if getattr(args, 'unit', None) else {})})
     if imported is None:
         return 1
     bbox = imported.payload.get('bbox')
@@ -516,12 +518,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gen = sub.add_parser('generate', help='import surface -> generate OpenFOAM case')
     p_gen.add_argument('stl', help='STL/OBJ surface file')
+    p_gen.add_argument('--unit', choices=('mm', 'm', 'cm', 'inch', 'ft', 'um'),
+                       help='length unit of the surface file (it carries none)')
     p_gen.add_argument('-o', '--out', required=True, help='output case directory')
     p_gen.set_defaults(func=_cmd_generate)
 
     p_mesh = sub.add_parser(
         'mesh', help='generate a case and require the OpenFOAM pipeline to succeed')
     p_mesh.add_argument('stl', help='STL/OBJ surface file')
+    p_mesh.add_argument('--unit', choices=('mm', 'm', 'cm', 'inch', 'ft', 'um'),
+                       help='length unit of the surface file (it carries none)')
     p_mesh.add_argument('-o', '--out', required=True, help='output case directory')
     p_mesh.add_argument('--cores', type=int, default=1,
                         help='OpenFOAM MPI ranks (default: serial)')

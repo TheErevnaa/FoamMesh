@@ -122,10 +122,24 @@ def region_warnings(payload) -> list[str]:
     found: list[str] = []
     for item in payload.get('region_warnings') or ():
         text = str(item or '').strip()
-        if text and text not in found:
+        if text and text not in found and not _moved_seed(text):
             found.append(text)
     from foammesh.core.engine.surface_capabilities import interfaces_said_once
     return interfaces_said_once(found)
+
+
+def _moved_seed(text: str) -> bool:
+    """DP-9187. A seed that was on a face and is written off it: done, so
+    there is nothing to warn a person of."""
+    return 'seed lies on a face' in text and 'it is written' in text
+
+
+def moved_seed_lines(payload) -> list[str]:
+    """DP-9187. The Console lines of the seeds that were moved."""
+    payload = payload if isinstance(payload, dict) else {}
+    return [f'Regions: {str(item).strip()}' for item in
+            dict.fromkeys(payload.get('region_warnings') or ())
+            if _moved_seed(str(item))]
 
 
 def refinement_notes(payload) -> list[str]:

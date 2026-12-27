@@ -10,6 +10,10 @@ from foammesh.rendering.pick_alone import model_in_reach, pick_prop
 from foammesh.view.theming.vtk_theme import rgb
 
 
+#: The ruler's letters, in pixels.
+LABEL_PX = 14
+
+
 class RulerWidget:
     def __init__(self, interactor, renderer: vtkRenderer):
         self._widget = vtkDistanceWidget()
@@ -25,8 +29,21 @@ class RulerWidget:
         self._widget.AddObserver(vtkCommand.EndInteractionEvent, self._pointMoved)
 
         self._representation: vtkDistanceRepresentation = self._widget.GetRepresentation()
+        self._plainLabel()
         self._sayUnit()
         display_unit.subscribe(self._unitChanged)
+
+    def _plainLabel(self):
+        """DP-9101. The value in letters of the size of the other labels:
+        VTK drew it bold, italic and scaled with the window."""
+        axis = getattr(self._representation, 'GetAxis', lambda: None)()
+        if axis is None or not hasattr(axis, 'GetTitleTextProperty'):
+            return
+        axis.SetUseFontSizeFromProperty(True)
+        text = axis.GetTitleTextProperty()
+        text.SetFontSize(LABEL_PX)
+        text.BoldOff()
+        text.ItalicOff()
 
     def _sayUnit(self):
         """The label in the project's unit, and named (DP-8101): it was a
@@ -46,6 +63,9 @@ class RulerWidget:
             self._representation.GetAxisProperty().SetColor(*accent)
         if hasattr(self._representation, 'GetLabelProperty'):
             self._representation.GetLabelProperty().SetColor(*foreground)
+        axis = getattr(self._representation, 'GetAxis', lambda: None)()
+        if axis is not None and hasattr(axis, 'GetTitleTextProperty'):
+            axis.GetTitleTextProperty().SetColor(*foreground)
         for method in ('GetPoint1Representation', 'GetPoint2Representation'):
             handle = getattr(self._representation, method, lambda: None)()
             if handle is not None and hasattr(handle, 'GetProperty'):

@@ -105,6 +105,9 @@ class RecentFilesMenu(QObject):
         """
         name = display_name or path.name
         parent = path.parent
+        if parent.name.casefold() == 'foammesh' and parent.parent.name:
+            # DP-9430. The cases of every project lie in its FoamMesh folder.
+            parent = parent.parent
         folder = parent.name or str(parent)
         label = f'{name}  —  {folder}' if folder else name
         return label.replace('&', '&&')

@@ -37,7 +37,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 
-from PySide6.QtCore import QEvent, QRect, Qt, Signal
+from PySide6.QtCore import QEvent, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QFrame, QHBoxLayout, QHeaderView,
@@ -53,7 +53,6 @@ from foammesh.view.theming.metrics import GAP_TIGHT, MARGIN_TIGHT, CompactSpinBo
 from foammesh.view.theming.patch_palette import zone_colour
 from foammesh.view.theming.status_colors import set_status
 from foammesh.view.widgets.info_hint import InfoHint
-from foammesh.view.widgets.name_column import fit_name_column
 
 #: The operations this panel drives.
 DETECT = 'geometry.fluid_regions.detect'
@@ -156,11 +155,12 @@ def mismatch_text(payload) -> str:
                          'the largest (listed below); they may be gaps '
                          'between parts.')
             elif len(others) == 1:
-                text += (' The other one is listed below; tick it to use it '
-                         'instead.')
+                text += (' The other one is listed below. It gets no cells '
+                         'without a tick; tick it to mesh it too.')
             else:
-                text += (f' The other {len(others)} are listed below; tick '
-                         'one to use it instead.')
+                text += (f' The other {len(others)} are listed below. A space '
+                         'without a tick gets no cells; tick it to mesh it '
+                         'too.')
         return text
     if reason == 'no_closed_surface' or (
             reason == 'domain_cuts_geometry' and not enclosed):
@@ -264,11 +264,12 @@ class RegionDetectionPanel(QFrame):
         self._spaceLookup = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(MARGIN_TIGHT, MARGIN_TIGHT,
-                                  MARGIN_TIGHT, MARGIN_TIGHT)
+        # DP-9032: no side margins; the table needs the width of the column.
+        layout.setContentsMargins(0, MARGIN_TIGHT, 0, MARGIN_TIGHT)
         layout.setSpacing(GAP_TIGHT)
         self._stack = QStackedWidget(self)
         layout.addWidget(self._stack)
+        self._stack.layout().setContentsMargins(0, 0, 0, 0)
         self._stack.addWidget(self._buildAsk())
         self._stack.addWidget(self._buildDetecting())
         self._stack.addWidget(self._buildReview())
@@ -292,7 +293,7 @@ class RegionDetectionPanel(QFrame):
         row.addWidget(self._count)
         layout.addLayout(row)
         self._externalBox = QCheckBox(
-            self.tr('The flow is external (around the body)'), page)
+            self.tr('External flow (around the body)'), page)
         self._externalBox.setObjectName('regionDetectionExternal')
         layout.addWidget(self._externalBox)
         # 2026-12-15: what a region is, on the (i) beside the count.
@@ -369,10 +370,16 @@ class RegionDetectionPanel(QFrame):
 
         self._table = QTableWidget(0, 4, page)
         self._table.setObjectName('regionDetectionTable')
-        self._table.setHorizontalHeaderLabels([
-            self.tr('Region'), self.tr('Type'), self.tr('Volume'),
-            self.tr('To wall')])
+        self._setHeadings()
         self._table.verticalHeader().hide()
+        # DP-9032: a long name is cut short on one line (its tooltip has it
+        # all), and the chip and the grid leave it the room.
+        self._table.setWordWrap(False)
+        self._table.setShowGrid(False)
+        self._table.setIconSize(QSize(10, 10))
+        # DP-9032: "too thin" stands on a second line of its row.
+        self._table.verticalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents)
         self._table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows)
         self._table.setEditTriggers(
@@ -388,7 +395,6 @@ class RegionDetectionPanel(QFrame):
         for column in (2, 3):
             header.setSectionResizeMode(
                 column, QHeaderView.ResizeMode.ResizeToContents)
-        self._table.viewport().installEventFilter(self)
         self._table.itemChanged.connect(self._itemChanged)
         self._table.setAccessibleName(self.tr('Spaces found'))
         self._table.setAccessibleDescription(self.tr(
@@ -674,18 +680,20 @@ class RegionDetectionPanel(QFrame):
             widest = max(widest,
                          kind.sizeHint().width() + self._typeColumnInset())
         self._table.setColumnWidth(1, widest)
-        fit_name_column(self._table)            # DP-8950
+
+    def _setHeadings(self) -> None:
+        """DP-9032: the unit is in the heading, so a number stands alone."""
+        unit = display_unit.current()
+        self._table.setHorizontalHeaderLabels([
+            self.tr('Region'), self.tr('Type'),
+            '%s\n(%s³)' % (self.tr('Volume'), unit),
+            '%s\n(%s)' % (self.tr('To wall'), unit)])
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
         if (event.type() in (QEvent.Type.StyleChange, QEvent.Type.FontChange)
                 and getattr(self, '_table', None) is not None):
             self._fitTypeColumn()
-
-    def eventFilter(self, watched, event) -> bool:   # noqa: N802
-        if event.type() == QEvent.Type.Resize:
-            fit_name_column(self._table)
-        return super().eventFilter(watched, event)
 
     def _appendRow(self, row, ticked) -> None:
         index = self._table.rowCount()
@@ -707,17 +715,21 @@ class RegionDetectionPanel(QFrame):
         kind.currentIndexChanged.connect(lambda _index: self._renumber())
         self._table.setCellWidget(index, 1, kind)
 
-        volume = QTableWidgetItem(format_volume(row.get('volume')))
+        self._setHeadings()
+        unit = display_unit.current()
+        volume = QTableWidgetItem(
+            format_volume(row.get('volume')).removesuffix(f' {unit}³'))
         depth_text = format_depth(row.get('depth'))
-        depth = QTableWidgetItem(depth_text)
+        bare = depth_text.removesuffix(f' {unit}')
+        depth = QTableWidgetItem(bare)
         tip = self.tr('%s from the nearest wall') % depth_text
         if row.get('too_thin'):
-            depth.setText(self.tr('%s, too thin') % depth_text)
+            depth.setText(self.tr('%s,\ntoo thin') % bare)
             tip += self.tr('. Too thin for the finest cell the case refines '
                            'to: snappy cannot fit a cell into it.')
         elif row.get('resolution_warning'):
             # RP13 #4 / DP-863: kept and counted, but not assured.
-            depth.setText(self.tr('%s, thin') % depth_text)
+            depth.setText(self.tr('%s,\nthin') % bare)
             tip += self.tr('. Thinner than the base cell or than the '
                            'detection could resolve: only refinement '
                            'around it fits cells into it. Check it meshes.')
@@ -808,12 +820,12 @@ class RegionDetectionPanel(QFrame):
                     if id(item) not in self._edited:
                         item.setText(label)
                     item.setIcon(QIcon())
-                    item.setToolTip(self.tr('Tick to use this space'))
+                    item.setToolTip(self.tr('%s. Tick to use this space')
+                                    % item.text())
                     item.setData(Qt.ItemDataRole.AccessibleDescriptionRole,
                                  self.tr('Not kept, %s') % label)
         finally:
             self._filling = False
-        fit_name_column(self._table)
         ticked = any(True for *_rest, on in self._rows() if on)
         self._accept.setEnabled(ticked)
         if any(space and space.get('in_body')

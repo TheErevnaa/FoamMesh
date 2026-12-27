@@ -439,7 +439,7 @@ def _unit_read(request: ConverterRequest) -> tuple[str, ...]:
     return () if request.utility_name != _STAR4 else (
         f'The lengths in {request.source.name} were taken as metres. A '
         'pro-STAR 4 file is often in millimetres: if this one is, use '
-        'Mesh > Scale with 0.001.',)
+        'Mesh\u00a0\u2192\u00a0Scale with 0.001.',)
 
 
 def _cancelled(request: ConverterRequest) -> JobResult:

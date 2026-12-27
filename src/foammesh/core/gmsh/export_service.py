@@ -88,6 +88,16 @@ def _unharmed(there) -> str:
     return f'The {len(there)} files that were there are as they were before.'
 
 
+def _refuse_protected(paths) -> None:
+    """DP-9220. A file marked read-only is not written over."""
+    from foammesh.core.import_export.overwrite import (
+        protected_sentence, write_protected)
+    for path in paths:
+        held = write_protected(path)
+        if held is not None:
+            raise ExportRefused(protected_sentence(held))
+
+
 def _stopped(item, session, error, there) -> ExportRefused:
     """The refusal for a write that *error* ended."""
     if not session.alive and getattr(session, '_cancelled', False):
@@ -130,7 +140,7 @@ class MeshExporter:
     """Exports the mesh a :class:`GmshSession` holds."""
 
     def __init__(self, session_getter, *, profile=None, overrides=None,
-                 kinds=None, doubt=None, section=None):
+                 kinds=None, doubt=None, section=None, purposes=None):
         self._session_getter = session_getter
         #: ``() -> str``: why the mesh may fail its check, or ``''``
         #: (``GenerateController.surface_doubt``, DP-8002).
@@ -141,6 +151,8 @@ class MeshExporter:
         self._overrides = overrides
         #: ``{volume: 'fluid' or 'solid'}``, for the Fluent file (DP-7845).
         self._kinds = dict(kinds or {})
+        #: ``{patch: purpose}``, for the zones of the Fluent file (DP-9078).
+        self._purposes = dict(purposes or {})
         #: The mesh dimension settings of the project (DP-8894).
         self._section = dict(section or {})
 
@@ -300,6 +312,7 @@ class MeshExporter:
         if existing and not overwrite:
             raise ExportRefused(f'{existing[0]} already exists; choose '
                                 'another name or allow overwriting')
+        _refuse_protected(existing)
         if item.id in ('bdf', 'nas'):
             # DP-7492. Gmsh starts at 8 characters a coordinate; the long
             # field is used unless the project's own Gmsh option says other.
@@ -674,6 +687,7 @@ class MeshExporter:
         path = self._named(item, destination)
         if path.exists() and not overwrite:
             raise ExportRefused(f'{path} already exists')
+        _refuse_protected([path])
         session = self.session()
         from foammesh.support import temp_folders
         with tempfile.TemporaryDirectory(
@@ -687,8 +701,9 @@ class MeshExporter:
                 raise ExportRefused('foamMeshToFluent failed: ' +
                                     outcome.get('tail', ''))
             from foammesh.core.import_export.fluent_zones import (
-                FluentZonesError, write_cell_zones)
+                FluentZonesError, write_boundary_types, write_cell_zones)
             try:                                             # DP-7845
+                write_boundary_types(produced, self._purposes)   # DP-9078
                 notes = write_cell_zones(
                     produced, case / 'constant' / 'polyMesh',
                     self._kinds)

@@ -23,6 +23,12 @@ surface inside the domain (an internal face, a baffle, a region interface,
 which every region it touches is walled by). Inlets, outlets, symmetry and
 far-field boundaries keep the background size. When no row is classified
 that way, every eligible surface is refined, as before.
+
+DP-9372. The surface of a drawn box, sphere or cylinder that is no boundary
+is none of them: such a shape marks a volume to refine. Its faces were refined
+as finely as the body and stayed in the mesh as faces inside it (measured: two
+boxes round a motorcycle made 2.76 of its 3.47 million cells). It is refined
+when a person ticks it.
 """
 from __future__ import annotations
 
@@ -33,6 +39,8 @@ from typing import Mapping
 from foammesh.core.geometry.boundary_roles import UNKNOWN_ROLE as UNKNOWN
 
 GROUP_NAME = 'walls'
+#: The category here of the surface of a drawn shape that is no boundary.
+HELPER = 'helper shape'
 REFINEMENTS = 'castellation/refinementSurfaces'
 DEFAULTED = 'castellation/defaulted'
 #: DP-8118. What FoamMesh notes of the group it made, so that a wall that
@@ -48,6 +56,7 @@ _PLATE_SHAPES = ('xMin', 'xMax', 'yMin', 'yMax', 'zMin', 'zMax')
 #: DP-578 / DP-668. The surface rows a surface refinement group can refine.
 _SURFACE_GROUP_SHAPES = ('triSurfaceMesh', '', None, 'hex', 'sphere',
                          'cylinder')
+_DRAWN_SHAPES = ('hex', 'sphere', 'cylinder')
 
 
 @dataclass(frozen=True)
@@ -133,8 +142,19 @@ def eligible_surface_rows(configuration, bound: bool = False) -> list:
             continue
         if shape not in _SURFACE_GROUP_SHAPES:
             continue
+        if (_key(row.get('castellationGroup')) is None
+                and _only_marks(row, shape)):
+            continue
         chosen.append(gId)
     return chosen
+
+
+def _only_marks(row, shape) -> bool:
+    """DP-9127. The surface of a drawn shape nobody has said anything of
+    marks a volume to refine; it is no wall, and in the group it put a face
+    zone nobody asked for into the mesh."""
+    return (shape in _DRAWN_SHAPES
+            and _text(row.get('intentOrigin')) in ('', 'inferred'))
 
 
 def manifest_categories(manifest) -> dict:
@@ -143,6 +163,16 @@ def manifest_categories(manifest) -> dict:
     if not isinstance(manifest, Mapping):
         return {}
     return dict(boundaries_from_manifest(manifest))
+
+
+def marks_a_volume(configuration, row: Mapping) -> bool:
+    """Whether *row* is the surface of a drawn shape that is neither a
+    boundary nor round a cell zone (DP-9372)."""
+    from foammesh.db import surface_intent as si
+    shape = _rows(configuration).get(_key(row.get('volume')) or '') or {}
+    return (si.drawn_as_is(row) and _text(row.get('shape')) in (
+        'hex', 'sphere', 'cylinder')
+            and _text(shape.get('cfdType')) != 'cellZone')
 
 
 def row_category(configuration, gId, fallback: Mapping | None = None) -> str:
@@ -156,6 +186,8 @@ def row_category(configuration, gId, fallback: Mapping | None = None) -> str:
         boundary_role, role_category)
     from foammesh.db import surface_intent as si
     row = _rows(configuration).get(str(gId)) or {}
+    if marks_a_volume(configuration, row):
+        return HELPER
     name = _text(row.get('name'))
     intent = si.surface_intent(configuration, gId)
     category = ''
@@ -172,10 +204,10 @@ def wall_rows(configuration, manifest=None) -> list:
     """The rows the default group binds (see the module docstring)."""
     eligible = eligible_surface_rows(configuration)
     fallback = manifest_categories(manifest)
-    chosen = [gId for gId in eligible
-              if row_category(configuration, gId, fallback)
-              in REFINED_CATEGORIES]
-    return chosen or eligible
+    found = {gId: row_category(configuration, gId, fallback)
+             for gId in eligible}
+    return ([gId for gId in eligible if found[gId] in REFINED_CATEGORIES]
+            or [gId for gId in eligible if found[gId] != HELPER])
 
 
 def walls_among(categories: Mapping) -> list:

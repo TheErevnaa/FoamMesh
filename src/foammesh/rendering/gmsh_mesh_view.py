@@ -673,7 +673,7 @@ class GmshMeshView:
         # before the volume's face at the same place: with the same offset the
         # volume, drawn last, covered every patch with its one colour. In the
         # other colourings the cells have what is asked for.
-        volume_offset = -1.0 if options.colour_mode == 1 else -2.0
+        volume_offset = -1.0 if options.colour_mode == 1 else -3.0      # DP-9094
 
         def actor_of(data, *, colour_cells=True):
             mapper = vtkPolyDataMapper()
@@ -778,7 +778,9 @@ class GmshMeshView:
                 _paint(data, rgb_all[owner])
                 actor = actor_of(data)
                 # The standard mesh is not hidden any more (Plan 42 SG9), so
-                # these faces win over its coincident skin.
+                # these faces win over its coincident skin. One exception,
+                # allowed by the user (DP-9095): under Shrink elements the
+                # full mesh fades.
                 actor.GetMapper().SetResolveCoincidentTopologyToPolygonOffset()
                 actor.GetMapper().SetRelativeCoincidentTopologyPolygonOffsetParameters(
                     volume_offset, volume_offset)

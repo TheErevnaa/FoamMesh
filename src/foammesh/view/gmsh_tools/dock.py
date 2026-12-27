@@ -61,7 +61,7 @@ class GmshToolDock:
         self.placement = point_placement.PlacementTool(
             view, self._place_point, self._model_actors)
         # DP-8732. Escape or another tool ends it: the tick follows.
-        self.placement.changed.append(self.changed)
+        self.placement.changed.append(self._placement_said)
         self.sweep = overlays.SegmentLayer(
             view, overlays.SWEEP_NAME, overlays.SWEEP_COLOUR, 3.0)
         self.reclassify = overlays.SegmentLayer(
@@ -103,7 +103,12 @@ class GmshToolDock:
         """The ``geometry.vtp`` data of the model on screen, or ``None``."""
         source = self.source()
         entity_view = getattr(source, '_view', None)
-        return getattr(entity_view, '_polydata', None)
+        data = getattr(entity_view, '_polydata', None)
+        if data is None:
+            # DP-9201. The model on screen may belong to another page's
+            # picker: the view holds it while it is drawn.
+            data = getattr(self.view(), 'gmshModelSurface', None)
+        return data
 
     def hidden(self) -> set:
         panel = self.display()
@@ -127,6 +132,12 @@ class GmshToolDock:
         self.status = text
         self.changed()
 
+    def _placement_said(self) -> None:
+        # DP-9319. An earlier line of another tool hid a refused point.
+        if self.placement.status():
+            self.status = ''
+        self.changed()
+
     def changed(self) -> None:
         for listener in list(self.listeners):
             listener()
@@ -134,16 +145,30 @@ class GmshToolDock:
     # -- bounding boxes (Alt+B, Alt+Shift+1) ------------------------------ #
 
     def toggle_bounding_boxes(self) -> bool:
-        shown = self.bounding.toggle()
-        self._say('Bounding boxes: %s (%d entities).' % (
-            'shown' if shown else 'hidden', len(self.bounding.boxes())))
-        return shown
+        return self.set_bounding_boxes(not self.bounding.shown())
 
     def set_bounding_boxes(self, shown: bool) -> bool:
         shown = self.bounding.setShown(shown)
-        self._say('Bounding boxes: %s (%d entities).' % (
-            'shown' if shown else 'hidden', len(self.bounding.boxes())))
+        if shown and not self.bounding.boxes():
+            # DP-9201. No entities to read: show the model, and box it then.
+            show = getattr(self.source(), 'showModel', None)
+            if callable(show):
+                show()
+            self._say('Bounding boxes: show the model for picking '
+                      '(Entities) to draw them.')
+        else:
+            self._say('Bounding boxes: %s (%d entities).' % (
+                'shown' if shown else 'hidden', len(self.bounding.boxes())))
         return shown
+
+    def model_drawn(self, drawn=True) -> None:
+        """DP-9201. The model came or went: the boxes follow it."""
+        if not self.bounding.shown():
+            return
+        self.bounding.refresh()
+        if self.bounding.boxes():
+            self._say('Bounding boxes: shown (%d entities).'
+                      % len(self.bounding.boxes()))
 
     def reset_to_visible(self) -> tuple | None:
         bounds = self.bounding.resetToVisible()
@@ -172,6 +197,52 @@ class GmshToolDock:
         self.placement.stop()
         self.changed()
 
+    # -- the placed points (DP-9321) --------------------------------------- #
+
+    def _builder(self):
+        controller = self.controller()
+        if controller is None:
+            raise ValueError('open a project first')
+        return controller.builder()
+
+    def point_count(self) -> int:
+        """How many points Build solid and Place points have made."""
+        try:
+            steps = self._builder().steps
+        except Exception:                                  # noqa: BLE001
+            return 0
+        return sum(step.op_id == 'point' for step in steps)
+
+    def can_undo_point(self) -> bool:
+        """Whether the last command run on the model made a point."""
+        from foammesh.core.gmsh.geometry_build import SCRIPT_TITLES
+        from foammesh.core.gmsh.session import read_op_log
+        try:
+            builder = self._builder()
+            if not builder.steps or builder.steps[-1].op_id != 'point':
+                return False
+            case = builder.case_path
+            for entry in reversed(read_op_log(case) if case else []):
+                if entry.get('op') == 'session.build':
+                    return True
+                if entry.get('op') in SCRIPT_TITLES:
+                    return False
+            return True
+        except Exception:                                  # noqa: BLE001
+            return False
+
+    def undo_last_point(self) -> dict:
+        """Take the last placed point back off the model."""
+        if not self.can_undo_point():
+            raise ValueError('The last thing built is not a point. Use '
+                             'Remove last command under Build solid.')
+        result = self._builder().remove_last(1)
+        refresh = getattr(self, 'after_build', None)
+        if callable(refresh):
+            refresh()
+        self._say('The last point was removed.')
+        return result
+
     # -- partition colouring and ghost cells ------------------------------- #
 
     def _colour_combo(self):
@@ -188,10 +259,17 @@ class GmshToolDock:
             self._say('The Elements panel is not open on this case.')
             return False
         want = PARTITION_COLOUR if on else 1
+        panel = self.elements()
+        if on and panel is not None and hasattr(panel, 'showColoured') \
+                and panel.source() is None:
+            # DP-9309. Nothing is drawn to colour yet: draw it first.
+            panel.showColoured(want)
+            self._say('Mesh colour: by partition.')
+            return True
         index = combo.findData(want)
         if index < 0:
-            self._say('This mesh has not been partitioned: Partition is '
-                      'offered after the mesh is partitioned.' if on else
+            self._say('This mesh has not been partitioned by the Partition '
+                      'step (a plugin view does not count).' if on else
                       'Colour by entity is not offered for this mesh.')
             return False
         combo.setCurrentIndex(index)
@@ -201,6 +279,8 @@ class GmshToolDock:
 
     def partition_colour(self) -> bool:
         combo = self._colour_combo()
+        if getattr(self.elements(), '_wantColour', None) == PARTITION_COLOUR:
+            return True
         return combo is not None and combo.currentData() == PARTITION_COLOUR
 
     def set_ghost_cells(self, on: bool) -> bool:
@@ -322,7 +402,9 @@ class GmshToolDock:
                                'count': len(self.bounding.boxes())},
             'placement': {'active': self.placement.active(),
                           **self.placement.placement.state(),
-                          'placed': len(self.placement.placed())},
+                          'placed': len(self.placement.placed()),
+                          'points': self.point_count(),           # DP-9321
+                          'can_undo': self.can_undo_point()},
             'partition_colour': self.partition_colour(),
             'ghost_cells': self.ghost_cells(),
             'sweep_segments': self.sweep.count,

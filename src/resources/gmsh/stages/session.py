@@ -166,6 +166,16 @@ class SessionStageOperations:
             self._layer_failure = error
             raise
 
+    def mend_poor_cells(self, **_):
+        """DP-9210. As the batch run after its last optimiser: the few cells
+        that would make the mesh Poor are repaired. What was done, or ``{}``.
+        """
+        from . import poor_cells
+        run = self._stage_run
+        if run is None or not poor_cells.wanted(run.intent):
+            return {}
+        return poor_cells.repair(self.gmsh)
+
     @contextmanager
     def _surface_algorithm_of_retry(self):
         """DP-8532. One pass with the surface algorithm of a retry (DP-484).

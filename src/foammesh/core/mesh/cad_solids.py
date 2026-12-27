@@ -601,6 +601,32 @@ def _built_solids(case_path) -> CaseSolids:
     return result
 
 
+def swept_solids(case_path, solids) -> list:
+    """DP-9292. The solids Build solid added beside the imported *solids*
+    (an extrude, a revolve). Empty unless every imported solid is still one
+    of the volumes of the built model, so a solid the build cut or joined is
+    never listed twice."""
+    if not solids:
+        return []
+    left = _built_solids(case_path).solids
+    for solid in solids:
+        same = next((row for row in left if _same_body(row, solid)), None)
+        if same is None:
+            return []
+        left.remove(same)
+    return left
+
+
+def _same_body(one, other) -> bool:
+    """Two measurements of one solid: the volume and the box centre."""
+    span = max(abs(other.bounds[2 * i + 1] - other.bounds[2 * i])
+               for i in range(3))
+    return (abs(one.volume - other.volume) <= 1e-3 * abs(other.volume)
+            and all(abs(one.bounds[2 * i] + one.bounds[2 * i + 1]
+                        - other.bounds[2 * i] - other.bounds[2 * i + 1])
+                    <= 2e-2 * span for i in range(3)))
+
+
 def _distinct_names(solids, entries) -> list:
     """The solids, no two of them sharing a name.
 

@@ -17,6 +17,8 @@ what lets the tests drive it with a recording stand-in.
 from __future__ import annotations
 
 import math
+import os
+import tempfile
 from collections import Counter
 from contextlib import contextmanager
 
@@ -1473,6 +1475,10 @@ def _thick_solid(gmsh, p):
     _require_occ(gmsh, [(3, volumes[0])] + [(2, t) for t in excluded])
     out = gmsh.model.occ.addThickSolid(volumes[0], excluded, offset,
                                        _tag(p))
+    if any(d == 3 for d, _t in out):
+        # DP-9270. The shell replaces the body it was made from. Left inside
+        # it, the body crossed the shell and no mesh could be made.
+        gmsh.model.occ.remove([(3, volumes[0])], True)
     return _done(gmsh, [(int(d), int(t)) for d, t in out])
 
 
@@ -1574,20 +1580,133 @@ def _to_nurbs(gmsh, p):
     return _done(gmsh, [], converted=_created(selection))
 
 
+def _sewing_fills(gmsh, selection, repairs) -> bool:
+    """DP-9185: whether healing makes a hollow solid of *selection* full.
+    MEASURED (4.15.2) on a box with a ball cut out.
+
+    Tried in a model of its own: a copy healed beside the bodies left its old
+    faces in the model, also when the step was refused (DP-9441).
+    """
+    raw = vars(gmsh).get('_t', gmsh)                    # past the log
+    model, occ = raw.model, raw.model.occ
+    hollow = [occ.getMass(*item) for item in selection if item[0] == 3
+              and len(occ.getSurfaceLoops(item[1])[0]) > 1]
+    if not hollow:
+        return False
+    with _tried_apart(raw) as bodies:
+        for mass in hollow:
+            model.add('foammesh repair check')
+            try:
+                occ.importShapes(bodies)
+                solids = occ.getEntities(3)
+                before = sum(occ.getMass(*item) for item in solids)
+                occ.healShapes([min(solids, key=lambda item: abs(
+                    occ.getMass(*item) - mass))], *repairs)
+                after = sum(
+                    occ.getMass(*item) for item in occ.getEntities(3))
+                if after > before + mass * 1e-6:
+                    return True
+            finally:
+                model.remove()
+    return False
+
+
+@contextmanager
+def _tried_apart(raw):
+    """A file of the bodies of the model, to try a step on in a model of its
+    own; the model that was open is open again after."""
+    current = raw.model.getCurrent()
+    with tempfile.TemporaryDirectory() as folder:
+        bodies = os.path.join(folder, 'bodies.brep')
+        raw.model.occ.synchronize()
+        raw.write(bodies)
+        try:
+            yield bodies
+        finally:
+            raw.model.setCurrent(current)
+
+
+def _healing_refused(gmsh, healer, selection, repairs) -> str:
+    """Why *selection* cannot be healed, or ``''``.
+
+    MEASURED (4.15.2): "Sew faces" takes a ball, a ring and a cone apart into
+    loose surfaces (DP-9443). A shared wall, or a sheet in a body, that
+    cannot be joined again after the healing is lost (DP-9442, DP-9444).
+    """
+    raw = vars(gmsh).get('_t', gmsh)                    # past the log
+    model, occ = raw.model, raw.model.occ
+    wanted = [item for item in selection if item[0] == 3]
+    if not wanted:
+        return ''
+    with _tried_apart(raw) as bodies:
+        places = [healer._place(occ, item) for item in wanted]
+        joined, is_open = healer.joints(raw), len(healer.torn(raw))
+        model.add('foammesh repair check')
+        try:
+            occ.importShapes(bodies)
+            occ.synchronize()
+            solids = occ.getEntities(3)
+            chosen = list(dict.fromkeys(
+                healer.nearest(occ, place, solids) for place in places))
+            try:
+                healer.heal(raw, chosen, repairs)
+            except Exception as error:                     # noqa: BLE001
+                return ('Gmsh cannot heal this shape, so nothing was changed'
+                        + (' (%s)' % error if str(error) else ''))
+            after = healer.joints(raw)
+            torn = len(healer.torn(raw))
+        finally:
+            model.remove()
+    if after[0] < joined[0]:
+        return ('Healing would take this body apart into loose surfaces, so '
+                'nothing was changed. '
+                + ('Turn Sew faces off: ' if repairs[4]
+                   else 'Leave it as it is: ')
+                + 'the faces of a solid are closed already')
+    if torn > is_open:                                         # DP-9450
+        return ('Healing would leave this body open, so nothing was '
+                'changed. Turn Fix small edges off')
+    if not healer.same_joints(joined, after):
+        return ('Healing would part this body from the bodies it shares a '
+                'wall with, or from what lies inside it, so nothing was '
+                'changed. Heal it before they are joined with Fragments')
+    return ''
+
+
 def _heal(gmsh, p):
+    try:
+        import heal_leftovers as healer
+    except ImportError:
+        from resources.gmsh import heal_leftovers as healer
     selection = [(int(d), int(t)) for d, t in p.get('entities') or ()]
     _require_occ(gmsh, selection)
     tolerance = float(p.get('tolerance') if p.get('tolerance') is not None
                       else 1e-8)
     if tolerance <= 0:
         raise BuildError('the healing tolerance must be greater than zero')
-    out = gmsh.model.occ.healShapes(
-        selection, tolerance, bool(p.get('fix_degenerated', True)),
-        bool(p.get('fix_small_edges', True)),
-        bool(p.get('fix_small_faces', True)), bool(p.get('sew_faces', True)),
-        bool(p.get('make_solids', True)))
+    repairs = [tolerance, *(bool(p.get(name, True)) for name in (
+        'fix_degenerated', 'fix_small_edges', 'fix_small_faces', 'sew_faces',
+        'make_solids'))]
+    if all(repairs[-2:]) and _sewing_fills(gmsh, selection, repairs):
+        raise BuildError(
+            'Sew faces would fill the space inside this solid. Turn Sew '
+            'faces off: the faces of a solid are closed already')
+    refused = _healing_refused(gmsh, healer, selection, repairs)
+    if refused:
+        raise BuildError(refused)
+    try:
+        out = healer.heal(gmsh, selection, repairs)
+    except Exception as error:
+        # DP-9445. MEASURED on half a ball: the healing of the saved body
+        # works, and that of the one in the model fails and empties the model
+        refused = BuildError('Gmsh cannot heal this shape, so nothing was '
+                             'changed' + (' (%s)' % error if str(error)
+                                          else ''))
+        refused.emptied = True
+        raise refused from error
     dims = {int(d) for d, _t in selection}
-    top = sorted({(int(d), int(t)) for d, t in out if int(d) in dims})
+    there = {(int(d), int(t)) for d, t in gmsh.model.occ.getEntities()}
+    top = sorted({(int(d), int(t)) for d, t in out if int(d) in dims} & there)
     return _done(gmsh, top, healed=_created(selection))
 
 

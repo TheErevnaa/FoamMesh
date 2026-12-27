@@ -109,7 +109,9 @@ class ZoneSheet(QDialog):
         self._point2.setObjectName('zonePoint2')
         self._point2Label = QLabel(self._shapeBox)
         shapeForm.addRow(self._point2Label, self._point2)
-        self._radius = LimitedNumber(self._shapeBox, positive=True,
+        # DP-9276. Not `positive`: that box turned 0 and a negative radius
+        # into the smallest number it holds, and the zone was made with it.
+        self._radius = LimitedNumber(self._shapeBox,
                                      decimals=_DECIMALS, value=1.0)
         self._radius.setObjectName('zoneRadius')
         self._radius.setAccessibleName(self.tr('Radius'))
@@ -271,6 +273,8 @@ class ZoneSheet(QDialog):
         if value == 'cylinder' and (self._point1.value()
                                     == self._point2.value()):
             return self.tr('The two axis points are the same point.')
+        if value != 'hex' and not self._radius.value() > 0:
+            return self.tr('The radius must be above 0.')
         return ''
 
     def parameters(self) -> dict:

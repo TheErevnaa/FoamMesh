@@ -159,6 +159,11 @@ class CaptureManager(QObject):
         """
         opts = options.normalised()
         self.snapshotMessage = ''
+        if any(c in '<>:"/\\|?*' for c in opts.name or ''):    # DP-9099
+            self.snapshotMessage = self.tr(
+                'A file name cannot hold any of these: {0}').format(
+                    '\\ / : * ? " < > |')
+            return None
         if opts.directory:
             directory, where = Path(opts.directory), Path(opts.directory).name
         else:

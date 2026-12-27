@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 from widgets.progress_dialog import ProgressDialog
 
 from foammesh.core import display_unit
-from foammesh.core.engine.contracts import TaskState
+from foammesh.core.engine.contracts import TaskCardinality, TaskState
 from foammesh.core.mesh.mesh_stage import step_name
 from foammesh.core.quantities import count_text
 from foammesh.support.weak_slot import weak_slot
@@ -51,6 +51,7 @@ from foammesh.view.workflow_controls.lock_chip import (
 from .one_command import one_command
 from .run_narration import (cell_limit_warnings, describe_result, newest_log,
                             layer_warning_lines, missing_lines,
+                            moved_seed_lines,
                             refinement_notes,
                             region_warnings, show_run_verdict, warning_lines)
 from widgets import async_message_box as messages
@@ -1062,6 +1063,21 @@ class EngineBranchView(QWidget):
         if self._pages.pending():
             self._warmTimer.start(self.HELD_POLL_MS if reading else 0)
 
+    def makePendingPages(self) -> bool:
+        """Make now every page still to be made; whether none is left.
+
+        DP-8795. For a reader of all the pages, the search box.
+        """
+        from foammesh.view.facade_client import NoOpenCaseError
+        if self._pages.pending():
+            try:
+                getattr(self._client, 'case_id', None)
+            except NoOpenCaseError:
+                return False
+            self._pages.build_all()
+            self._warmTimer.stop()
+        return not self._pages.pending()
+
     # -- pages made in turns ------------------------------------------------ #
 
     #: DP-7663. task -> (page, what the case was at) for the pages made ahead
@@ -1679,9 +1695,14 @@ class EngineBranchView(QWidget):
         if callable(summary):
             # Plan 44 FX2. Folded, the line is the count and the change; the
             # faces, points, boundary faces and time are one click away.
-            summary('&nbsp;&nbsp;'.join(
+            # DP-9368. The change has a line of its own: beside the count
+            # it was cut in a 1280 x 720 window.
+            # Where both fit they share one, and the page under it keeps
+            # its room.
+            self._strip.joinWhenFits = True
+            summary('<br>'.join(
                 [parts[0]] + [html.escape(strip['change'])]
-                if strip['change'] else parts))
+                if strip['change'] else parts[:1]))
         self._strip.setToolTip(strip['tooltip'])
         self._strip.setAccessibleDescription(strip['tooltip'])
         self._strip.setVisible(True)
@@ -2120,6 +2141,19 @@ class EngineBranchView(QWidget):
         except Exception:                                    # noqa: BLE001
             return []
 
+    def _only_out_of_date_holds(self, task_id: str) -> bool:
+        """Every step holding ``task_id`` is an optional one an unlock left
+        out of date (DP-9077)."""
+        graph = self._graph
+        try:
+            held = graph.blocking_prerequisites(task_id)
+            return bool(held) and all(
+                graph.state(step) is TaskState.STALE
+                and graph.descriptor.task(step).cardinality
+                is not TaskCardinality.REQUIRED for step in held)
+        except Exception:                                    # noqa: BLE001
+            return False
+
     def _locked_sentence(self, task_id: str) -> str:
         """What a user must do before this task can be marked done.
 
@@ -2271,6 +2305,12 @@ class EngineBranchView(QWidget):
                     and 'locked by prerequisites' in message):
                 logger.info('%s: a proposal was stored; the task stays '
                             'locked: %s', task_id, message)
+            elif (after_save and 'locked by prerequisites' in message
+                    and self._only_out_of_date_holds(task_id)):
+                # DP-9077. An unlock left them out of date; the next run
+                # takes them along, and there is nothing to complete there.
+                logger.info('%s: saved; an out-of-date step is taken by the '
+                            'run: %s', task_id, message)
             elif after_save and 'locked by prerequisites' in message:
                 # DP-7717. Once for as long as the same steps hold it: every
                 # accepted row of a table is a save, and each one opened it.
@@ -2421,6 +2461,7 @@ class EngineBranchView(QWidget):
         against.
         """
         from foammesh.core.facade.errors import FacadeError
+        from foammesh.core.jobs.pipeline_cancel import PipelineCancelled
 
         writer = _stage_writer(self)
         # checkMesh reads a mesh, it does not mesh from a dictionary.
@@ -2428,6 +2469,8 @@ class EngineBranchView(QWidget):
             return ''
         try:
             await writer()
+        except PipelineCancelled:
+            raise           # DP-9267: a Cancel is not a file that failed
         except (FacadeError, OSError, TypeError, ValueError) as error:
             # A domain that cannot be read is a sentence about the Base grid
             # page, not a traceback: `_snappyDomainBounds` raises it in those
@@ -2487,6 +2530,7 @@ class EngineBranchView(QWidget):
                 console = self._console()
                 for line in (warning_lines(payload)          # DP-8077
                              + layer_warning_lines(payload)  # DP-8200
+                             + moved_seed_lines(payload)     # DP-9187
                              + missing_lines(payload)        # DP-8181
                              if console is not None else ()):
                     console.append(display_unit.in_text(line))
@@ -2641,6 +2685,8 @@ class EngineBranchView(QWidget):
             start()
             return
 
+        from foammesh.core.jobs import pipeline_cancel
+
         async def generate_then_run() -> None:
             started = False
             failure = ''
@@ -2651,6 +2697,8 @@ class EngineBranchView(QWidget):
                 if not failure:
                     start()
                     started = True
+            except pipeline_cancel.PipelineCancelled:           # DP-9267
+                self._report_cancelled_stage(stage)
             except Exception as error:                       # noqa: BLE001
                 # DP-1223. Whatever goes wrong before the run starts, the
                 # guard and the modal are given back and the reason is said.
@@ -2831,12 +2879,14 @@ class EngineBranchView(QWidget):
         bar = getattr(getattr(app, 'window', None), 'statusBar', None)
         if callable(bar):
             drop_outcome(bar())
-        title = str(self.task_info(task_id).get('title') or stage)
+        from foammesh.view.workflow_controls.lock_refusal import tab_name
+        title = tab_name(                                       # DP-9400
+            self.task_info(task_id).get('title') or stage)
         progress = ProgressDialog(self, self.tr('Running %s') % title,
                                   cancelable=True, autoCloseOnCancel=False, modal=True)
         progress.setLabelText(
             self.tr('%s is running. This can take a few minutes.')
-            % _step_name(stage))
+            % tab_name(_step_name(stage)))
         progress.cancelClicked.connect(
             lambda: self._cancel_running_stage(progress))
         progress.open()
@@ -3049,6 +3099,8 @@ class EngineBranchView(QWidget):
             if not failure:
                 result = await runner('workflow.run_stage', {
                     'stage': stage, **stage_timeout_parameters()})
+        except pipeline_cancel.PipelineCancelled:               # DP-9267
+            stopped, failure = True, ''
         except FacadeError as error:
             # DP-8273. Stopped by the person between two steps of the run.
             stopped = (getattr(error, 'details', None) or {}).get(

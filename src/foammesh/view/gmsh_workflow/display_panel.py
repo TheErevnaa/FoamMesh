@@ -341,7 +341,7 @@ class GmshDisplayPanel(QWidget):
 
     def resetDrawing(self) -> None:
         for name in list(self._drawing.changed()):
-            self.setDrawingOption(name, sd.oc_get(name).default)
+            self.setDrawingOption(name, self._drawing.start_value(name))
 
     # -- what the local API reaches (Plan 48 PA1) ----------------------------- #
 
@@ -510,7 +510,7 @@ class GmshDisplayPanel(QWidget):
             button.setObjectName('gmshVis_' + mode)
             button.setToolTip(self.tr(
                 'Gmsh entity visibility: the Gmsh element drawing (Show '
-                'elements in Display) and, with Visibility affects meshing, '
+                'elements) and, with Visibility affects meshing, '
                 'the next Generate follow it. The Boundary mesh drawing '
                 'shows every entity.'))
             button.clicked.connect(
@@ -551,7 +551,7 @@ class GmshDisplayPanel(QWidget):
     NOT_DRAWN_NOTE = ('The Boundary mesh drawing still shows every entity: '
                       'the hidden ones are hidden in the Gmsh model (and from '
                       'meshing, with Visibility affects meshing). Tick Show '
-                      'elements in Display to draw only the visible ones.')
+                      'elements to draw only the visible ones.')
 
     def maskDrawn(self) -> bool:
         """Whether something on screen draws the entity mask: the Gmsh

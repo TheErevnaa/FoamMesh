@@ -21,7 +21,8 @@ def fit_name_column(table: QTableWidget, column: int = 0) -> None:
                  else max(header.sectionSizeHint(other),
                           table.sizeHintForColumn(other),
                           header.minimumSectionSize())
-                 for other in range(table.columnCount()) if other != column)
+                 for other in range(table.columnCount())
+                 if other != column and not table.isColumnHidden(other))
     needed = max(min(table.sizeHintForColumn(column), int(WIDEST * room)),
                  header.sectionSizeHint(column))
     if room - others >= needed:

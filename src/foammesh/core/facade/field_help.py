@@ -152,7 +152,8 @@ FIELD_HELP: dict[str, str] = {
     'gmsh.compute.renumber': (
         'Renumber nodes and elements after meshing to cut the bandwidth '
         'of the matrices a solver builds. It changes numbering only, not '
-        'the mesh.'),
+        'the mesh. The OpenFOAM mesh does not carry the new numbering; a '
+        '.su2 or .msh 4.1 file written by the run does.'),
     'gmsh.compute.renumber_method': (
         'How the nodes are renumbered: RCMK (reverse Cuthill-McKee, the '
         'default), Hilbert (along a space-filling curve) or Metis. These '
@@ -455,7 +456,8 @@ FIELD_HELP: dict[str, str] = {
         'Adds output files.'),
     'meshing.snappy_advanced.debug_flags.mesh': (
         'Write the mesh after each stage, for debugging. Adds one '
-        'mesh copy per stage on disk.'),
+        'mesh copy per stage on disk, in the folder foammesh/mesher-debug '
+        'of the case.'),
     'meshing.snappy_advanced.write_flags.layer_fields': (
         'Write fields showing how far each layer got, so incomplete '
         'layers can be inspected.'),
@@ -808,6 +810,7 @@ DIAGRAMS: dict[str, str] = {
     'meshing.snap.tolerance': 'snap',
     'meshing.castellation.cells_between_levels': 'levels',
     'gmsh.describe_geometry.padding': 'box',
+    'gmsh.describe_geometry.each_side': 'box',
     'meshing.base_grid.standoff': 'box',
 }
 

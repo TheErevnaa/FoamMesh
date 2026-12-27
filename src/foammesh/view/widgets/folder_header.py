@@ -4,7 +4,7 @@
 import weakref
 
 from PySide6.QtCore import QEvent, QSize
-from PySide6.QtWidgets import QCheckBox
+from PySide6.QtWidgets import QCheckBox, QStyle, QStyleOptionButton
 
 from foammesh.view.theming.icons import load_themed_icon
 
@@ -83,6 +83,43 @@ class FolderHeader(QCheckBox):
         if getattr(self, '_staleChevron', False):
             self._refreshChevron()
         super().showEvent(event)
+
+    # -- DP-9225: a header whose text takes a second line when narrow ----- #
+
+    _whole = ''
+    _wraps = False
+
+    def setWrapping(self, wraps: bool) -> None:
+        self._wraps = bool(wraps)
+
+    def setWrappedText(self, text: str) -> None:
+        self._whole = str(text or '')
+        self._rewrap()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._rewrap()
+
+    def _rewrap(self) -> None:
+        if not self._wraps or not self._whole:
+            return
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        room = self.style().subElementRect(
+            QStyle.SubElement.SE_CheckBoxContents, option, self
+        ).width() - self.iconSize().width() - 8
+        metrics = self.fontMetrics()
+        lines = ['']
+        for word in self._whole.split():
+            joined = f'{lines[-1]} {word}' if lines[-1] else word
+            if lines[-1] and metrics.horizontalAdvance(joined) > room:
+                lines.append(word)
+            else:
+                lines[-1] = joined
+        text = '\n'.join(lines)
+        if text != self.text():
+            self.setText(text)
+            self.updateGeometry()
 
     def setContents(self, widget):
         self._contents = widget

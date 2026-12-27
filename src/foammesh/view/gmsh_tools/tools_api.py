@@ -103,6 +103,13 @@ class ToolsApi:
             return {'placed': tool.placed()[-1], 'result': account}
         return self._run(run)
 
+    def undo_point(self) -> dict:
+        def run():
+            result = self.dock.undo_last_point()
+            return {'removed': result.get('removed'),
+                    'points': self.dock.point_count()}
+        return self._run(run)
+
     # -- partitions -------------------------------------------------------- #
 
     def partition(self, colour=None, ghost_cells=None) -> dict:

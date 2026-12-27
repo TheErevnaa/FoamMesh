@@ -64,6 +64,25 @@ def seeded_region_cells(case_root, seeds,
         return {}
 
 
+def name_regions(grid, regions: dict) -> None:
+    """DP-9259. Say on the mesh on screen which region each cell is in, so
+    Show elements colours by zone where the mesh has no cell zones."""
+    from vtkmodules.util.numpy_support import numpy_to_vtk
+    from vtkmodules.vtkCommonCore import vtkStringArray
+
+    labels = np.full(grid.GetNumberOfCells(), -1, dtype=np.int32)
+    said = vtkStringArray()
+    said.SetName('foammeshRegionNames')
+    for index, (name, ids) in enumerate(regions.items()):
+        ids = np.asarray(ids, dtype=np.int64)
+        labels[ids[(ids >= 0) & (ids < labels.size)]] = index
+        said.InsertNextValue(str(name))
+    array = numpy_to_vtk(labels, deep=True)
+    array.SetName('foammeshRegion')
+    grid.GetCellData().AddArray(array)
+    grid.GetFieldData().AddArray(said)
+
+
 def region_grids(grid, regions: dict) -> dict:
     """``{region name: the cells of *grid* in that region}``, one grid each.
 

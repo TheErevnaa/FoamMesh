@@ -128,6 +128,8 @@ def _letGo(items) -> None:
 
 #: D1 (DP-2662). The narrowest a sheet message box is drawn.
 SHEET_BOX_MINIMUM = 460
+#: DP-9057. The widest a message box wraps its text.
+SHEET_TEXT_WIDTH = 640
 
 
 class SheetMessageBox(QMessageBox):
@@ -311,6 +313,33 @@ class SheetMessageBox(QMessageBox):
         # setMinimumWidth, so a narrow sheet is widened after it.
         self._holdMinimumWidth()
 
+    def setVisible(self, visible):
+        # Before the show: the box is fitted to the screen as it is shown.
+        if visible:
+            self._wrapWithinWindow()
+        super().setVisible(visible)
+
+    def _wrapWithinWindow(self) -> bool:
+        """DP-9057, DP-9228. A long sentence made the box as wide as the
+        screen. The text wraps at a width that can be read, narrower still
+        in a narrow window; a word that cannot be broken keeps its width."""
+        limit = SHEET_TEXT_WIDTH
+        owner = self.parent()
+        if owner is not None:
+            limit = max(SHEET_BOX_MINIMUM, owner.window().width()) - 120
+            limit = min(limit, SHEET_TEXT_WIDTH)
+        changed = False
+        for label in self.findChildren(QLabel):
+            if label.objectName() in ('qt_msgbox_label',
+                                      'qt_msgbox_informativelabel'):
+                changed = changed or not label.wordWrap()
+                metrics = label.fontMetrics()
+                word = max((metrics.horizontalAdvance(word)
+                            for word in label.text().split()), default=0)
+                label.setWordWrap(True)
+                label.setMaximumWidth(max(limit, word))
+        return changed
+
     def _closeIconGap(self) -> bool:
         """DP-6590. The text starts right after the icon and takes the width.
 
@@ -377,6 +406,8 @@ class SheetMessageBox(QMessageBox):
 
     def _holdMinimumWidth(self) -> None:
         gapChanged = self._closeIconGap()
+        # Qt's own sizing, at the show, turns the wrapping off again.
+        gapChanged = self._wrapWithinWindow() or gapChanged
         fitted = self._messageGrid()
         if fitted is not None and fitted is not self.layout():
             self._holdFittedSize(fitted)

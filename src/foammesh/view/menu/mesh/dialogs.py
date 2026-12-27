@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QAbstractItemView, QAbstractScrollArea, QCheckBox, QComboBox, QDialog,
     QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
     QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPushButton,
@@ -961,10 +962,13 @@ class TransformDialog(QDialog):
             self._uniform = QCheckBox(self.tr('Same in X, Y and Z'))
             self._uniform.setObjectName('transformUniform')
             self._uniform.setChecked(True)
-            self._factor = LimitedNumber(value=1.0, positive=True, decimals=9,
+            # DP-9230. 0 stays 0, and is refused under the boxes: a box that
+            # starts just above 0 made 0.000000001 of it, and Enter shrank
+            # the whole mesh to a point.
+            self._factor = LimitedNumber(value=1.0, decimals=9,
                                          minimum=0.0, maximum=1e9)
             self._factor.setObjectName('transformFactor')
-            self._factors = VectorRow(value=(1.0, 1.0, 1.0), positive=True,
+            self._factors = VectorRow(value=(1.0, 1.0, 1.0),
                                       decimals=9, minimum=0.0, maximum=1e9,
                                       box_width=box, grows=True)
             self._factors.setObjectName('transformFactors')
@@ -1024,6 +1028,11 @@ class TransformDialog(QDialog):
         buttons.accepted.connect(self._accept_validated)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        # DP-9116. Run follows the number as it is typed: with the value
+        # taken only on Enter or Tab it stayed grey, and a grey button does
+        # not take the focus from the box.
+        for box in self.findChildren(QAbstractSpinBox):
+            box.setKeyboardTracking(True)
         self._building = False
         self._update_preview()
         display_unit.subscribe(self._update_preview)
@@ -1236,8 +1245,7 @@ class TransformDialog(QDialog):
             bounds = getattr(self._info, 'bounds', None)
             preview = request.preview_bounds(bounds) if bounds else None
             self._warning.setText(
-                self.tr('Warning: a negative scale (mirroring) mirrors the mesh '
-                        'and may reverse its orientation.')
+                self.tr('The mesh becomes its mirror image.')
                 if request.has_negative_scale else '')
             if preview:
                 preview = shown_bounds(preview)
@@ -1268,7 +1276,8 @@ class TransformDialog(QDialog):
         # Plan 50 IP19: asked without a nested event loop.
         messages.ask(
             QMessageBox.Icon.Warning, self, self.windowTitle(),
-            self.tr('Negative scale mirrors the mesh. Continue?'),
+            self.tr('The mesh becomes its mirror image. Mesh\u00a0\u2192\u00a0Restore '
+                    'previous mesh brings the old one back. Continue?'),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
             then=lambda answer: answer == QMessageBox.StandardButton.Yes

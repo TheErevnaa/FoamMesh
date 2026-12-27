@@ -1,6 +1,9 @@
 """Gmsh workflow page: gmsh.global_sizing."""
 from __future__ import annotations
 
+from PySide6.QtCore import QPoint, QTimer
+from PySide6.QtWidgets import QScrollArea
+
 from foammesh.core.facade.plan48 import pa3_routes
 from foammesh.view.widgets.folded_note import FoldedNote
 
@@ -89,6 +92,18 @@ class GmshGlobalSizingPage(GmshTaskPage):
             # DP-7941. A row typed there and not stored yet stays.
             panel.reload(discard_pending=not panel.is_dirty)
             panel.select_row(name)
+            # DP-9294. The row is far below the button that made it.
+            QTimer.singleShot(0, lambda: self._scrollTo(panel))
+
+    def _scrollTo(self, widget) -> None:
+        area = widget.parentWidget()
+        while area is not None and not isinstance(area, QScrollArea):
+            area = area.parentWidget()
+        if area is None or area.widget() is None:
+            return
+        area.widget().layout().activate()
+        area.verticalScrollBar().setValue(
+            widget.mapTo(area.widget(), QPoint(0, 0)).y())
 
     def refresh(self) -> None:
         super().refresh()

@@ -23,7 +23,7 @@ from foammesh.support.vtk_threads import vtk_run_in_thread
 from vtkmodules.util.vtkConstants import VTK_MULTIBLOCK_DATA_SET, VTK_UNSTRUCTURED_GRID, VTK_POLY_DATA
 from pathlib import Path
 
-from foammesh.core.mesh.seeded_regions import region_grids, seeded_region_cells
+from foammesh.core.mesh.seeded_regions import name_regions, region_grids, seeded_region_cells
 
 from PySide6.QtCore import QObject, Signal
 
@@ -509,6 +509,7 @@ class PolyMeshLoader(QObject):
                 expected_cells=internal.GetNumberOfCells())
             if cells:
                 zones['regions'] = region_grids(internal, cells)
+                name_regions(internal, cells)
                 self._regionCells = {name: np.asarray(ids, dtype=np.int64)
                                      for name, ids in cells.items()}
         except Exception:                                    # noqa: BLE001

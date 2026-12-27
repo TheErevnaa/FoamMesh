@@ -49,6 +49,7 @@ BETWEEN_REGIONS = 'jump_surface_between_regions'
 PATCH_NAME_TAKEN = 'jump_patch_name_taken'
 SIDES_MIXED = 'jump_sides_mixed'
 SPLIT_NOT_MADE = 'jump_split_not_made'
+KINDS_DIFFER = 'jump_kinds_differ'
 
 _KIND_WORDS = {'fan': 'fan', 'porous': 'porous sheet'}
 
@@ -273,6 +274,29 @@ def _region_word(region) -> str:
     return f'region {region}' if region else 'the mesh'
 
 
+def _faces_of(poly_mesh, zone: str):
+    """The sorted faces of face zone *zone*, or ``None`` if unread."""
+    try:
+        from foammesh.core.mesh.poly_mesh_boundary import _read_zones
+        return next((sorted(int(label) for label in held.labels)
+                     for held in _read_zones(Path(poly_mesh), 'faceZones')
+                     if held.name == zone), None)
+    except Exception:  # noqa: BLE001 - told apart by their names
+        return None
+
+
+def _one_wall(located, item, sizes, poly_mesh):
+    """The split of *located* that holds the same faces as *item*."""
+    size = sizes.get(item.face_zone)
+    beside = [other for other in located if other.region == item.region
+              and sizes.get(other.face_zone) == size]
+    if not beside:
+        return None
+    faces = _faces_of(poly_mesh, item.face_zone)
+    return next((other for other in beside if faces
+                 and _faces_of(poly_mesh, other.face_zone) == faces), None)
+
+
 def settle(splits, meshes: dict) -> list[FaceZoneSplit]:
     """*splits* held against the exported meshes, before any tool runs.
 
@@ -280,7 +304,8 @@ def settle(splits, meshes: dict) -> list[FaceZoneSplit]:
     ``polyMesh`` directory. Each split gains the face zone as the mesh names
     it and the region whose mesh holds its faces. Refuses a surface no mesh
     holds a face zone of, one whose zone has faces in several regions, and a
-    patch name already taken.
+    patch name already taken. The wall two solids share, set on both of them,
+    is one pair (DP-9106).
     """
     if not splits:
         return []
@@ -344,6 +369,19 @@ def settle(splits, meshes: dict) -> list[FaceZoneSplit]:
                 'region, so nothing was exported. Cut the surface at the '
                 'region boundary into one surface for each region.')
         region = regions[0]
+        same = _one_wall(located, FaceZoneSplit(**{
+            **item.__dict__, 'face_zone': name, 'region': region}),
+            held[region][0], meshes[region])
+        if same is not None:
+            if (same.purpose, same.couple) == (item.purpose, item.couple):
+                continue
+            raise ZoneSplitRefusal(
+                KINDS_DIFFER,
+                f'Jump surfaces {same.extra.get("surface") or same.name} and '
+                f'{label} are one wall, the face two solids share, and they '
+                'are set differently, so nothing was exported. Choose the '
+                'same kind and form for both, or keep the jump on one of '
+                'them.')
         first, second = side_patches(zone_split.word(name))
         patches = held[region][1]
         for patch in (first, second):
@@ -493,4 +531,5 @@ __all__ = ('RECORD_KIND', 'SIDE_SUFFIXES', 'side_patches', 'relation_id',
            'project_jumps', 'utilities', 'export_notes', 'settle',
            'regions_of', 'steps', 'couple_entries', 'verify',
            'verify_pieces', 'FACE_ZONE_MISSING', 'BETWEEN_REGIONS',
-           'PATCH_NAME_TAKEN', 'SIDES_MIXED', 'SPLIT_NOT_MADE')
+           'PATCH_NAME_TAKEN', 'SIDES_MIXED', 'SPLIT_NOT_MADE',
+           'KINDS_DIFFER')

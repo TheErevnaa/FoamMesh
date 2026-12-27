@@ -151,6 +151,9 @@ def _triangle_count(shape) -> int:
     return count
 
 
+#: OpenCASCADE's own smallest chord (Precision::Confusion), in shape units.
+OCCT_LEAST_DEFLECTION = 1e-7
+
 def size_aware_deflection(diagonal_m: float) -> float:
     """Plan 54 T1. The first chord tolerance for a part *diagonal_m* across.
 
@@ -238,9 +241,12 @@ def applied_deflection(params: TessellationParams,
     per unit (DP-520): ``params.linear_deflection`` is in metres, OCCT wants
     the shape's own units. A relative deflection is a ratio and passes as is.
     """
-    if params.relative or not unit_factor or unit_factor == 1.0:
+    if params.relative:
         return float(params.linear_deflection)
-    return float(params.linear_deflection) / float(unit_factor)
+    # DP-9104. A smaller chord is refused: a part a quarter of a millimetre
+    # long (metres drawn, read as mm) has one below it from its size.
+    return max(float(params.linear_deflection) / float(unit_factor or 1.0),
+               OCCT_LEAST_DEFLECTION)
 
 
 def check_budget(shape, params: TessellationParams,
@@ -278,6 +284,8 @@ def check_budget(shape, params: TessellationParams,
         return
 
     def trial(deflection, angle_deg):
+        if not params.relative:
+            deflection = max(deflection, OCCT_LEAST_DEFLECTION)
         BRepMesh_IncrementalMesh(shape, deflection, params.relative,
                                  math.radians(angle_deg), params.parallel)
         count = _triangle_count(shape)

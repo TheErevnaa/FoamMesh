@@ -99,7 +99,8 @@ class ScopeStage:
                 'prepared geometry and will publish as '
                 + names_text(f'face_{self.surface_origin.get(tag, tag)}'
                             for tag in unnamed))
-        lost = sorted(self.declared_surface_names() - set(named))
+        lost = sorted(self.declared_surface_names() - set(named)
+                      - (getattr(self, 'cavity_names', None) or set()))  # DP-9313
         self.names_without_surface = set(lost)
         if lost:
             message += (
@@ -263,6 +264,7 @@ class ScopeStage:
         # Naming an entity and scoping a control to it are two different
         # questions about the same map.
         self._name_entities()
+        self.refuse_two_jumps_on_one_face()
         if self.unresolved_scopes:
             said = self._unresolved_scope_sentence(unused=False)
             if said:
@@ -434,8 +436,11 @@ class ScopeStage:
         renamed = getattr(self, 'build_imported_names', None) or {}
         inner = {str(surface.get('name') or '') for surface
                  in self.role_surfaces('internalFace', 'blockingBaffle')}
+        cavity = getattr(self, 'cavity_names', None) or set()   # DP-9313
+        # DP-9111. The base of a building on the ground is not in the flow.
+        inner |= set(getattr(self, 'walls_on_a_side', None) or ())
         lost = sorted((self._conditioned_names()
-                       | set(self.names_without_surface) - inner)
+                       | set(self.names_without_surface) - inner - cavity)
                       & self.declared_surface_names()
                       - set(published)
                       - set(getattr(self, 'build_replaced_names', None) or ())

@@ -46,7 +46,8 @@ def require_folder(path) -> None:
             'path': str(path)})
 
 
-def _open(path, operation: str = '', leftover: str | None = None):
+def _open(path, operation: str = '', leftover: str | None = None,
+          **how):
     """Open the case at ``path``, creating a configuration if it has none.
 
     A folder that is not there is made only for an ``operation`` a case can
@@ -67,12 +68,13 @@ def _open(path, operation: str = '', leftover: str | None = None):
     """
     facade = FoamMeshFacade()
     if leftover is not None:
-        session = _open_leftover(facade, path, left_work.checked(leftover))
+        session = _open_leftover(facade, path, left_work.checked(leftover),
+                                 **how)
         return facade, session
     case_path = Path(path)
     from foammesh.core.case.project_files import is_project_file_path
     if is_project_file_path(case_path):
-        session = facade.open_case(case_path)
+        session = facade.open_case(case_path, **how)
         for warning in session.warnings():                      # DP-7797
             print(f'warning: {warning}', file=sys.stderr)
         return facade, session
@@ -89,11 +91,11 @@ def _open(path, operation: str = '', leftover: str | None = None):
     return facade, session
 
 
-def _open_leftover(facade, path, leftover: str):
+def _open_leftover(facade, path, leftover: str, **how):
     from foammesh.core.case import project_files
     if not project_files.is_project_file_path(path):
         require_folder(path)
-    session = facade.open_case(path, leftover=leftover)
+    session = facade.open_case(path, leftover=leftover, **how)
     note = session.left_work or {}
     try:
         if note.get('state') == 'recovered' and (
@@ -314,6 +316,13 @@ def add_facade_commands(sub: argparse._SubParsersAction) -> None:
     hi.set_defaults(func=cmd_history)
 
     for parser in (fg, fs, op, sn, hi):
+        parser.add_argument(                                    # DP-9139
+            '--read-only', action='store_true', dest='read_only',
+            help='open a project file without saving into it, also one '
+                 'somebody else has open')
+        parser.add_argument(
+            '--take-over', action='store_true', dest='take_over',
+            help='open a project file that another PC left open')
         parser.add_argument(
             '--leftover', choices=left_work.CHOICES, default=None,
             help='what to do with unsaved work an earlier session left in '

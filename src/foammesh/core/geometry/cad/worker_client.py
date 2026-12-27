@@ -84,7 +84,11 @@ def _cap(operation: str, source) -> int:
     measured = _snapshot(budget)
     if estimate.peak_bytes > measured.budget:
         refusal = budget.OverBudget(estimate, measured)
-        raise CadWorkerError(f'{operation} was not started: {refusal}',
+        # DP-9338: said as what is needed and what to close
+        raise CadWorkerError(
+            'there is not enough free memory to read this CAD file: about '
+            f'{budget.format_bytes(estimate.peak_bytes)} is needed. Close '
+            'other programs or WSL jobs, then import it again',
                              reason='over_budget',
                              details=refusal.to_dict())
     return budget.cap_for(estimate, measured)

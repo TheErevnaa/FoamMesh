@@ -25,6 +25,19 @@ QHeaderView::section {
     padding: 2px 8px;
     min-height: 23px;
 }
+
+/* DP-9032: four columns in a settings column. */
+QTableWidget#regionDetectionTable QHeaderView::section {
+    padding: 2px 0;
+    min-height: 32px;
+}
+QTableWidget#regionDetectionTable::item {
+    padding: 2px 0;
+}
+QTableWidget#regionDetectionTable QComboBox {
+    padding-left: 3px;
+    padding-right: 0;
+}
 /* SG44. The heading face is set on the header itself, not on its sections:
  * Qt paints a section in the sub-control's font but measures it in the
  * widget's, so a 10.5 px heading asked for the width of a 13 px bold one and

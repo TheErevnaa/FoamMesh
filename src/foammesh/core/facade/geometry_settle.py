@@ -493,8 +493,7 @@ def carry(data, entries: list, sources: Mapping, pieces: Mapping, *,
             if (gid, volume) in placed:
                 fields['volume'] = int(placed[gid, volume])
             added.append(_new_row(
-                data, fields, name=name + data.getUniqueSeq(
-                    GEOMETRY, 'name', name, ''),
+                data, fields, name=name + numbered_suffix(data, name),
                 geometry_id=gid, patch_uuid=_uuid(row),
                 polydata=pieces[gid][piece_key(row)]))
     leaving = [key for key in (*held, *volumes)
@@ -505,6 +504,21 @@ def carry(data, entries: list, sources: Mapping, pieces: Mapping, *,
         data.removeElement(GEOMETRY, key)
     return {'reconciled': True, 'added': added, 'removed': leaving,
             'names': names}
+
+
+def numbered_suffix(data, name: str, start='') -> str:
+    """What is put behind *name* so that no other row has it.
+
+    DP-9413. A name ending in a figure gets ``_2``, ``_3``: a bare number
+    behind it made ``solid 1`` read ``solid 11``.
+    """
+    if not name[-1:].isdigit():
+        return data.getUniqueSeq(GEOMETRY, 'name', name, start)
+    number = int(str(start).lstrip('_')) if start else 0
+    while data.getElements(GEOMETRY, lambda _i, row: row['name'] == (
+            f'{name}_{number}' if number else name)):
+        number = number + 1 if number else 2
+    return f'_{number}' if number else ''
 
 
 def _carry_volume(data, key: str, held: Mapping, gid: str, bodies: Mapping,
@@ -529,8 +543,7 @@ def _carry_volume(data, key: str, held: Mapping, gid: str, bodies: Mapping,
     write({field: value for field, value in held.items()
            if field not in _OWN and field != 'regionUuid'})
     name = _text(held.get('name'))
-    element.setValue('name', name + data.getUniqueSeq(
-        GEOMETRY, 'name', name, ''))
+    element.setValue('name', name + numbered_suffix(data, name))
     element.setValue('geometryId', gid)
     if body:
         element.setValue('regionUuid', body)

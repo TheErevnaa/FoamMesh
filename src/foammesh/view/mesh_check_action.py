@@ -8,9 +8,9 @@ They now share this module: one rule for which operation runs
 (:func:`run_mesh_check`). What a door does with the result (a status note, a
 progress modal, the console table and report dialog) stays with that door.
 
-An explicit *operation* is the user's choice, not the target's: Gmsh's SU2
-readiness button runs ``quality.su2_readiness`` whatever the target solver
-says (GN16).
+An explicit *operation* is the button that was pressed. Only the target
+solver's button is shown, and the facade refuses the other check (DP-9197,
+the user's decision of 27 December 2026, which replaces GN16).
 """
 
 from __future__ import annotations

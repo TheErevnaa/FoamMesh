@@ -13,7 +13,8 @@ from .checks import Finding, Severity
 #: 5 (DP-8375): nor is a body that lies whole inside another one.
 #: 6 (DP-8448): nor bodies of one STL that share an edge an open surface.
 #: 7 (DP-8389): nor is a surface of few triangles a stray fragment of itself.
-RULES_VERSION = 7
+#: 8 (DP-9143): a closed surface wound two ways is fatal to Gmsh.
+RULES_VERSION = 8
 
 
 class ReadinessState(str, Enum):
@@ -235,7 +236,9 @@ def classify(findings: list[Finding], *, cell_count: int,
             ReadinessState.BLOCKED, RULES_VERSION,
             ('Geometry contains no usable surface cells.',), engine)
     fatal = [finding for finding in active
-             if finding.kind in FATAL_BY_ENGINE.get(engine or '', ())]
+             if finding.kind in FATAL_BY_ENGINE.get(engine or '', ())
+             or (engine == 'gmsh'
+                 and (finding.details or {}).get('wound_two_ways'))]
     if fatal:
         return ReadinessReport(
             ReadinessState.BLOCKED, RULES_VERSION,

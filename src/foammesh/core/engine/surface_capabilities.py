@@ -1199,9 +1199,33 @@ def interfaces_in_one_region(document, route, target, *, case_path=None,
         remedy = ('If its two sides are to be regions, before the run '
                   f'{model.REGION_EACH_SIDE}.')
     return [IntentIssue(
-        f'Region interface {_relation_label(relation, key)}', reason, remedy,
+        f'Region interface {_relation_label(relation, key)}', reason,
+        _without_a_region(document, relation, case_path) + remedy,
         ROUTE_SNAPPY, TARGET_OPENFOAM, REGION_SIDES, 'relation', False)
         for key, relation in relations if str(key) not in inside]
+
+
+def _without_a_region(document, relation, case_path) -> str:
+    """DP-9242. The body of the interface that no region point lies in,
+    ahead of what to do about it: with one of the two spaces ticked, nothing
+    said which side was still to be."""
+    from foammesh.core.geometry.body_regions import body_regions
+
+    volumes = [model.region_key(relation.get(side))
+               for side in ('ownerRegion', 'neighbourRegion')]
+    volumes = [str(volume) for volume in volumes if volume is not None]
+    if not volumes or not document.get('region'):
+        return ''
+    try:
+        found = body_regions(document, case_path, volumes=volumes)
+    except Exception:  # noqa: BLE001 - said without the name
+        return ''
+    missing = [volume for volume in volumes if volume not in found]
+    if len(missing) != 1 or len(volumes) == len(missing):
+        return ''          # nothing matched: no side can be told apart
+    geometry = document.get('geometry') or {}
+    return (f'The side with no region is '
+            f'{_name(geometry.get(missing[0]), missing[0])}. ')
 
 
 def interfaces_said_once(texts) -> list[str]:
@@ -1228,6 +1252,47 @@ def interfaces_said_once(texts) -> list[str]:
         for at, _name in found[1:]:
             texts[at] = ''
     return [text for text in texts if text]
+
+
+def periodic_across_regions(document, route, target, *,
+                            case_path=None) -> list[IntentIssue]:
+    """DP-9080. The periodic pairs whose two sides bound bodies of different
+    mesh regions. A periodic pair couples one region to itself, so only the
+    export refused them, after the mesh was built. Said, not blocking: the
+    same mesh is written to every format that holds no coupling.
+    """
+    from foammesh.core.geometry.body_regions import body_regions
+
+    if (normalise_target(target, route) != TARGET_OPENFOAM
+            or len(model.mesh_region_names(document)) < 2):
+        return []
+    geometry = document.get('geometry') or {}
+    volume_of = {model._text(row.get('patchUuid')): str(row.get('volume'))
+                 for row in geometry.values()
+                 if model._is_surface(row) and row.get('volume') is not None}
+    issues: list[IntentIssue] = []
+    for pair in model.periodic_pairs(document):
+        if pair['state'] != model.VALID:
+            continue
+        volumes = [volume_of.get(pair[side]) for side in (
+            'masterScopeToken', 'slaveScopeToken')]
+        if None in volumes or volumes[0] == volumes[1]:
+            continue
+        try:
+            found = body_regions(document, case_path, volumes=volumes)
+        except Exception:  # noqa: BLE001 - the export still judges it
+            continue
+        first, second = (found.get(volume) for volume in volumes)
+        if not first or not second or first == second:
+            continue
+        issues.append(IntentIssue(
+            f'Periodic pair {pair["name"]}',
+            f'its two sides are in different regions ({first} and {second}), '
+            'and a periodic pair couples one region to itself, so the export '
+            'for OpenFOAM will be refused',
+            'Pair two boundaries of the same region.', route, target,
+            REGION_SIDES, 'relation', False))
+    return issues
 
 
 def region_side_issues(document, route, target, *, case_path=None,
@@ -1339,6 +1404,9 @@ def preflight(db, case_path, route, target, *, stage: str, prepared=None,
         issues.extend(issue for issue in region_side_issues(
             document, route, target, case_path=case_path, stage=stage)
             if issue not in issues)
+        if stage != 'export':           # the export judges the mesh itself
+            issues.extend(periodic_across_regions(
+                document, route, target, case_path=case_path))
     if stage in BUILD_STAGES:
         issues.extend(build_issues(
             db, route, target, document=document, prepared=prepared,

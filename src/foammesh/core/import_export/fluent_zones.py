@@ -48,6 +48,82 @@ def region_kinds(db) -> dict[str, str]:
             for name, row in _region_records(db).items()}
 
 
+#: DP-9078, DP-9219. The zone type and Fluent's number for it, by the purpose
+#: the surface has on Geometry.
+_BOUNDARY_TYPES = {
+    'wall': (b'wall', 3), 'inlet': (b'velocity-inlet', 10),
+    'outlet': (b'pressure-outlet', 5), 'symmetry': (b'symmetry', 7),
+    'far_field': (b'pressure-far-field', 9)}
+
+
+def boundary_purposes(db) -> dict[str, str]:
+    """``{patch name: purpose}`` of the project's surfaces."""
+    from foammesh.core.import_export.handoff import (
+        _foam_word, project_document)
+    from foammesh.db.surface_intent import surface_intent
+
+    document = project_document(db)
+    found: dict[str, set] = {}
+    for key, row in (document.get('geometry') or {}).items():
+        intent = surface_intent(document, key)
+        if not intent or not intent.get('boundary_category'):
+            continue
+        name = str(row.get('name') or '')
+        for word in {name, _foam_word(name)}:
+            found.setdefault(word, set()).add(intent['boundary_category'])
+    return {name: next(iter(said)) for name, said in found.items()
+            if name and len(said) == 1}
+
+
+def write_boundary_types(path, purposes) -> None:
+    """Give each boundary zone of the Fluent file the type of its purpose.
+
+    ``foamMeshToFluent`` knows only the mesh type of a patch, so an inlet was
+    written as a wall or as a pressure outlet. A patch whose purpose is not
+    one of :data:`_BOUNDARY_TYPES` stays as the converter wrote it.
+    """
+    path = Path(path)
+    if not purposes:
+        return
+    with open(path, 'rb') as source:
+        source.seek(0, os.SEEK_END)
+        source.seek(max(0, source.tell() - (1 << 20)))
+        wanted = {}
+        for line in source:
+            found = _NAMED.match(line)
+            if not found or int(found.group(1)) < 10:
+                continue
+            name = found.group(3).decode('utf-8', 'replace')
+            kind = _BOUNDARY_TYPES.get(str(purposes.get(name) or ''))
+            if kind and found.group(2) != kind[0]:
+                wanted[int(found.group(1))] = kind
+        if not wanted:
+            return
+        source.seek(0)
+        part = path.with_name(path.name + '.part')
+        try:
+            with open(part, 'wb') as target:
+                for line in source:
+                    faces = _FACES.match(line) if line.startswith(b'(13 ') \
+                        else None
+                    named = _NAMED.match(line) if line.startswith(b'(39 ') \
+                        else None
+                    if faces and int(faces.group(1), 16) in wanted:
+                        zone, first, last = faces.group(1, 2, 3)
+                        line = b'(13 (%s %s %s %x 0)\n' % (
+                            zone, first, last,
+                            wanted[int(zone, 16)][1])
+                    elif named and int(named.group(1)) in wanted:
+                        line = b'(39 (%s %s %s)())\n' % (
+                            named.group(1), wanted[int(named.group(1))][0],
+                            named.group(3))
+                    target.write(line)
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
+    replace_retrying(part, path)
+
+
 def cell_groups(poly_mesh, cells: int) -> tuple[list[str], np.ndarray, list]:
     """``(names, the group of each cell, notes)``; the last group can be the
     cells of no zone, named ``fluid-1``.

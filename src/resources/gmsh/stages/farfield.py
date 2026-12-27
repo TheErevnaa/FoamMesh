@@ -32,6 +32,17 @@ OTHER_KERNEL = (
     'OpenCASCADE, or turn the outer domain off.')
 
 
+def note_cavity_surfaces(warnings, at, names) -> None:
+    """DP-9313: add the surfaces of the discarded cavity to its warning."""
+    if not names or len(warnings) <= at:
+        return
+    shown = ', '.join(names[:6])
+    if len(names) > 6:
+        shown += f' and {len(names) - 6} more'
+    warnings[at] += (f'. Its surfaces ({shown}) get no patch for that reason; '
+                     'set Sealed cavities to Keep to mesh it')
+
+
 class FarfieldStage:
     def build_farfield(self):
         """Wrap the imported solids in a box, sphere or cylinder; cut them out.
@@ -86,6 +97,11 @@ class FarfieldStage:
         bodies = gmsh.model.getEntities(3)
         before = gmsh.model.getBoundingBox(-1, -1)
         diagonal = math.dist(before[0:3], before[3:6])
+        if farfield_primitives.each_side(farfield):
+            # DP-9111. A side at distance 0 lies on the bodies, not beside.
+            before = farfield_primitives.on_the_model(before, [
+                gmsh.model.getValue(0, tag, [])
+                for _dim, tag in gmsh.model.getEntities(0)])
         try:
             primitive = farfield_primitives.resolve(farfield, before)
         except farfield_primitives.FarfieldError as error:
@@ -93,8 +109,20 @@ class FarfieldStage:
             # the imported solids are exactly as they were read.
             raise MeshFailure(f'no farfield {shape} was built: {error}'
                               ) from error
+        sides = primitive.get('sides') or {}
+        taken = sorted({row['name'] for row in sides.values()}
+                       & {self.surface_patch_name(tag)[0]
+                          for _dim, tag in gmsh.model.getEntities(2)})
+        if taken:
+            raise MeshFailure(
+                f'the outer domain has a side called {names_text(taken)}, '
+                'and so has the model; give the side another name')
+        self.stand_on_sides(primitive, bodies)
         signatures = {tag: self.surface_signature(tag)
                       for _dim, tag in gmsh.model.getEntities(2)}
+        # DP-9313. Read before the cut moves the tags.
+        names_before = {tag: self.surface_patch_name(tag)
+                        for tag in signatures}
 
         tool = self.add_farfield_primitive(primitive)
         # Plan 50 IP29 (DP-6324). The body faces' children, read from the
@@ -122,8 +150,8 @@ class FarfieldStage:
                 'allows for')
         if shape == farfield_primitives.BOX:
             origin, span = primitive['origin'], primitive['span']
-            domain, sealed = self.classify_cut_volumes(volumes, origin, span,
-                                                       diagonal)
+            domain, sealed = self.classify_cut_volumes(
+                volumes, origin, span, diagonal, sides)
         else:
             domain, sealed = self.classify_cut_volumes_by(
                 volumes,
@@ -152,6 +180,13 @@ class FarfieldStage:
                 f'the {shape}, or overlapping and open solids.')
         sealed_policy = str((self.intent.get('farfield') or {}).get(
             'sealedCavities', 'discard') or 'discard').strip().lower()
+        said = len(self.warnings)
+        cavity_faces = []
+        if sealed_policy == 'discard':
+            cavity_faces = [
+                (abs(int(face)), self.surface_signature(abs(int(face))))
+                for _mass, volume in sealed for _d, face
+                in gmsh.model.getBoundary([(3, int(volume))], oriented=False)]
         volumes = self.apply_cavity_policy(domain, sealed, sealed_policy)
 
         # The body faces, matched back to the tags their names are keyed on.
@@ -168,7 +203,12 @@ class FarfieldStage:
         for _dim, tag in gmsh.model.getEntities(2):
             centre, area = self.surface_signature(tag)
             source = parents.get(int(tag))
-            if source is not None:
+            if sides and farfield_primitives.classify_point(
+                    primitive, centre, max(diagonal, 1e-9) * 1e-6):
+                # What is left on a side is the side: a face of a body there
+                # went with the body.
+                source = None
+            elif source is not None:
                 by_map += 1
             else:
                 source = self.matching_surface(centre, area, signatures,
@@ -180,6 +220,21 @@ class FarfieldStage:
             else:
                 self.surface_origin[tag] = source
                 inherited += 1
+        # DP-9313. The surfaces only the discarded cavity had get no patch
+        # because of that setting; they are named there, not one by one.
+        cavity = set()
+        for tag, (centre, area) in cavity_faces:
+            source = parents.get(tag)
+            if source is None:
+                source = self.matching_surface(centre, area, signatures,
+                                               diagonal)
+            if source is not None and names_before[source][1]:
+                cavity.add(names_before[source][0])
+        kept = {names_before[source][0]
+                for source in self.surface_origin.values()
+                if source in names_before}
+        self.cavity_names = cavity - kept
+        note_cavity_surfaces(self.warnings, said, sorted(self.cavity_names))
         face_history.record(
             self.statistics, 'farfield-cut', by_map=by_map,
             by_fallback=by_fallback, unmatched=len(box_faces),
@@ -194,7 +249,9 @@ class FarfieldStage:
                                _successors_of(self.surface_origin))
         self.retarget_entities('farfield-cut', {}, dimensions=(3,))
         if shape == farfield_primitives.BOX:
-            self.name_farfield_faces(box_faces, origin, span, diagonal)
+            self.name_farfield_faces(
+                box_faces, origin, span, diagonal,
+                farfield_primitives.outer_names(primitive))
         else:
             self.name_primitive_faces(box_faces, primitive)
 
@@ -203,7 +260,7 @@ class FarfieldStage:
             'shape': shape,
             # Only the box reads a padding; a sphere or a cylinder is sized by
             # its radius and length, which ``primitive`` carries.
-            'padding': padding if shape == farfield_primitives.BOX else None,
+            'padding': primitive.get('padding'),
             'standoff': primitive.get('standoff'),
             'primitive': {key: value for key, value in primitive.items()
                           if key not in ('shape',)},
@@ -234,7 +291,7 @@ class FarfieldStage:
             # the same order, so its statistics are unchanged.
             del self.statistics['farfield']['boxFaces']
         detail = ({'standoff_m': round(primitive['standoff'], 6)}
-                  if shape == farfield_primitives.BOX
+                  if 'standoff' in primitive
                   else {'clearance_m': round(primitive['clearance'], 6)})
         self.reporter.emit(
             'progress', 'import', 0.12,
@@ -380,6 +437,25 @@ class FarfieldStage:
         """The ledger lines: what was asked for and what was built."""
         shape = primitive['shape']
         solids = count_text(len(bodies), 'solid')
+        farfield = self.intent.get('farfield') or {}
+        if primitive.get('sides'):
+            self.ledger.record('gmsh/farfield/enabled', True, True,
+                               note=f'{solids} cut out of a box with a '
+                                    'distance for each side')
+            self.ledger.record('gmsh/farfield/eachSide', True, True)
+            asked = farfield.get('sides') or {}
+            for label, row in primitive['sides'].items():
+                path = f'gmsh/farfield/sides/{label}'
+                mine = dict(asked.get(label) or {})
+                self.ledger.record(
+                    f'{path}/distance', mine.get('distance'),
+                    row['distance'], note='m from the model')
+                self.ledger.record(f'{path}/name', mine.get('name') or '',
+                                   row['name'])
+                self.ledger.record(f'{path}/type', mine.get('type')
+                                   or row['type'], row['type'])
+            self.ledger.record('gmsh/farfield/shape', shape, shape)
+            return
         if shape == farfield_primitives.BOX:
             standoff = primitive['standoff']
             self.ledger.record('gmsh/farfield/enabled', True, True,
@@ -398,7 +474,6 @@ class FarfieldStage:
             self.ledger.record('gmsh/farfield/radius', primitive['radius'],
                                primitive['radius'], note='m')
         self.ledger.record('gmsh/farfield/shape', shape, shape)
-        farfield = self.intent.get('farfield') or {}
         mode = str(farfield.get('centreMode') or 'auto')
         self.ledger.record('gmsh/farfield/centreMode', mode, mode,
                            note=('the bounding-box centre' if mode == 'auto'
@@ -464,7 +539,72 @@ class FarfieldStage:
                 f'on no face of the {primitive["shape"]}; it publishes '
                 'unnamed')
 
-    def classify_cut_volumes(self, volumes, origin, span, diagonal):
+    def stand_on_sides(self, primitive, bodies) -> None:
+        """Look at what lies on the sides at distance 0 (DP-9111).
+
+        The faces there are not in the flow, and their names are kept so
+        that no one looks for them in the mesh. A body that only touches such
+        a side with a round face -- a ball on the floor -- leaves a gap that
+        closes to nothing: MEASURED (Gmsh 4.15.2), no volume mesh comes out.
+        """
+        sides = primitive.get('sides')
+        if not sides:
+            return
+        model = self.gmsh.model
+        reach = farfield_primitives.tolerance(primitive)
+        named = {tag: self.surface_patch_name(tag)[0]
+                 for _dim, tag in model.getEntities(2)}
+        flat, touching = set(), []
+        for (axis, value), label in zip(
+                farfield_primitives.planes(primitive),
+                farfield_primitives.SIDES):
+            if sides[label]['distance'] > reach:
+                continue
+            for body in bodies:
+                faces = [abs(int(tag)) for _dim, tag in model.getBoundary(
+                    [body], combined=False, oriented=False)]
+                near = {}
+                for tag in faces:
+                    box = model.getBoundingBox(2, tag)
+                    near[tag] = [abs(box[axis] - value),
+                                 abs(box[axis + 3] - value)]
+                lying = {tag for tag, gaps in near.items()
+                         if max(gaps) <= reach}
+                flat |= lying
+                if not lying and any(
+                        min(gaps) <= reach
+                        and self._rounds_onto(tag, axis, value, reach)
+                        for tag, gaps in near.items()):
+                    touching.append(label)
+        if touching:
+            title = farfield_primitives.side_title(touching[0])
+            raise MeshFailure(
+                f'the model touches side {title} of the outer domain with a '
+                'round surface only, and the gap beside it closes to '
+                'nothing, so no cells fit there. Give that side a distance '
+                'above 0, or give the model a flat base')
+        self.walls_on_a_side = (
+            {named[tag] for tag in flat if tag in named}
+            - {name for tag, name in named.items() if tag not in flat})
+
+    def _rounds_onto(self, tag, axis, value, reach) -> bool:
+        """Whether face *tag* meets the plane tangentially."""
+        model = self.gmsh.model
+        if model.getType(2, tag) == 'Plane':
+            return False
+        box = model.getBoundingBox(2, tag)
+        point = [(box[at] + box[at + 3]) / 2.0 for at in range(3)]
+        for _step in range(8):
+            point[axis] = value
+            point = list(model.getClosestPoint(2, tag, point)[0])
+        if abs(point[axis] - value) > 10 * reach:
+            return False
+        normal = model.getNormal(tag, model.getParametrization(
+            2, tag, point))
+        return abs(normal[axis]) > 0.99
+
+    def classify_cut_volumes(self, volumes, origin, span, diagonal,
+                             sides=None):
         """Split what the cut left into the external domain and the cavities.
 
         Plan 31 CP-08 item 7: "never silently assume the largest remaining
@@ -490,11 +630,17 @@ class FarfieldStage:
         the mass rule discards half the flow region without a word.
 
         Returns ``(domain, sealed)``, each a list of ``(mass, tag)``.
+
+        DP-9111. A side at distance 0 lies on the bodies (a ground), so a room
+        that is open at its feet touches it and is still closed off from the
+        flow: only the *sides* that stand off the model tell the domain.
         """
         tolerance = max(diagonal, 1e-9) * 1e-6
-        planes = [(axis, coordinate)
-                  for axis in range(3)
-                  for coordinate in (origin[axis], origin[axis] + span[axis])]
+        planes = farfield_primitives.planes({'origin': origin, 'span': span})
+        if sides:
+            planes = [plane for plane, label in zip(
+                planes, farfield_primitives.SIDES)
+                if sides[label]['distance'] > tolerance]
 
         def on_the_box(face):
             centre, _area = self.surface_signature(face)
@@ -626,7 +772,8 @@ class FarfieldStage:
                 return source
         return None
 
-    def name_farfield_faces(self, box_faces, origin, span, diagonal):
+    def name_farfield_faces(self, box_faces, origin, span, diagonal,
+                            names=None):
         """Name the six sides of the generated box by the plane each lies on.
 
         ``far_field_xMin`` rather than ``farfield_xMin``: the publisher reads
@@ -635,11 +782,9 @@ class FarfieldStage:
         as a wall.
         """
         tolerance = max(diagonal, 1e-9) * 1e-6
-        planes = []
-        for axis, name in enumerate('xyz'):
-            planes.append((axis, origin[axis], f'far_field_{name}Min'))
-            planes.append((axis, origin[axis] + span[axis],
-                           f'far_field_{name}Max'))
+        planes = [(axis, coordinate, name) for (axis, coordinate), name in zip(
+            farfield_primitives.planes({'origin': origin, 'span': span}),
+            names or farfield_primitives.patch_names(farfield_primitives.BOX))]
         for tag, centre in box_faces:
             for axis, coordinate, name in planes:
                 if abs(centre[axis] - coordinate) <= tolerance:

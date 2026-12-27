@@ -3,11 +3,35 @@ from __future__ import annotations
 
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
+from foammesh.core.gmsh.plan_derivation import (
+    PlanDerivationError, derive_corner_points)
 from foammesh.view.facade_client import query
 from foammesh.view.workflow_controls.child_controls import ChildControlPanel
 
 from .base import GmshTaskPage
 from .size_pattern_panel import SizeFieldPanel
+
+
+class CurveControlPanel(ChildControlPanel):
+    """The edge/curve rows, whose corner points are checked at OK."""
+
+    def editor_dialog(self):
+        dialog = super().editor_dialog()
+        dialog.liveGuard = self.cornerProblem
+        return dialog
+
+    def cornerProblem(self) -> str:
+        """DP-9150. Text such as ``abc`` was stored, and only the run said
+        that a corner is a point number."""
+        editor = self.editor('corner_points')
+        if editor is None:
+            return ''
+        try:
+            derive_corner_points(editor.value(), '')
+        except PlanDerivationError:
+            return self.tr('Corner points are three or four different point '
+                           'numbers, or nothing.')
+        return ''
 
 
 class GmshSizeFieldsPage(GmshTaskPage):
@@ -190,7 +214,7 @@ class GmshSizeFieldsPage(GmshTaskPage):
         section.setObjectName('edgeCurveSection')
         column = QVBoxLayout(section)
         column.setContentsMargins(0, 0, 0, 0)
-        self.curve_panel = ChildControlPanel(
+        self.curve_panel = CurveControlPanel(
             self._client, 'gmsh.curve_controls.controls',
             self.tr('Edge/curve controls'), columns=self.CURVE_COLUMNS,
             parent=section, headings=self.CURVE_HEADINGS, stretch='name',

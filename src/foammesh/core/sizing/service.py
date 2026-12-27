@@ -100,7 +100,8 @@ def resolve_inputs(db, bounds, overrides=None) -> SizeFieldInputs:
                          'snappy_layer_proposals')}
     typed.update({k: v for k, v in (overrides or {}).items()
                   if v not in (None, '')})
-    return default_inputs(bounds, typed=typed, **rest)
+    return default_inputs(bounds, typed=typed,
+                          preset=_get(db, 'mesh/sizePreset'), **rest)
 
 
 STAGED_MARKER = 'staged.json'

@@ -144,8 +144,10 @@ OPERATIONS = (
         'window.help', 'Help strip', 'case', ImpactClass.READ,
         summary='The help strip for the setting in focus: open or closed, '
                 'and the name, explanation, keyword and manual link it '
-                'shows; open shows or hides it.',
-        parameters_schema=_schema(open=_BOOL)),
+                'shows; open shows or hides it. Also the step on screen and '
+                'its chapter of the user manual; manual opens that chapter, '
+                'as the How to link does.',
+        parameters_schema=_schema(open=_BOOL, manual=_BOOL)),
 )
 
 

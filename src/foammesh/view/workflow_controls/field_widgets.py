@@ -9,6 +9,7 @@ step with the schema and makes an unbacked field impossible to render.
 from __future__ import annotations
 
 import math
+import re
 from contextlib import nullcontext
 
 from PySide6.QtCore import (
@@ -76,6 +77,9 @@ _UNSET_PHRASES = {
     'gmsh.global_sizing.minimum_size': 'a tenth of the target size',
     'meshing.base_grid.target_cell_size': 'from the geometry',
     'gmsh.boundary_layers.first_height': 'from the mesh size',
+    'sizing.field.minimum_size': 'from the model',
+    'sizing.field.bulk_size': 'from the model',
+    'sizing.field.maximum_size': 'from the model',
 }
 
 
@@ -89,6 +93,8 @@ def unset_phrase(field_id: str) -> str:
         return 'from the geometry'
     if '/{id}/target_size' in field_id:
         return 'the global target size'
+    if field_id.startswith('gmsh.describe_geometry.sides.'):
+        return 'the padding'
     if field_id.startswith('gmsh.'):
         return 'Gmsh default'
     return 'OpenFOAM default'
@@ -208,7 +214,8 @@ class _SpecialTextElider(QObject):
         if math.ceil(exact) + 1 <= min(room, self._qt_room()):
             return ''
         metrics = edit.fontMetrics()
-        for wording in (text, self._without_unit(text)):
+        short = self._without_unit(text)
+        for wording in (text, short, *_proposed_wordings(short)):
             if metrics.horizontalAdvance(wording) <= room:
                 return wording
         return metrics.elidedText(text, Qt.TextElideMode.ElideRight, room)
@@ -270,6 +277,18 @@ class _SpecialTextElider(QObject):
 def _open_painter(widget) -> QPainter:
     """A painter on ``widget``, for a paint event an event filter takes."""
     return QPainter(widget)
+
+
+_PROPOSED = re.compile(r'^Auto \(([-+0-9.,eE]+)\)$')
+
+
+def _proposed_wordings(text: str) -> tuple:
+    """DP-9050, DP-9141. A proposed number is what a person needs from the
+    box: ``Auto 0.0109``, then the number alone, before ``Auto (...``."""
+    found = _PROPOSED.match(text)
+    if found is None:
+        return ()
+    return f'Auto {found[1]}', found[1]
 
 
 def special_text_is_elided(widget) -> bool:
@@ -389,8 +408,19 @@ def _can_be_unset(descriptor) -> bool:
     return getattr(descriptor, 'default', None) is None
 
 
+#: Sizes of the automatic size field: 0 is taken from the model.
+_ZERO_IS_AUTO = ('sizing.field.minimum_size', 'sizing.field.bulk_size',
+                 'sizing.field.maximum_size')
+
+
 def _offer_unset(widget, descriptor) -> None:
     """Stand `Auto` one step under the range, or on an excluded minimum."""
+    if getattr(descriptor, 'id', None) in _ZERO_IS_AUTO:
+        # DP-9046. A stored 0 is "from the model" and read "0 m"; Plan 40
+        # UXB2: an Auto says whose value it stands for.
+        widget.setSpecialValueText(auto_text(descriptor.id))
+        fit_special_text(widget)
+        return
     if not _can_be_unset(descriptor):
         _exclude_minimum(widget, descriptor)
         return
@@ -1570,7 +1600,9 @@ def _build_editor(descriptor, parent, *, choices=None) -> QWidget:
             return widget
         if _is_length(descriptor):
             return _length_editor(descriptor, parent)
-        widget = CompactDoubleSpinBox(parent)
+        widget = (_OnlyOneSpinBox(parent)
+                  if descriptor.id == 'meshing.geometry.scale'
+                  else CompactDoubleSpinBox(parent))
         if _counts_in_gibibytes(descriptor):
             _scale_to_gibibytes(widget, descriptor)
         else:
@@ -1581,6 +1613,18 @@ def _build_editor(descriptor, parent, *, choices=None) -> QWidget:
             _offer_unset(widget, descriptor)
         return widget
     return QLineEdit(parent)
+
+
+class _OnlyOneSpinBox(CompactDoubleSpinBox):
+    """DP-9307: takes 1 (or nothing) from the keyboard and no other factor."""
+
+    def _refusesKey(self, text):
+        typed = text.strip()
+        # A factor a case already holds is shown as it is, never altered.
+        return bool(
+            typed and typed not in (self.specialValueText(),
+                                    self.textFromValue(self.value()))
+            and not re.fullmatch(r'1?([.,]0*)?', typed))
 
 
 def _connect(widget, slot) -> None:

@@ -206,6 +206,12 @@ class AutomaticSizingCard(TypedOverStored, QFrame):
             form.addRow(editor.label, holder)
             editor.valueChanged.connect(self._typed)
             self.editors[field_id] = editor
+            if field_id == 'sizing.field.anisotropic':
+                # DP-9297. The mesh takes the field's sizes and no metric
+                # from it: the tick changed nothing, with any algorithm.
+                editor.editor.setEnabled(False)
+                editor.editor.setToolTip(self.tr(
+                    'Not used: the mesh takes the sizes of the field only'))
         inputs.addLayout(form)
         self.angle_label = _label('automaticSizingAngle', self.inputs)
         inputs.addWidget(self.angle_label)
@@ -691,16 +697,12 @@ class AutomaticSizingCard(TypedOverStored, QFrame):
 
     def _show_proposal_count(self) -> None:
         payload = self._query('sizing.proposals.get', {'badges_only': True})
-        count = len(payload.get('badges') or {})
-        text = count_text(
-            count, 'control carries a field badge.',
-            'controls carry a field badge.') if count else ''
-        # DP-7550. A control not holding its proposal has no mark to say so.
+        # DP-9333. The marks stand beside their boxes and are not counted
+        # here. DP-7550: a box not holding its proposal has no mark to say so.
         waiting = int(payload.get('waiting') or 0)
-        if waiting:
-            text = ' '.join(part for part in (text, count_text(
-                waiting, 'proposed value is not in its control.',
-                'proposed values are not in their controls.')) if part)
+        text = count_text(
+            waiting, 'proposed value is not filled in.',
+            'proposed values are not filled in.') if waiting else ''
         # GN25f. What the field could not propose (STL has no curves).
         notes = ' '.join(str(note) for note in payload.get('notes') or ())
         self._say(self.proposals_label, ' '.join(

@@ -43,6 +43,7 @@ from widgets.typed_number import NumberValidator, read_number
 from foammesh.support.simple_db.simple_schema import ValidationError
 
 from foammesh.app import app
+from foammesh.core.facade.errors import FacadeError
 from foammesh.core.facade.fields import REGISTRY
 from foammesh.core.quality.policy import (
     NOT_INHERITED_BY_RELAXED,
@@ -822,3 +823,16 @@ class MeshQualityParametersDialog(QDialog):
             super().accept()
         except ValidationError as e:
             inline_error.show(self, e.toMessage())
+        except FacadeError as error:
+            # DP-9087. A finished step is locked: OK did nothing and said
+            # nothing, and the change was lost on Cancel.
+            inline_error.show(self, self._refusedWords(error))
+
+    def _refusedWords(self, error) -> str:
+        details = getattr(error, 'details', None) or {}
+        titles = details.get('titles') if isinstance(details, dict) else None
+        if not titles or not details.get('unlock_operation'):
+            return str(error)
+        return self.tr(
+            'Not saved: {0} is locked. Press Cancel, unlock that step, then '
+            'change the thresholds.').format(', '.join(map(str, titles)))

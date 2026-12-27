@@ -51,6 +51,15 @@ def menu_for(window, path: str) -> QMenu:
     return menu
 
 
+#: The commands that take element numbers.
+ELEMENT_COMMANDS = ('reverse_elements', 'delete_elements')
+
+HELP_ELEMENT_PICK = (
+    'Takes element numbers: pick single elements in the viewport with the '
+    'Cells filter of the Pick tool (offered while a mesh is on screen), pick '
+    'entities, or fill the poor elements, on the Generate panel.')
+
+
 class MenuEntries:
     """The QActions made from the registry; gated by the engine."""
 
@@ -74,9 +83,14 @@ class MenuEntries:
             handler = self._handlers.get(entry.id) or entry.handler
             action = QAction(entry.title, self._window)
             action.setObjectName(entry.id)
-            if entry.tooltip:
-                action.setToolTip(entry.tooltip)
-                action.setStatusTip(entry.tooltip)
+            tip = entry.tooltip
+            if item.action_id.endswith(ELEMENT_COMMANDS):
+                # DP-9200. How to choose the elements, at the commands.
+                tip = ' '.join(filter(None, (
+                    tip, self._window.tr(HELP_ELEMENT_PICK))))
+            if tip:
+                action.setToolTip(tip)
+                action.setStatusTip(tip)
             if entry.shortcut:
                 action.setShortcut(QKeySequence(entry.shortcut))
                 # A menu key is a row of the shortcut registry, so the user
@@ -87,6 +101,8 @@ class MenuEntries:
                     shortcut_registry.REGISTRY.adopt(command_id, action)
             action.triggered.connect(lambda _c=False, h=handler: h())
             menu = menu_for(self._window, item.menu)
+            if item.action_id.endswith(ELEMENT_COMMANDS):
+                menu.setToolTipsVisible(True)
             self._insert(menu, action, item.order)
             self.actions[item.id] = action
             self._entries[item.id] = (item, entry)

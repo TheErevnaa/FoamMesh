@@ -325,8 +325,7 @@ def check_su2_readiness(case_path, *, persist: bool = True,
 #: passed (DP-19).
 NOT_MEASURED = (
     'non-orthogonality, skewness and cell volumes were not measured: this '
-    'check computes them from the face addressing in constant/polyMesh, and '
-    'an SU2 run publishes none')
+    'check needs an OpenFOAM mesh, and an SU2 run makes none')
 
 #: The metric names a polyMesh verdict carries and a native one cannot.
 UNMEASURED_METRICS = ('max_non_ortho', 'avg_non_ortho', 'max_skewness',
@@ -493,8 +492,9 @@ def _one_line_native(verdict: dict, mesh_file: Path) -> str:
                cells, '' if cells == 1 else 's', shapes, mesh_file.name,
                markers, '' if markers == 1 else 's')
     if verdict['warnings']:
-        head = '{0}; {1} advisory findings'.format(head,
-                                                   len(verdict['warnings']))
+        count = len(verdict['warnings'])                        # DP-9390
+        head = '{0}; {1} advisory finding{2}'.format(
+            head, count, '' if count == 1 else 's')
     return '{0}. {1}'.format(head, NOT_MEASURED)
 
 
@@ -506,8 +506,9 @@ def _one_line(verdict: dict) -> str:
     head = '{0} cells, {1} boundary markers, readable by SU2'.format(
         counts.get('cells', 0), counts.get('markers', 0))
     if verdict['warnings']:
-        return '{0}; {1} advisory findings'.format(
-            head, len(verdict['warnings']))
+        count = len(verdict['warnings'])
+        return '{0}; {1} advisory finding{2}'.format(
+            head, count, '' if count == 1 else 's')
     return head
 
 

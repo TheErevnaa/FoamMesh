@@ -297,6 +297,11 @@ def packing_crash(text: str, returncode=None) -> str:
     if exit_signal(returncode) not in (6, 11):
         return ''
     at = _GMSH_MESHES.findall(str(text or ''))
+    if at and 'initial mesh only' in at[-1].lower():
+        # DP-9075. MEASURED on a ring: signal 11 at every thread count.
+        return ('Gmsh crashed as it meshed a surface with the algorithm '
+                'Initial mesh only. Choose another surface algorithm, such as '
+                'Frontal-Delaunay.')
     if not at or 'packing of parallelograms' not in at[-1].lower():
         return ''
     return ('Gmsh crashed as it meshed a surface with the algorithm Packing '

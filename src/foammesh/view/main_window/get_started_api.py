@@ -55,7 +55,8 @@ class GetStartedMixin:
     def get_started(self, action=None, *, project_folder=None, path=None,
                     example=None, target_solver=None, engine_id=None,
                     size_preset=None, physics_preset=None, mode=None,
-                    cores=None, leftover=None):
+                    cores=None, leftover=None, read_only=None,
+                    take_over=None):
         """The box as it is now, or the coroutine that answers when what
         *action* started has ended."""
         if action is not None and action not in ACTIONS:
@@ -63,6 +64,10 @@ class GetStartedMixin:
         left_work.checked(leftover)
         if leftover is not None and action != 'open_case':
             raise ValueError('leftover goes with action open_case')
+        if (read_only is not None or take_over is not None) \
+                and action != 'open_case':                      # DP-9139
+            raise ValueError(
+                'read_only and take_over go with action open_case')
         window = self.window
         waiting = window.__dict__.get('_leftWorkQuestion')
         if (leftover is not None and waiting is not None
@@ -118,7 +123,10 @@ class GetStartedMixin:
                     and (shares.on_share(path) or Path(path).is_file())):
                 raise LookupError(f'{path} is not in the list and is not a '
                                   '.foammesh file that is there')
-            return self._begun(asked_open.AskedOpen(path, leftover),
+            asked = asked_open.AskedOpen(path, leftover, read_only,
+                                         take_over)
+            asked.by_program = True                             # DP-9139
+            return self._begun(asked,
                                lambda: box.openRequested.emit(path),
                                {'showing': False, 'opening': path})
         elif action == 'open_example':

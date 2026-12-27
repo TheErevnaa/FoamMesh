@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QFormLayout, QGroupBox, QHBoxLayout, QLabel, QMessageBox,
+    QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
     QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
@@ -44,6 +44,7 @@ from .page_filter import make_filter_box
 from .tiers import expert_visibility, make_expert_toggle
 from .typed_edits import TypedOverStored
 from widgets import async_message_box as messages
+from foammesh.support import field_complaint
 from foammesh.support.late_answer import give
 from foammesh.support.tasks import spawn
 from widgets.layout_widgets import cells, form_rows
@@ -521,10 +522,14 @@ class FieldGroupPage(TypedOverStored, QWidget):
                 self._reloadStored(sent)
                 return
             self._applyRefused()
+            # DP-9419. The field and what it takes, not only "refused".
+            from .save_refusal import refusal_sentence
+            error = getattr(result, 'error', None)
             messages.warning(
                 self, self.tr('Update failed'),
-                str(getattr(result, 'message', '')
-                    or self.tr('The facade rejected the edit.')))
+                refusal_sentence(self._client, error) if error is not None
+                else str(getattr(result, 'message', '')
+                         or self.tr('The facade rejected the edit.')))
 
         # C31-12. Scheduled, not run on the GUI thread; `applied` is the tail
         # of the old body and still runs after the write lands.
@@ -635,6 +640,9 @@ class ExecutionPreferencesPage(FieldGroupPage):
     #: False until availability rests on something the runtime said.
     _runtime_answered = False
     _rebuilding = False
+    #: DP-9149. The runtime's answer, and whether it is being waited for.
+    _methodDocument = None
+    _askingMethods = False
 
     token = 'preferences.execution'
     field_ids = (
@@ -1359,16 +1367,13 @@ class ExecutionPreferencesPage(FieldGroupPage):
         if field_id != 'mesh.execution.decomposition_method':
             return None
         try:
-            result = query(self._client,
-                           'mesh.execution.decomposition_methods',
-                           {'timeout_seconds': self.probe_wait_seconds})
-            document = getattr(result, 'payload', None) or {}
+            document = self._methodAnswer()
             methods = document.get('methods') or ()
         except Exception:  # noqa: BLE001 - a page must still render
             self._runtime_answered = True
             return None
         if not methods:
-            self._runtime_answered = True
+            self._runtime_answered = not self._askingMethods
             return None
         probed = bool(document.get('probed'))
         self._runtime_answered = probed
@@ -1379,6 +1384,50 @@ class ExecutionPreferencesPage(FieldGroupPage):
                  else 'the runtime has not been probed'),
              bool(item.get('available')))
             for item in methods)
+
+    def _methodAnswer(self) -> dict:
+        """What the runtime said of its methods; {} until it has.
+
+        DP-9149. The question is answered by a worker, so in the window it
+        cannot be asked of the synchronous path: that raised, and every
+        method was offered for good. It is asked on the loop, and the rows
+        are drawn again when the answer is there.
+        """
+        import asyncio
+        operation = 'mesh.execution.decomposition_methods'
+        try:
+            asyncio.get_running_loop()
+            waits = getattr(self._client, 'query_async', None) is not None
+        except RuntimeError:
+            waits = False
+        if not waits:
+            result = query(self._client, operation,
+                           {'timeout_seconds': self.probe_wait_seconds})
+            return getattr(result, 'payload', None) or {}
+        if not self._askingMethods and self._methodDocument is None:
+            self._askingMethods = True
+
+            async def ask():
+                try:
+                    result = await query_async(self._client, operation, {})
+                    document = getattr(result, 'payload', None) or {}
+                except Exception:  # noqa: BLE001 - nothing is narrowed then
+                    document = {}
+                give(self._takeMethods, document)
+
+            spawn(ask(), what=self.tr('Reading the decomposition methods'))
+        return self._methodDocument or {}
+
+    def _takeMethods(self, document: dict) -> None:
+        self._askingMethods = False
+        if not document.get('probed'):
+            return                  # asked again when the page is next shown
+        self._methodDocument = document
+        self._rebuilding = True
+        try:
+            self.build()
+        finally:
+            self._rebuilding = False
 
     def reload(self, *, discard_pending: bool = True) -> None:
         """Re-read the values, and take the runtime's answer if it arrived.
@@ -1423,7 +1472,10 @@ _FARFIELD_FIELDS = tuple(
     f'gmsh.describe_geometry.{leaf}' for leaf in (
         'enabled', 'shape', 'centre_mode', 'centre.x', 'centre.y',
         'centre.z', 'padding', 'radius', 'length', 'axis.x', 'axis.y',
-        'axis.z', 'sealed_cavities'))
+        'axis.z', 'each_side', *(
+            f'sides.{axis}_{end}.{leaf}' for axis in 'xyz'
+            for end in ('min', 'max')
+            for leaf in ('distance', 'name', 'type')), 'sealed_cavities'))
 
 
 
@@ -1505,9 +1557,64 @@ class ExecutionAdvancedPage(ExecutionPreferencesPage):
 
     _applies_at_once = True
 
+    #: The cores a run takes, as the sheet says; 0 while unknown.
+    _machineCores = 0
+
+    #: A row came or went, so the sheet has another height (DP-9421).
+    rowsChanged = Signal()
+
+    def setMachineCores(self, cores: int) -> None:
+        self._machineCores = max(0, int(cores or 0))
+
+    def build(self) -> None:
+        super().build()
+        for editor in self._editors.values():
+            if isinstance(editor.editor, QLineEdit):
+                editor.editor.editingFinished.connect(self.saveTyped)
+
+    def _applyRoute(self) -> None:
+        before = self.shownFieldIds()
+        super()._applyRoute()
+        if self.shownFieldIds() != before:
+            self.rowsChanged.emit()
+
     def _on_changed(self, field_id: str, value) -> None:
         super()._on_changed(field_id, value)
-        self.apply()
+        # DP-9147. A word is written when its box is left, not at each key:
+        # half a word was refused, once for every key.
+        if not isinstance(self._editors[field_id].editor, QLineEdit):
+            self.apply()
+
+    def saveTyped(self) -> None:
+        """Write what was typed, now that its box is left."""
+        cells = 'mesh.execution.decomposition_cells'
+        if cells in self._pending and self._editors[cells].applies():
+            refused = self._cellsRefused(self._pending[cells])
+            if refused:
+                # Said once: the box goes back to what is stored.
+                del self._pending[cells]
+                self.reload(discard_pending=False)
+                messages.warning(self, self.tr('Update failed'), refused)
+        if self._pending:
+            self.apply()
+
+    def hideEvent(self, event) -> None:
+        self.saveTyped()                    # the sheet closed with Escape
+        super().hideEvent(event)
+
+    def _cellsRefused(self, text) -> str:
+        from foammesh.core import decomposition_cells
+        from .save_refusal import _title
+        clause = decomposition_cells.cells_clause(text, self._machineCores)
+        return field_complaint.sentence(
+            _title(self._client, 'mesh.execution.decomposition_cells'),
+            clause) if clause else ''
+
+    def _applyRefused(self) -> None:
+        # The box shows what is stored, and later edits are not refused for
+        # this one's sake (DP-9419).
+        self.reload(discard_pending=True)
+
 
 class GmshHealingPanel(FieldGroupPage):
     """The import and healing questions Gmsh asks, hosted on Preparation.

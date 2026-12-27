@@ -57,7 +57,9 @@ OPERATIONS = (
                 'already. Without leftover nothing is discarded. '
                 'physics_preset of create lists the settings filled in, or '
                 'the refusal; warnings says that the file opened lacks its '
-                'last save.',
+                'last save. A file somebody else has open is refused: '
+                'read_only true opens it without saving into it, and '
+                'take_over true opens one that another PC left open.',
         parameters_schema=_schema(
             action={'type': 'string', 'enum': list(ACTIONS)},
             project_folder=_TEXT, path=_TEXT, example=_TEXT,
@@ -65,7 +67,8 @@ OPERATIONS = (
             physics_preset=_TEXT,
             mode={'type': 'string', 'enum': ['auto', 'serial', 'parallel']},
             cores={'type': 'integer', 'minimum': 0},
-            leftover={'type': 'string', 'enum': list(CHOICES)})),
+            leftover={'type': 'string', 'enum': list(CHOICES)},
+            read_only={'type': 'boolean'}, take_over={'type': 'boolean'})),
     OperationDescriptor(
         'application.project_folder', 'Project folder of this run',
         'application', ImpactClass.READ,

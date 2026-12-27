@@ -1,6 +1,7 @@
 """One staged, history-recording service boundary for every export format."""
 from __future__ import annotations
 
+import hashlib
 import shutil
 import tempfile
 import uuid
@@ -409,12 +410,40 @@ def path_bytes(path: Path) -> int:
     return 0
 
 
+def mesh_content_mark(case_path) -> str:
+    """DP-9410. What the case's mesh is: the size of every ``polyMesh`` file
+    and the patches, which a reopened case keeps. '' when there is none."""
+    case = Path(case_path)
+    folders = [case / 'constant' / 'polyMesh']
+    folders += sorted((case / 'constant').glob('*/polyMesh'))
+    mark = hashlib.sha1()
+    found = False
+    for folder in folders:
+        try:
+            for entry in sorted(folder.iterdir()):
+                if not entry.is_file():
+                    continue
+                found = True
+                mark.update(f'{entry.relative_to(case).as_posix()} '
+                            f'{entry.stat().st_size};'.encode())
+                if entry.name.startswith('boundary'):
+                    mark.update(entry.read_bytes())
+        except OSError:
+            continue
+    return mark.hexdigest() if found else ''
+
+
 def record_export_event(case_path, *, entry_id: str, destination, total_bytes: int,
                         warnings=(), status: str = 'applied', details: dict | None = None):
     """Shared export-history hook for Case Tools export and the authored step."""
     payload = {'destination': str(destination), 'total_bytes': int(total_bytes),
-               'warnings': [str(item) for item in warnings]}
+               'warnings': [str(item) for item in warnings],
+               'mesh_mark': mesh_content_mark(case_path)}   # DP-9410
     payload.update(details or {})
+    # DP-9369. A copy of the case takes its history along, and showed the
+    # export of the older version as its own.
+    from foammesh.core.case.project_files import case_name
+    payload.setdefault('case', case_name(case_path))
     return record_artifact_event(
         case_path, operation=f'export:{entry_id}', status=status, details=payload)
 

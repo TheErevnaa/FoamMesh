@@ -53,6 +53,9 @@ class RolePublication:
     patch_types: dict = field(default_factory=dict)
     baffles: list = field(default_factory=list)
     internal: list = field(default_factory=list)
+    #: DP-9106. A second name of an internal face -> the name it is meshed
+    #: under: the wall two solids share has one name from each.
+    internal_names: dict = field(default_factory=dict)
     non_conformal: list = field(default_factory=list)
     #: DP-6678. Periodic pairs meshed non-conformal (see
     #: ``surface_roles.non_conformal_periodic_pairs`` for the shape).
@@ -69,6 +72,7 @@ def role_publication(surface_roles) -> RolePublication:
 
     ``surface_roles`` is ``{'surfaces': [job surfaceIntent surfaces],
     'baffles': [{'name', 'slave'}], 'internalFaces': [name],
+    'internalFaceNames': {second name: name},
     'nonConformal': [{'name', 'masterSolverName', 'slaveSolverName'}],
     'periodicNonConformal': [{'name', 'relationId', 'ownerPatch',
     'neighbourPatch', 'transform', ...}]}``.
@@ -100,6 +104,9 @@ def role_publication(surface_roles) -> RolePublication:
     plan.internal = sorted({str(name) for name in
                             surface_roles.get('internalFaces') or ()
                             if str(name)})
+    plan.internal_names = {
+        str(name): str(meshed) for name, meshed in dict(
+            surface_roles.get('internalFaceNames') or {}).items()}
     plan.non_conformal = [dict(pair) for pair in
                           surface_roles.get('nonConformal') or ()
                           if isinstance(pair, dict)]
@@ -201,13 +208,72 @@ def internal_face_keys(mesh, document, names) -> set:
     return keys
 
 
-def internal_face_zones(mesh, document, names, topology=None) -> list[dict]:
+def _facing_one_way(mesh, topology, labels, flips) -> np.ndarray:
+    """*flips* made to say one side of the surface for all of its faces.
+
+    DP-9106. MEASURED (Gmsh 4.15.2, two solids that share a face, layers on):
+    60 of the 118 surface elements faced one solid and 58 the other, and the
+    zone's flip map, read off the elements, put faces of both sides in each
+    patch of a jump surface. Between two regions the owner cell's region says
+    the side. Inside one region the faces are walked over their shared edges.
+    Which side is the first one stays what most of the elements say.
+    """
+    labels = np.asarray(labels, dtype=np.int64)
+    flips = np.asarray(flips, dtype=bool)
+    if len(labels) < 2:
+        return flips
+    regions = (topology.cell_regions if topology.cell_regions is not None
+               else _cell_regions(mesh))
+    owner = np.asarray(regions[topology.owner[labels]])
+    beside = np.asarray(regions[topology.neighbour[labels]])
+    first, second = np.minimum(owner, beside), np.maximum(owner, beside)
+    if first[0] != second[0] and (first == first[0]).all() \
+            and (second == second[0]).all():
+        side = owner != first[0]
+        return ~side if (side != flips).sum() * 2 > len(labels) else side
+
+    edges: dict[tuple, list] = {}
+    for index, label in enumerate(labels):
+        ring = [int(value) for value in
+                topology.faces[label][:int(topology.face_sizes[label])]]
+        for one, two in zip(ring, ring[1:] + ring[:1]):
+            edges.setdefault((min(one, two), max(one, two)), []).append(
+                (index, one < two))
+    joined: list[list] = [[] for _label in labels]
+    for held in edges.values():
+        if len(held) == 2:
+            (one, forward), (two, onward) = held
+            # Two faces of one side run their shared edge opposite ways.
+            joined[one].append((two, forward == onward))
+            joined[two].append((one, forward == onward))
+    found = np.zeros(len(labels), dtype=bool)
+    seen = np.zeros(len(labels), dtype=bool)
+    for start in range(len(labels)):
+        if seen[start]:
+            continue
+        seen[start], piece = True, [start]
+        for index in piece:
+            for other, turned in joined[index]:
+                if not seen[other]:
+                    seen[other] = True
+                    found[other] = found[index] != turned
+                    piece.append(other)
+        piece = np.asarray(piece)
+        if (found[piece] != flips[piece]).sum() * 2 > len(piece):
+            found[piece] = ~found[piece]
+    return found
+
+
+def internal_face_zones(mesh, document, names, topology=None,
+                        second_names=None) -> list[dict]:
     """``[{'name', 'labels', 'flips'}]``: each internal face's mesh faces.
 
     The faces are found by their points in the interior faces of the
     writer's own topology (the one ``FoamPolyMeshWriter`` numbered the faces
     file with), so the labels are the written face labels. Pass the
     *topology* the writer will use when it is not the plain one.
+    *second_names* (``{second name: name}``) are the surfaces meshed under
+    another name: each is written as a zone of the same faces.
     """
     from foammesh.core.export.poly_mesh_writer import _foam_topology
     from foammesh.core.gmsh.publish import SURFACE_TYPES
@@ -259,10 +325,16 @@ def internal_face_zones(mesh, document, names, topology=None) -> list[dict]:
                 'Make it an external boundary, or place it inside the '
                 'region.')
         order = np.argsort(entry['labels'])
-        zones.append({'name': name,
-                      'labels': [entry['labels'][i] for i in order],
-                      'flips': [entry['flips'][i] for i in order],
+        labels = [entry['labels'][i] for i in order]
+        flips = _facing_one_way(mesh, topology, labels,
+                                [entry['flips'][i] for i in order])
+        zones.append({'name': name, 'labels': labels,
+                      'flips': [bool(flip) for flip in flips],
                       'missed': entry['missed']})
+    held = {zone['name']: zone for zone in zones}
+    zones.extend({**held[meshed], 'name': name} for name, meshed
+                 in sorted(dict(second_names or {}).items())
+                 if meshed in held and name not in held)
     return zones
 
 

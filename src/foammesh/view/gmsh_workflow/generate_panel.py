@@ -36,6 +36,7 @@ from foammesh.core.gmsh.session_entities import typed_as_stored
 from widgets.typed_number import NumberEdit
 
 from .shared_pick import SharedPick
+from foammesh.core.selection.mesh_on_screen import mesh_on_screen
 
 #: name -> (label, kind, default, extra); Plan 48 PA2: the tables are in
 #: ``core/gmsh/generate_actions.py`` so the local API publishes the same ones.
@@ -433,8 +434,37 @@ class GmshGeneratePanel(QWidget):
             self.set_picker(SharedPick('gmsh.generate', parent=self))
         return self._picker
 
+    #: DP-9348. ``()`` -> the page's shared Elements group, set by the page.
+    elements_provider = None
+
+    def _drawElements(self, line) -> bool:
+        """Cells are picked on the element drawing. After a step-by-step
+        run the session mesh is on screen without it: draw it, then pick.
+        True when the pick waits for that."""
+        if line.filter.currentData() != 'Cells' or mesh_on_screen():
+            return False
+        elements = self.elements_provider() if self.elements_provider else None
+        if elements is None or not elements.sessionMeshShown():
+            return False
+
+        def drawn():
+            elements.changed.disconnect(drawn)
+            if self._pick_line is line:
+                if mesh_on_screen():
+                    self._startPick(line)
+                else:
+                    self._pick_line = None
+                    self._status.setText(elements.notice())
+
+        self._status.setText(self.tr('Drawing the elements to pick in…'))
+        elements.changed.connect(drawn)
+        elements.showElements()
+        return True
+
     def _startPick(self, line) -> None:
         self._pick_line = line
+        if self._drawElements(line):
+            return
         tool = self._pickTool()
         if not tool.pickFor(line.filter.currentData()):
             self._pick_line = None

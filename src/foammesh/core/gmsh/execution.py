@@ -278,15 +278,14 @@ def planar_solid_refusal(mode: str, volumes: int) -> str:
     """
     count = int(volumes)
     noun = 'volume' if count == 1 else 'volumes'
-    return (f'the job asked for a {mode} mesh and the import '
-            f'produced {count:,} {noun}. This '
-            'route meshes a planar section and extrudes it into '
-            'exactly one cell of '
-            'thickness, so a solid cannot be its input: supply the '
-            'section face, or mesh in three dimensions. A section built in the '
-            'geometry builder over an imported solid is replayed from '
-            'that solid: build the section first, then set the mesh '
-            'mode to two-dimensional or axisymmetric.')
+    kind = 'An axisymmetric' if mode == 'axisymmetric' else 'A two-dimensional'
+    return (f'{kind} mesh needs a flat section, and this model is a '
+            f'solid ({count:,} {noun}). No section '
+            'can be cut from an imported body: supply a flat CAD face '
+            '(STEP, IGES or BREP) of the flow domain with the body cut '
+            'out of it, or mesh in three dimensions. A section built '
+            'on an imported solid comes from that solid, so build the '
+            'section first and then choose the mesh dimension.')
 
 
 def built_solid_refusal(volumes: int) -> str:
@@ -309,15 +308,47 @@ def section_refusal(prepared_geometry, mode, case_path=None) -> str:
     mode = str(getattr(mode, 'value', mode) or '').split('.')[-1].strip()
     if mode not in PLANAR_MODES:
         return ''
-    volumes, counted_by = prepared_volume_count(prepared_geometry)
-    if counted_by != 'unknown' and volumes > 0:
-        return planar_solid_refusal(mode, volumes)
-    if case_path is None or not geometry_build_steps(case_path):
-        return ''
+    refusal = _imported_solid_refusal(prepared_geometry, mode, case_path)
+    if refusal or case_path is None or not geometry_build_steps(case_path):
+        return refusal
     from .geometry_build import built_volumes
 
     built = len(built_volumes(case_path))
     return built_solid_refusal(built) if built else ''
+
+
+def built_face_refusal(case_path, mode) -> str:
+    """DP-9415. Word for word what the runner (``require_volumes``) says of
+    a 3D job whose model was only built and holds no solid, or ``''``."""
+    mode = str(getattr(mode, 'value', mode) or 'three_d').split('.')[-1]
+    if mode.strip() in PLANAR_MODES or not is_only_a_build(case_path):
+        return ''
+    # What has no extent one way holds no solid; the runner judges the rest.
+    bounds = built_bounds(case_path)
+    extents = [bounds[at + 1] - bounds[at] for at in (0, 2, 4)] \
+        if bounds else [1.]
+    if min(extents) > 1e-6 * max(extents):
+        return ''
+    return ('the model is a flat face or a set of surfaces and holds no '
+            'solid, and Mesh dimension asks for a 3D mesh. Set Mesh '
+            'dimension to 2D to mesh a flat face, or make a solid of it '
+            'with Build solid (Extrude).')
+
+
+def _imported_solid_refusal(prepared_geometry, mode, case_path=None) -> str:
+    """The refusal of a section job for the solids that were imported.
+
+    DP-9414. A model made only with Build solid stands on a throw-away box
+    (:func:`seed_builder_only_case`), which the run removes: it is no solid
+    of the person's, and a face built in such a case was refused for it."""
+    mode = str(getattr(mode, 'value', mode) or '').split('.')[-1].strip()
+    if mode not in PLANAR_MODES:
+        return ''
+    volumes, counted_by = prepared_volume_count(prepared_geometry)
+    if counted_by == 'unknown' or volumes <= 0 or (
+            case_path is not None and is_only_a_build(case_path)):
+        return ''
+    return planar_solid_refusal(mode, volumes)
 
 
 def holed_volume_layer_refusal(volumes: int, name: str = '') -> str:
@@ -2018,9 +2049,10 @@ def check_job(db, intent, prepared_geometry, geometry,
 
     # DP-7086. A section job given a solid is refused by the runner's import,
     # after WSL has started; the prepared revision counted the volumes.
-    refusal = section_refusal(
+    refusal = _imported_solid_refusal(
         prepared_geometry,
-        getattr(getattr(intent, 'dimensionality', None), 'mode', None))
+        getattr(getattr(intent, 'dimensionality', None), 'mode', None),
+        case_path)
     if refusal:
         raise ExecutionError(refusal)
 
@@ -2393,8 +2425,7 @@ def write_job(db, bbox, case_path, *, prepared_geometry=None, profile=None,
     geometry = prepared_geometry_paths(prepared_geometry, case_path)
     if not geometry:
         raise ExecutionError(
-            'Gmsh meshes the prepared CAD directly, so a prepared geometry '
-            'revision is required before a job can be written')
+            'Finish Preparation first: Gmsh meshes the prepared CAD.')
 
     # Plan 48 GM3. The one derivation: the step-by-step session reads its page
     # controls from the same function, so the two paths start from one intent.
@@ -2409,7 +2440,9 @@ def write_job(db, bbox, case_path, *, prepared_geometry=None, profile=None,
     refusal = section_refusal(
         prepared_geometry,
         getattr(getattr(intent, 'dimensionality', None), 'mode', None),
-        case_path)
+        case_path) or built_face_refusal(
+            case_path, getattr(getattr(intent, 'dimensionality', None),
+                               'mode', None))
     if refusal:
         raise ExecutionError(refusal)
     if intent.export.mesh_format == 'su2' and 'su2' not in formats:
@@ -2541,8 +2574,7 @@ def session_job(db, bbox, case_path, *, prepared_geometry=None,
         geometry = (_SEED_PATH,)
     if not geometry:
         raise ExecutionError(
-            'Gmsh meshes the prepared CAD directly, so a prepared geometry '
-            'revision is required before a job can be written')
+            'Finish Preparation first: Gmsh meshes the prepared CAD.')
     if intent is None:
         intent = derive_page_intent(
             db, bbox, case_path, prepared_geometry=prepared_geometry,

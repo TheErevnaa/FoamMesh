@@ -18,6 +18,7 @@ unlocked.
 """
 from __future__ import annotations
 
+import re
 import threading
 from pathlib import Path
 
@@ -39,10 +40,35 @@ from foammesh.support.weak_slot import weak_slot
 from foammesh.view.combo_items import item_enabled, set_item_enabled
 from foammesh.view.theming.metrics import apply_form_metrics
 from widgets import async_dialog
-from widgets.fit_to_text import FlowLayout
+from widgets.fit_to_text import FlowLayout, PathLabel
 
 #: Version choices the .msh writer takes (Mesh.MshFileVersion is a float).
 MSH_VERSIONS = tuple((name, number) for number, name in writers.MSH_VERSIONS)
+
+#: DP-9052. Options Gmsh holds as a whole number that are yes or no.
+YES_NO_OPTIONS = frozenset({
+    'Mesh.SaveWithoutOrphans', 'Mesh.PartitionSplitMeshFiles',
+    'Mesh.PartitionTopologyFile', 'Mesh.PartitionCreateTopology',
+    'Mesh.PartitionCreatePhysicals', 'Mesh.PartitionCreateGhostCells',
+    'Mesh.PartitionOldStyleMsh2', 'Mesh.UnvStrictFormat',
+    'Mesh.CgnsExportStructured'})
+
+
+def option_caption(option) -> str:
+    """DP-9052. ``SaveWithoutOrphans`` as "Save without orphans", which wraps
+    in the narrow column instead of being cut."""
+    words = re.sub(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])', ' ',
+                   option.label).split()
+    return ' '.join(word if index == 0 or word.isupper()
+                    or any(c.isdigit() for c in word) else word.lower()
+                    for index, word in enumerate(words))
+
+
+def _number_text(value) -> str:
+    """DP-9052. A whole number without its ``.0``."""
+    if isinstance(value, float) and value.is_integer() and abs(value) < 1e15:
+        return str(int(value))
+    return str(value)
 
 #: Plan 42 SG15 (D10). Formats the shared export form above already writes
 #: from the accepted run; while the source is the accepted run the panel
@@ -89,7 +115,8 @@ class GmshWriterPanel(QWidget):
     _modelBack = Signal(object)
 
     def __init__(self, controller_getter, parent=None, *, default_folder=None,
-                 profile=None, run_mesh=None, confirm=None, client=None):
+                 profile=None, run_mesh=None, confirm=None, client=None,
+                 default_name=None):
         super().__init__(parent)
         #: Plan 48 GM4. The facade client the unit pins are read from and
         #: written through; without one the pins are shown and locked. The
@@ -116,6 +143,7 @@ class GmshWriterPanel(QWidget):
         self._loadHandle = None
         self._controller_getter = controller_getter
         self._default_folder = default_folder
+        self._default_name = default_name
         self._offeredIn = None
         self._profile = profile
         self._facts = writers.MeshFacts()
@@ -176,7 +204,7 @@ class GmshWriterPanel(QWidget):
         self._drops.setVisible(False)
         layout.addWidget(self._drops)
 
-        self._refusal = QLabel('', self)
+        self._refusal = PathLabel('', self)
         self._refusal.setObjectName('gmshWriterRefusal')
         self._refusal.setWordWrap(True)
         self._refusal.setProperty('foammeshStatus', 'warning')
@@ -231,7 +259,7 @@ class GmshWriterPanel(QWidget):
         self._pins = UnitPinsBox(self._client, self)
         layout.addWidget(self._pins)
 
-        self._result = QLabel('', self)
+        self._result = PathLabel('', self)
         self._result.setObjectName('gmshWriterResult')
         self._result.setWordWrap(True)
         self._result.setTextInteractionFlags(
@@ -330,7 +358,7 @@ class GmshWriterPanel(QWidget):
             if index >= 0:
                 control.setCurrentIndex(index)
         elif isinstance(control, QLineEdit):
-            control.setText(str(value))
+            control.setText(_number_text(value))
 
     def _showStoredValues(self, effective: dict) -> None:
         """DP-7195. Each control the page has not set shows what the write
@@ -390,6 +418,7 @@ class GmshWriterPanel(QWidget):
                             overrides=self._pins.effective,   # DP-6546
                             kinds=self._kinds(),              # DP-7845
                             section=self._section(),          # DP-8894
+                            purposes=self._boundaryPurposes(),  # DP-9078
                             doubt=getattr(controller, 'surface_doubt', None))
 
     @staticmethod
@@ -410,6 +439,15 @@ class GmshWriterPanel(QWidget):
         from foammesh.core.import_export.fluent_zones import region_kinds
         try:
             return region_kinds(app.facadeClient.checkout())
+        except Exception:                                    # noqa: BLE001
+            return {}                           # no project is open
+
+    @staticmethod
+    def _boundaryPurposes() -> dict:
+        from foammesh.app import app
+        from foammesh.core.import_export.fluent_zones import boundary_purposes
+        try:
+            return boundary_purposes(app.facadeClient.checkout())
         except Exception:                                    # noqa: BLE001
             return {}                           # no project is open
 
@@ -742,7 +780,8 @@ class GmshWriterPanel(QWidget):
         for option in writers.writer_options(item.id):
             control = self._control(option)
             self._controls[option.name] = control
-            caption = QLabel(option.label, self._optionsHost)
+            caption = QLabel(option_caption(option), self._optionsHost)
+            caption.setWordWrap(True)
             caption.setToolTip(option.help)
             caption.setBuddy(control)
             self._optionsForm.addRow(caption, control)
@@ -766,7 +805,7 @@ class GmshWriterPanel(QWidget):
             box.setCurrentIndex(max(box.findData(float(current)), 0))
             box.currentIndexChanged.connect(
                 lambda _i, n=name, b=box: self._store(n, b.currentData()))
-        elif option.kind == 'bool':
+        elif option.kind == 'bool' or name in YES_NO_OPTIONS:
             box = QCheckBox(self._optionsHost)
             box.setChecked(bool(float(current)))
             box.toggled.connect(
@@ -780,7 +819,7 @@ class GmshWriterPanel(QWidget):
                 lambda _i, n=name, b=box: self._store(n, b.currentData()))
         else:
             box = QLineEdit(self._optionsHost)
-            box.setText(str(current))
+            box.setText(_number_text(current))
             box.editingFinished.connect(
                 lambda n=name, b=box: self._store(n, b.text()))
         box.setObjectName('gmshWriterOption_' + name.split('.', 1)[1])
@@ -806,7 +845,8 @@ class GmshWriterPanel(QWidget):
         base = Path(folder)
         if item.kind == writers.FOAM:
             return str(base / 'openfoam-case')
-        return str(base / ('mesh' + item.suffix))
+        name = self._default_name() if callable(self._default_name) else ''
+        return str(base / ((name or 'mesh') + item.suffix))
 
     def _choosePath(self) -> None:
         item = writers.writer(self.writerId())

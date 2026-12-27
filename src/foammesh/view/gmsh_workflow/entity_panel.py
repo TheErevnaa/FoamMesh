@@ -38,6 +38,10 @@ from foammesh.view.widgets.table_filling import filling
 from foammesh.view.widgets.answer_label import AnswerLabel
 
 
+#: DP-9269. Volumes where the model has any, else surfaces.
+SOLIDS = 'Solids'
+
+
 class _Bridge(QObject):
     done = Signal(object, object)          # callback token, result
     failed = Signal(str)
@@ -954,6 +958,10 @@ class GmshEntityPanel(QWidget):
             self._takeClicks()
             self.showModel()
             return self._queuedPick is not False
+        if filter_name == SOLIDS:
+            # DP-9269. A Boolean picks solids; a model without one has faces.
+            filter_name = ('Volumes' if self._picker.map.entities(3)
+                           else 'Surfaces')
         if filter_name in self._filterButtons:
             self.setFilter(filter_name)
         self.beginPick()

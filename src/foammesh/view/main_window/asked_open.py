@@ -26,8 +26,13 @@ _BUTTONS = {RECOVER: QMessageBox.StandardButton.Yes,
 
 
 class AskedOpen:
-    def __init__(self, path='', leftover=None):
+    def __init__(self, path='', leftover=None, read_only=False,
+                 take_over=False):
         self.path = str(path)
+        #: DP-9139. The answers to a file somebody else has open.
+        self.read_only, self.take_over = bool(read_only), bool(take_over)
+        #: Whether a connected program pressed the button.
+        self.by_program = False
         #: The answer given for work a stopped session left, None without one.
         self.leftover = leftover
         self.opened = False

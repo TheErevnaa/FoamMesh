@@ -541,6 +541,18 @@ class UnitLabel(QLabel):
         super().__init__(text, parent)
         self.setObjectName(UNIT_LABEL_NAME)
         self._columnWidth = 0
+        self._spanned = False
+
+    def setSpanned(self, spanned: bool) -> None:
+        """DP-9051. A list without a unit takes this label's place: it
+        stays away however its row is shown."""
+        if bool(spanned) == self._spanned:
+            return
+        self._spanned = bool(spanned)
+        self.setVisible(not spanned)
+
+    def setVisible(self, visible: bool) -> None:  # noqa: N802
+        super().setVisible(bool(visible) and not self._spanned)
 
     def columnWidth(self) -> int:
         return self._columnWidth
@@ -582,6 +594,11 @@ def align_unit_column(layouts) -> int:
     """
     from PySide6.QtWidgets import QFormLayout
 
+    from foammesh.view.theming.list_rows import stack_long_lists
+
+    layouts = list(layouts)
+    for layout in layouts:
+        stack_long_lists(layout)
     units = []
     for layout in layouts:
         if layout is None:
@@ -610,7 +627,46 @@ def align_unit_column(layouts) -> int:
             label.setProperty('foammeshUnitColumnHid', False)
             label.setVisible(True)
         label.setColumnWidth(width)
+        _span_unitless_list(label, width)
     return width
+
+
+def _span_unitless_list(label, width: int) -> None:
+    """DP-9051. A drop-down list without a unit takes the unit column, and
+    the reset arrow's place while there is no arrow, so the chosen entry can
+    be read."""
+    from PySide6.QtWidgets import (QAbstractSpinBox, QComboBox, QLineEdit,
+                                   QStyle, QToolButton)
+
+    cell = label.parentWidget()
+    if cell is None:
+        return
+    framed = [child for child in cell.children()
+              if isinstance(child, (QAbstractSpinBox, QComboBox, QLineEdit))]
+    if len(framed) != 1 or not isinstance(framed[0], QComboBox):
+        return
+    combo = framed[0]
+    spanned = not label.text()
+    label.setSpanned(spanned)
+    arrow = next((child for child in cell.children()
+                  if isinstance(child, QToolButton)), None)
+    if arrow is not None:
+        policy = arrow.sizePolicy()
+        policy.setRetainSizeWhenHidden(not spanned)
+        arrow.setSizePolicy(policy)
+    if combo.maximumWidth() >= 16777215:
+        return              # not held to a field width, or on a line of its own
+    gap = cell.layout().spacing() if cell.layout() is not None else -1
+    if gap < 0:
+        gap = cell.style().pixelMetric(
+            QStyle.PixelMetric.PM_LayoutHorizontalSpacing)
+    extra = 0
+    if spanned:
+        extra = (width + max(gap, 0) if width else 0)
+        if arrow is not None:
+            extra += arrow.sizeHint().width() + max(gap, 0)
+    combo.setMaximumWidth(NUMBER_FIELD_MAX_WIDTH + extra)
+    combo.setProperty('foammeshBesideWidth', NUMBER_FIELD_MAX_WIDTH + extra)
 
 
 class ReflowGrid(QWidget):
@@ -896,7 +952,13 @@ class ExactNumber(TypedNumber):
         except NotTaken:
             return self.value()
 
+    def _refusesKey(self, text: str) -> bool:        # noqa: N802
+        """True for a box that takes only certain keys (DP-9307)."""
+        return False
+
     def validate(self, text: str, position: int):
+        if self._refusesKey(text):
+            return QValidator.State.Invalid, text, position
         if self._unchanged(text) is not None:
             return QValidator.State.Acceptable, text, position
         try:

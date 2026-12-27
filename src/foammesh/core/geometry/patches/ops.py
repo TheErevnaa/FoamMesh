@@ -58,6 +58,10 @@ def boundary_category_for_name(name: str, default: str = 'wall') -> str:
         head = '_'.join(tokens[:size])
         if head and head in known:
             return head
+    # DP-9344. The box round a body is mostly named after the body
+    # (``naca0012_farfield``), and as a wall it grew layers.
+    if 'farfield' in tokens or ('far', 'field') in zip(tokens, tokens[1:]):
+        return 'far_field'
     return default
 
 

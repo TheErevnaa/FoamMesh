@@ -29,13 +29,16 @@ from PySide6.QtWidgets import (
 import qasync
 from shiboken6 import isValid
 
+from widgets.fit_to_text import keep_paths_narrow
+
 from foammesh.core import display_unit
 from foammesh.app import app
 from foammesh.core.case import flow_apps
+from foammesh.core.case.project_files import case_name
 from foammesh.core.facade.errors import (
     PreconditionFailedError, ValidationFailedError)
 from foammesh.core.import_export.authored import (
-    export_destination_missing, export_record)
+    export_destination_missing, export_of_an_earlier_mesh, export_record)
 from foammesh.core.import_export.couplings import LAST_EXPORT
 from foammesh.core.quality.level import (
     GOOD, LEVEL_MARKS, LEVEL_STATUS, UNCHECKED)
@@ -184,7 +187,12 @@ class ExportTaskPage(EngineTaskPage):
         self._notes.setVisible(False)
         layout.addWidget(self._notes)
 
-        entries, recommended = self.exportEntries()
+        # DP-9283. The formats depend on the cells of the mesh: a large one
+        # is counted on a thread, and they are asked for when that is done.
+        counting = getattr(self, '_countsFirst', bool)()
+        self._readingMesh = counting
+        entries, recommended = (((), 'openfoam') if counting
+                                else self.exportEntries())
         # Plan 40 UXB8 (#6). The target solver is chosen once, on Mesh setup.
         # Export reads it back and offers the way there; the format below
         # starts on what that target reads.
@@ -242,6 +250,7 @@ class ExportTaskPage(EngineTaskPage):
         self._savedFile = QLabel('', self)
         self._savedFile.setObjectName('exportSavedFile')
         self._savedFile.setWordWrap(True)
+        keep_paths_narrow(self._savedFile)                    # DP-9452
         self._savedFile.setAccessibleName(self.tr('Result of the last save'))
         self._savedFile.setVisible(False)
         layout.addWidget(self._savedFile)
@@ -255,6 +264,8 @@ class ExportTaskPage(EngineTaskPage):
         # neither. The whole sentence is the location field's tooltip and the
         # Destination row of this step's Details view.
         self._form.setDestinationShown(False)
+        if counting:
+            self._form.setReading(True)
         layout.addWidget(self._form)
         self._form.pathChanged.connect(self._formWasEdited)
         self._form.formatChanged.connect(self._formWasEdited)
@@ -274,6 +285,7 @@ class ExportTaskPage(EngineTaskPage):
         self._record = QLabel('', self)
         self._record.setObjectName('exportRecord')
         self._record.setWordWrap(True)
+        keep_paths_narrow(self._record)                       # DP-9452
         # UXA7 (#56). The path is a link to the folder it names.
         self._record.setTextFormat(Qt.RichText)
         self._record.setOpenExternalLinks(False)
@@ -1123,8 +1135,24 @@ class ExportTaskPage(EngineTaskPage):
             self._showMissing(False)
             return
         shown = html.escape(elide_middle(str(destination)))
-        label.setText(self.tr('Exported to {0}.').format(
-            '<a href="#open-folder">%s</a>' % shown))
+        link = '<a href="#open-folder">%s</a>' % shown
+        made = self._record_now.get('case') or ''
+        try:
+            current = self._client.case_path
+        except Exception:                                    # noqa: BLE001
+            current = None
+        # DP-9410. Said of the mesh the folder holds, not of this one.
+        earlier = export_of_an_earlier_mesh(self._record_now, current)
+        if made and current and made != case_name(current):      # DP-9369
+            sentence = (self.tr('{0} was exported to {1}, before the mesh '
+                                'changed: export again.') if earlier
+                        else self.tr('{0} was exported to {1}.'))
+            label.setText(sentence.format(html.escape(made), link))
+        else:
+            sentence = (self.tr('Exported to {0}, before the mesh changed: '
+                                'export again.') if earlier
+                        else self.tr('Exported to {0}.'))
+            label.setText(sentence.format(link))
         tip = getattr(label, 'setToolTip', None)
         if tip is not None:
             tip(str(destination))
@@ -1415,6 +1443,7 @@ class GmshExportPage(ExportTaskPage):
         layout.addWidget(heading)
         self._writerPanel = GmshWriterPanel(
             self.sessionController, self, default_folder=self._exportFolder,
+            default_name=self._exportName,
             run_mesh=_RunMeshHost(self),
             client=self._client)
         from foammesh.view.gmsh_workflow.folds import add_fold, clip_header
@@ -1497,6 +1526,17 @@ class GmshExportPage(ExportTaskPage):
         folder = projects.person_folder(
             case, lambda: app.settings.getRecentLocation())
         return str(folder) if folder is not None else ''
+
+    def _exportName(self) -> str:
+        """DP-9052. The name a written file starts with: the case's."""
+        from foammesh.core.case.project_files import case_name
+        from foammesh.core.case.scratch import (
+            is_scratch_case, suggested_name)
+        case = getattr(self._client, 'case_path', None)
+        if not case:
+            return ''
+        return (suggested_name(case) if is_scratch_case(case)
+                else case_name(case))[:40].rstrip(' .')
 
     def _openCase(self):
         """The open case as ``(id of its session, folder)``, or None."""

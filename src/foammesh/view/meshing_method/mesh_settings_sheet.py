@@ -174,7 +174,8 @@ class StartMeshSettingsRows(QWidget):
             self._physics.addItem(title, key)
         self._physics.setToolTip(self.tr(
             'Fills in the settings for this kind of problem when the project '
-            'is created. Every one of them can be changed on its step.'))
+            'is created. Every one of them can be changed on its step. With '
+            'snappyHexMesh, set wall layers on the Layers step.'))  # DP-9398
         form.insertRow(row, self.tr('Mesh size'), self._size)
         form.insertRow(row + 1, self.tr('Physics preset'), self._physics)
         # Mode and cores: the machine's values, filled from the last
@@ -244,21 +245,31 @@ async def apply_start_settings(client, values: dict | None,
         return f'The mesh size could not be set: {error}'
     if PHYSICS_FIELD not in patch:
         return ''
-    from foammesh.core.presets import plan_for_case, preset_titles
+    from foammesh.core.presets import (plan_for_case, preset_titles,
+                                      read_filled, remember_filled)
     key = patch[PHYSICS_FIELD]
     try:
         plan = plan_for_case(
             key, client.field_values,
-            lambda field_id: client.descriptor(field_id).default)
+            lambda field_id: client.descriptor(field_id).default,
+            read_filled(_case_path(client)))
         if plan.fill:
             await client.run('configuration.patch',
                              {'patch': dict(plan.fill)})
+            remember_filled(_case_path(client), plan.fill)
         preset['filled'] = dict(plan.fill)
     except Exception as error:                               # noqa: BLE001
         preset['refusal'] = str(error)
         return (f'The settings of the preset {preset_titles()[key]} could '
                 f'not be filled in: {error}')
     return ''
+
+
+def _case_path(client):
+    try:
+        return client.session().case_path
+    except Exception:                                       # noqa: BLE001
+        return None
 
 
 class RouteDialog(QDialog):
@@ -386,6 +397,8 @@ class MeshSettingsSheet(QDialog):
         layout.addWidget(self._advancedHeader)
         self._advancedHeader.toggled.connect(
             lambda _open: QTimer.singleShot(0, self, weak_slot(self.fitToContents)))
+        self._advanced.rowsChanged.connect(
+            lambda: QTimer.singleShot(0, self, weak_slot(self.fitToContents)))
         layout.addWidget(self._advanced)
 
         self._showOnOpen = QCheckBox(
@@ -460,6 +473,9 @@ class MeshSettingsSheet(QDialog):
 
     def _syncAdvanced(self) -> None:
         mode = self.resources().mode
+        self._advanced.setMachineCores(
+            machine.count(self.resources(), 'snappy')
+            if mode == 'parallel' else 0)
         self._advanced.setMachineMode(mode)
         shown = self.advancedOffered()
         self._advancedHeader.setVisible(shown)

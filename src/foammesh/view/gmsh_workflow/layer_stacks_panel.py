@@ -85,6 +85,10 @@ class LayerStacksPanel(StoredListEdit, QWidget):
         self._table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.ResizeToContents)
         self._table.setMinimumHeight(90)
+        # DP-9154. Scrolled sideways the Patch column is out of sight, so the
+        # patch names stand beside the rows meanwhile.
+        self._table.horizontalScrollBar().valueChanged.connect(
+            self._namesBeside)
         self._table.itemChanged.connect(self._onItemChanged)
         self._table.currentCellChanged.connect(
             lambda *_: self._offerRemove())
@@ -283,6 +287,8 @@ class LayerStacksPanel(StoredListEdit, QWidget):
         """The page's stack changed, and with it what the rows leave out."""
         if self._rows:
             self._check()
+        elif self._preview.isChecked():
+            self.showPreview(True)
 
     def _check(self) -> None:
         try:
@@ -328,9 +334,17 @@ class LayerStacksPanel(StoredListEdit, QWidget):
                             mark_number_item(item,
                                              whole=_NUMBERS[key] is int)
                     self._table.setItem(r, c, item)
+            self._namesBeside(self._table.horizontalScrollBar().value())
         finally:
             self._filling = False
         self._offerRemove()
+
+    def _namesBeside(self, scrolled: int) -> None:
+        header = self._table.verticalHeader()
+        if scrolled > 0:
+            self._table.setVerticalHeaderLabels(
+                [str(row.get('patch') or '') for row in self._rows])
+        header.setVisible(scrolled > 0)
 
     def _onItemChanged(self, item) -> None:
         if self._filling or not 0 <= item.row() < len(self._rows):
@@ -370,10 +384,10 @@ class LayerStacksPanel(StoredListEdit, QWidget):
             if self._status.text():
                 self._say(stacks) if stacks else self._status.setText('')
             return 0
-        if not stacks:
+        drawn = stacks + self._pageStacks()
+        if not drawn:
             self._say((), self.tr(
-                'The preview draws the patches of this table. Add a stack '
-                'to see its layers.'))
+                'No wall grows layers. Turn layers on, or add a stack.'))
             return 0
         from foammesh.app import app
         window = getattr(app, 'window', None)
@@ -388,9 +402,9 @@ class LayerStacksPanel(StoredListEdit, QWidget):
             except KeyError:
                 continue             # not in the view
         walls = self._wallsFacingOut(
-            [stack['patch'] for stack in stacks], surfaces)
+            [stack['patch'] for stack in drawn], surfaces)
         missing = [], []
-        for stack in stacks:
+        for stack in drawn:
             name = stack['patch']
             if walls.get(name) is None:
                 missing[name in surfaces].append(name)
@@ -398,12 +412,38 @@ class LayerStacksPanel(StoredListEdit, QWidget):
             actor = self._ghostActor(walls[name], stack)
             display.addOverlay(actor)
             self._ghosts.append(actor)
-        self._say(stacks, ' '.join(
+        note = ' '.join(
             said.format(names_text(names)) for names, said in zip(missing, (
                 self.tr('Not previewed, not in the view: {0}.'),
                 self.tr('Not previewed, no single side to grow into: {0}.')))
-            if names))
+            if names)
+        if stacks:
+            self._say(stacks, note)
+        else:
+            self._status.setText(' '.join(filter(None, (self.tr(
+                'Layers drawn on {0}.').format(count_text(
+                    len(self._ghosts), self.tr('wall'))), note))))
         return len(self._ghosts)
+
+    def _pageStacks(self) -> tuple:
+        """DP-9328. The walls of the page with no row of their own, each
+        with the page's stack, as the run grows them."""
+        enabled = 'gmsh.boundary_layers.enabled'
+        read = getattr(self._page, 'storedOrTyped', None)
+        editor = getattr(self._page, '_editors', {}).get(enabled)
+        value = (editor.value() if editor is not None
+                 else read(enabled) if callable(read) else False)
+        inherited = getattr(self._page, 'derivedStacks', None)
+        if str(value).lower() != 'true' or not callable(inherited):
+            return ()
+        rows = [{'patch': name} for name in sorted(
+            self._tickedWalls()
+            - {row.get('patch') for row in self._rows
+               if row.get('enabled', True)})]
+        try:
+            return tuple(inherited(rows) or ()) if rows else ()
+        except stack_layers.LayerError:
+            return ()
 
     def _wallsFacingOut(self, patches, surfaces: dict) -> dict:
         """Patch -> its ``(points, triangles)`` facing out of the cells.
@@ -478,10 +518,16 @@ class LayerStacksPanel(StoredListEdit, QWidget):
         out.SetPolys(cells)
         mapper = vtk.vtkPolyDataMapper()
         mapper.SetInputData(out)
+        # The layers lie inside the walls: drawn in front, or a mesh hides them.
+        mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(0, -66000)
+        mapper.SetRelativeCoincidentTopologyLineOffsetParameters(0, -66000)
         actor = vtk.vtkActor()
         actor.SetMapper(mapper)
-        actor.GetProperty().SetColor(0.2, 0.6, 0.9)
-        actor.GetProperty().SetOpacity(0.25)
+        # DP-9328. Orange with its edges, to be told from the model.
+        actor.GetProperty().SetColor(1.0, 0.6, 0.1)
+        actor.GetProperty().SetOpacity(0.6)
+        actor.GetProperty().SetEdgeVisibility(True)
+        actor.GetProperty().SetEdgeColor(1.0, 0.75, 0.3)
         actor.PickableOff()
         return actor
 

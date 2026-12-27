@@ -35,7 +35,7 @@ import re
 from typing import Any
 
 from foammesh.core.quality.level import with_level
-from foammesh.core.quantities import count_text
+from foammesh.core.quantities import NAMES_SHOWN, count_text, names_text
 
 #: ``checkMesh`` severity -> the strip's vocabulary. ``incomplete`` means the
 #: log was truncated or the run did not finish; it is not a pass.
@@ -284,9 +284,12 @@ def _facts(result: Any) -> dict:
         from .asked_for import sentences
 
         # DP-8181. A mention: the mesh runs, and is not Good (DP-8968).
-        absent = sentences(getattr(result, 'asked_for', None))
+        asked = getattr(result, 'asked_for', None)
+        absent = sentences(asked)
         if absent:
             facts['notInMesh'] = ' '.join(absent)
+        if (asked or {}).get('without_cells'):
+            facts['withoutCells'] = True                        # DP-9427
         from .checkmesh_parser import not_checked
 
         if missed := not_checked(result):                       # DP-8424
@@ -367,7 +370,14 @@ def verdict_with_gate(report: Any, gate: dict | None) -> dict:
     gate = {key: value for key, value in (gate or {}).items()
             if key != 'asked_for'}
     verdict = verdict_from_report(report, offending=gate_rows)
-    if gate_verdict_dict(gate).get('verdict') == 'blemish':
+    judged = gate_verdict_dict(gate)
+    if (verdict.get('source') == SU2_READINESS_SOURCE
+            and judged.get('verdict') in ('pass', 'blemish')):
+        # DP-9036. The readiness check measures no cell shape on a mesh.su2:
+        # what the Gmsh gate measured of this mesh stays listed beside it.
+        verdict = dict(verdict, metrics=[
+            *(judged.get('metrics') or ()), *(verdict.get('metrics') or ())])
+    if judged.get('verdict') == 'blemish':
         # DP-7375. Elements below a limit, within the allowance: one mesh gets
         # one word, whichever check is read. A refused candidate's gate report
         # may describe another mesh, so only this one is carried.
@@ -450,7 +460,7 @@ def layer_shortfall_line(coverage) -> str:
     """
     from foammesh.core.quality.layer_report import NOT_POSSIBLE, coverage_rows
 
-    missing, partial, never = [], [], []
+    missing, short, partial, never = [], [], [], []
     for row in coverage_rows(coverage):
         try:
             requested = float(row.get('requested') or 0)
@@ -459,27 +469,100 @@ def layer_shortfall_line(coverage) -> str:
         if requested <= 0:
             continue
         if row['verdict'] == 'not grown':
-            missing.append(row)
+            # DP-9438. Some layers are there: say how many, not none.
+            (short if _some_grown(row) else missing).append(row)
         elif row['verdict'] == NOT_POSSIBLE:
             never.append(row)
         elif row['verdict'] == 'partial':
             partial.append(row)
     parts = []
     if missing:
-        parts.append('boundary layers not grown on ' + ', '.join(
+        parts.append('boundary layers not grown on ' + (_many(missing) or ', '.join(
             f"{row['patch']} ({row['requested_text']} requested)"
-            for row in missing))
-    if partial:
+            for row in missing)))
+    if short:
+        parts.append('under half the boundary layers grown on ' + ', '.join(
+            f"{row['patch']} ({row['achieved_text']} of "
+            f"{row['requested_text']})" for row in short))
+    if len(partial) > NAMES_SHOWN + 1:
+        # DP-9318. One sentence for them all, not one a face.
+        parts.append(
+            'boundary layers partial on '
+            f"{names_text([row['patch'] for row in partial])} "
+            f'({_range_of(partial)})')
+    elif partial:
         parts.append('boundary layers partial on ' + ', '.join(
             f"{row['patch']} ({row['achieved_text']} of "
             f"{row['requested_text']}"
-            + (f", {row['coverage_text']}" if row['thinned'] else '') + ')'
+            + (f', {_thickness_share(row)}' if row['thinned'] else '') + ')'
             for row in partial))
     if never:
-        parts.append('no boundary layers can grow on ' + ', '.join(
+        parts.append('no boundary layers can grow on ' + (_many(never) or ', '.join(
             f"{row['patch']} ({row['requested_text']} requested)"
-            for row in never))
+            for row in never)))
     return '; '.join(parts)
+
+
+#: The most boundaries the layer line names one by one.
+_NAMED_AT_MOST = 6
+
+
+def _many(rows: list) -> str:
+    """DP-9432. A count and the range for a long list; '' for a short one.
+
+    MEASURED: 132 faces made a 6,600-character verdict that pushed the Export
+    fields out of sight. The Quality page's layer table lists each.
+    """
+    if len(rows) <= _NAMED_AT_MOST:
+        return ''
+    text = f'{len(rows)} boundaries'
+    shares = []
+    for row in rows:
+        found = re.match(r'[0-9.]+', str(row.get('coverage_text') or ''))
+        if found and row.get('thinned'):
+            shares.append(float(found.group()))
+    if shares:
+        low, high = f'{min(shares):.3g}', f'{max(shares):.3g}'
+        span = low if low == high else f'{low} to {high}'
+        text += f' ({span}% of requested thickness)'
+    return text
+
+
+def _some_grown(row) -> bool:
+    try:
+        achieved = float(row.get('achieved') or 0)
+    except (TypeError, ValueError):
+        return False
+    return achieved > 0 and row.get('thickness_text') != f'0 {row["thickness_unit"]}'
+
+
+def _thickness_share(row) -> str:
+    """``49.3% of requested thickness``: one decimal (DP-9318)."""
+    share, _, rest = row['coverage_text'].partition(' ')
+    try:
+        return f'{round(float(share.rstrip("%")), 1):g}% {rest}'
+    except ValueError:
+        return row['coverage_text']
+
+
+def _range_of(rows) -> str:
+    """``12 to 49% of requested thickness``, else the layers grown."""
+    from foammesh.core.quality.layer_report import COVERAGE_UNIT
+
+    shares, layers = [], []
+    for row in rows:
+        for text, into in ((row['coverage_text'], shares),
+                           (row['achieved_text'], layers)):
+            try:
+                into.append(float(text.split()[0].rstrip(COVERAGE_UNIT)))
+            except (IndexError, ValueError):
+                pass
+    values, unit = ((shares, '% of requested thickness') if shares
+                    else (layers, ' layers'))
+    if not values:
+        return f'{len(rows)} surfaces'
+    low, high = round(min(values)), round(max(values))
+    return f'{low}{unit}' if low == high else f'{low} to {high}{unit}'
 
 
 def apply_layer_coverage(verdict: dict, coverage) -> dict:
@@ -501,7 +584,8 @@ def apply_layer_coverage(verdict: dict, coverage) -> dict:
     if line:
         result['layerLine'] = line
         result['layerAdvice'] = fact['advice']
-        if 'not grown' in line and result.get('verdict') == 'pass':
+        if ('not grown' in line or 'under half' in line) \
+                and result.get('verdict') == 'pass':
             result['verdict'] = 'blemish'
     return with_level(result)
 

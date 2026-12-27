@@ -179,6 +179,17 @@ class SessionGeometryMixin:
                 if not gone:
                     raise
 
+    def _put_back(self) -> None:
+        """DP-9445. The model as it was, after a step that emptied it and is
+        not in the log. A step of the log that does so now is left to fail."""
+        if getattr(self, '_putting_back', False):
+            return
+        self._putting_back = True
+        try:
+            self._rebuild(self._log_entries())
+        finally:
+            self._putting_back = False
+
     def _rebuild_trimmed(self, entries: list, first: int) -> list:
         """DP-8178. ``_rebuild`` of a log a command was taken out of at
         *first*; what of it was played. A later entry that only names what

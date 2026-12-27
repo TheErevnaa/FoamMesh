@@ -23,7 +23,9 @@ numbers is exactly what the section forbids.
 ``centreMode`` (``auto`` = the model's bounding-box centre, or ``explicit``),
 ``centre``, ``padding`` (box, in bounding-box diagonals), ``radius`` (sphere
 and cylinder), ``length`` and ``axis`` (cylinder), and ``sealedCavities`` (a
-Gmsh cut decision). Lengths are metres, converted once where a user types
+Gmsh cut decision). ``eachSide`` sets the six sides of a box one by one from
+``sides``: a distance (in the same diagonals), a patch name and a type each
+(DP-9111, DP-9379). Lengths are metres, converted once where a user types
 them; nothing here scales a length.
 
 The geometry -- validation, containment, which face is which -- lives in
@@ -39,6 +41,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 
 from foammesh.support import resource_module
@@ -49,6 +52,9 @@ STORE = 'gmsh/farfield'
 #: The role a primitive carries when it is the farfield. snappy (UF14) shows
 #: it as :data:`ROLE_TITLE`; the fingerprint carries :data:`ROLE`.
 ROLE = 'outer_boundary'
+
+#: What is stored of each side of a box, under ``sides/<label>``.
+SIDE_LEAVES = ('distance', 'name', 'type')
 ROLE_TITLE = 'Outer boundary (farfield)'
 
 GMSH = 'gmsh'
@@ -125,6 +131,10 @@ class FarfieldSpec:
     length: float = 2.0
     axis: tuple = (1.0, 0.0, 0.0)
     sealed_cavities: str = 'discard'
+    #: DP-9111. Each side of the box on its own, from ``sides``:
+    #: ``(label, distance or None, name, type)`` in the order of the axes.
+    each_side: bool = False
+    sides: tuple = ()
     extra: dict = field(default_factory=dict, compare=False, repr=False)
 
     # -- the store ---------------------------------------------------------
@@ -144,17 +154,36 @@ class FarfieldSpec:
             length=_float(values.get('length'), base.DEFAULT_LENGTH),
             axis=_triple(values.get('axis'), base.DEFAULT_AXIS),
             sealed_cavities=_enum_text(values.get('sealedCavities'), 'discard'),
+            each_side=base.each_side(values),
+            sides=_side_rows(values.get('sides')),
         )
 
     def to_values(self) -> dict:
         """The schema's own keys, so writing this back changes nothing."""
-        return {
+        values = {
             'enabled': self.enabled, 'shape': self.shape,
             'centreMode': self.centre_mode, 'centre': list(self.centre),
             'padding': self.padding, 'radius': self.radius,
             'length': self.length, 'axis': list(self.axis),
             'sealedCavities': self.sealed_cavities,
         }
+        if self.sided:
+            values.update(eachSide=True, sides=self._sides())
+        return values
+
+    @property
+    def sided(self) -> bool:
+        """Whether the box is built from its six sides (DP-9111)."""
+        return self.each_side and self.shape == 'box'
+
+    def _sides(self) -> dict:
+        """The sides, with the names as the mesh writes them."""
+        from foammesh.core.geometry.prepared import solver_stem
+
+        return {label: {'distance': distance,
+                        'name': solver_stem(name) if name else '',
+                        'type': kind}
+                for label, distance, name, kind in self.sides}
 
     # -- geometry ----------------------------------------------------------
 
@@ -179,7 +208,8 @@ class FarfieldSpec:
 
     def is_legacy_box(self) -> bool:
         """Whether this is the padded box every pre-UF13 project holds."""
-        return self.shape == 'box' and self.centre_mode == 'auto'
+        return (self.shape == 'box' and self.centre_mode == 'auto'
+                and not self.sided)
 
     def job_dict(self) -> dict:
         """What a Gmsh job carries under ``intent.farfield``.
@@ -194,6 +224,9 @@ class FarfieldSpec:
         if self.is_legacy_box():
             return payload
         payload['shape'] = self.shape
+        if self.sided:
+            payload.update(eachSide=True, sides=self._sides())
+            return payload
         payload['centreMode'] = self.centre_mode
         if self.centre_mode == 'explicit':
             payload['centre'] = list(self.centre)
@@ -263,6 +296,23 @@ class FarfieldSpec:
                 'radius': primitive['radius'], 'role': ROLE}
 
 
+def _side_rows(sides) -> tuple:
+    """``sides`` as stored, as the rows a :class:`FarfieldSpec` holds."""
+    rows = []
+    for label in primitives().SIDES:
+        row = dict((sides or {}).get(label) or {})
+        distance = row.get('distance')
+        if distance is None or str(distance).strip() == '':
+            distance = None
+        else:
+            distance = _float(distance, math.nan)
+        rows.append((label, distance, str(row.get('name') or '').strip(),
+                     _enum_text(row.get('type'), 'far_field')))
+    if all(row[1:] == (None, '', 'far_field') for row in rows):
+        return ()                   # nothing was set on any side
+    return tuple(rows)
+
+
 def _canonical_numbers(value):
     if isinstance(value, float):
         return float(f'{value:.12g}')
@@ -279,11 +329,18 @@ def read(db) -> FarfieldSpec:
         return FarfieldSpec()
     values: dict = {}
     for key in ('enabled', 'shape', 'centreMode', 'padding', 'radius',
-                'length', 'sealedCavities'):
+                'length', 'sealedCavities', 'eachSide'):
         try:
             values[key] = db.getValue(f'{STORE}/{key}')
         except Exception:  # noqa: BLE001 - an older document or a double
             continue
+    for label in primitives().SIDES:
+        for key in SIDE_LEAVES:
+            try:
+                value = db.getValue(f'{STORE}/sides/{label}/{key}')
+            except Exception:  # noqa: BLE001
+                continue
+            values.setdefault('sides', {}).setdefault(label, {})[key] = value
     for key in ('centre', 'axis'):
         try:
             values[key] = db.getVector(f'{STORE}/{key}')
@@ -389,20 +446,24 @@ def on_engine_switch(spec: FarfieldSpec, engine: str,
 # Authoring helpers (the Geometry page's Add -> Farfield... entry)
 # --------------------------------------------------------------------------- #
 
-def leaves_read(shape, centre_mode='auto') -> tuple[str, ...]:
+def leaves_read(shape, centre_mode='auto', each_side=False
+                ) -> tuple[str, ...]:
     """The dimension leaves a farfield of *shape* reads, beyond the switch,
     the shape and the centre mode.
 
     The rule :func:`farfield_primitives.normalise` applies, said once for a
     page: a box reads its padding, a sphere its radius, a cylinder its
     radius, length and axis, and any shape reads its centre only when the
-    centre is explicit. A control for a leaf not listed here changes nothing
-    the engines build, so a page does not offer it.
+    centre is explicit. A box set side by side reads its ``sides`` instead of
+    the padding and the centre. A control for a leaf not listed here changes
+    nothing the engines build, so a page does not offer it.
     """
     base = primitives()
     shape = _enum_text(shape, base.BOX)
     mode = _enum_text(centre_mode, base.CENTRE_AUTO)
-    leaves: list[str] = []
+    if shape == base.BOX and each_side:
+        return ('eachSide', 'sides')
+    leaves: list[str] = ['eachSide'] if shape == base.BOX else []
     if mode == base.CENTRE_EXPLICIT:
         leaves.append('centre')
     if shape == base.BOX:

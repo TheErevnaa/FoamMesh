@@ -233,7 +233,7 @@ CONTROLS = _register(
     SnappyControl('castellation/volumeBands', WRITER, CASTELLATED,
                   'refinementRegions',
                   note='the levels ramp of a distance-mode volume group; empty '
-                       'leaves the group with its single distance and level'),
+                       'leaves the group with its own distance and level'),
     # Plan 37 UF16
     SnappyControl('castellation/excludePoints', WRITER, CASTELLATED,
                   'outsidePoints',

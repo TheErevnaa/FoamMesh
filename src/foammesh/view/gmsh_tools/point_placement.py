@@ -329,13 +329,15 @@ class PlacementTool:
         view = self._view()
         if view is None:
             return
-        from vtkmodules.vtkFiltersSources import vtkSphereSource
+        from vtkmodules.vtkFiltersSources import vtkPointSource
         from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper
 
         if self._marker is None:
-            source = vtkSphereSource()
-            source.SetThetaResolution(12)
-            source.SetPhiResolution(12)
+            # DP-9358. A dot of one size on the screen: a ball of the
+            # model's size covered half of it when the point was near the eye.
+            source = vtkPointSource()
+            source.SetNumberOfPoints(1)
+            source.SetRadius(0.0)
             mapper = vtkPolyDataMapper()
             mapper.SetInputConnection(source.GetOutputPort())
             actor = vtkActor()
@@ -343,15 +345,12 @@ class PlacementTool:
             actor.SetObjectName('gmshPlacementMarker')
             actor.GetProperty().SetColor(1.0, 0.55, 0.1)
             actor.GetProperty().SetLighting(False)
+            actor.GetProperty().SetPointSize(10)
+            actor.GetProperty().SetRenderPointsAsSpheres(True)
             actor.PickableOff()
             self._marker = (actor, source)
             view.addActor(actor)
         actor, source = self._marker
-        bounds = view.renderer().ComputeVisiblePropBounds()
-        span = max((bounds[1] - bounds[0], bounds[3] - bounds[2],
-                    bounds[5] - bounds[4], 1e-9)) \
-            if bounds and bounds[0] <= bounds[1] else 1.0
-        source.SetRadius(span * 0.008)
         source.SetCenter(*where)
         view.refresh()
 

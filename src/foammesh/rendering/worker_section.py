@@ -39,6 +39,19 @@ def fieldString(polyData, name):
     return array.GetValue(0)
 
 
+def fieldStrings(polyData, name):
+    """Every string of a field-data list (``cellZoneNames``), or ``None``.
+
+    DP-9259. The first one alone, taken for the list of names, named the
+    codes by its letters.
+    """
+    array = polyData.GetFieldData().GetAbstractArray(name) \
+        if polyData is not None else None
+    if array is None or array.GetNumberOfValues() < 1:
+        return None
+    return tuple(array.GetValue(i) for i in range(array.GetNumberOfValues()))
+
+
 class WorkerSectionActor:
     """The worker's section on screen.
 
@@ -62,12 +75,29 @@ class WorkerSectionActor:
         actor.SetMapper(mapper)
         actor.SetObjectName('workerSection')
         actor.GetProperty().SetColor(*rgb(colour))
-        actor.GetProperty().EdgeVisibilityOff()
         actor.PickableOff()
         actor.UseBoundsOff()
         actor.VisibilityOff()
         self._actor = actor
         self._mapper = mapper
+        self._colour = colour
+        self.applyLineStyle()
+
+    def applyLineStyle(self):
+        """DP-9180. The section's cells keep their edges, drawn with the
+        mesh lines of the view."""
+        from PySide6.QtGui import QColor
+        from foammesh.rendering.actor_info import (meshLineColorFor,
+                                                   meshLineStyle)
+        from foammesh.view.theming.vtk_theme import rgb
+
+        style = meshLineStyle()
+        prop = self._actor.GetProperty()
+        prop.EdgeVisibilityOn()
+        prop.SetLineWidth(style.width)
+        prop.SetEdgeColor(*rgb(meshLineColorFor(QColor(self._colour))))
+        if hasattr(prop, 'SetEdgeOpacity'):
+            prop.SetEdgeOpacity(style.opacity)
 
     def actor(self):
         return self._actor
@@ -93,6 +123,7 @@ class WorkerSectionActor:
         # nothing else holds them.
         self._data.ShallowCopy(polyData)
         self._data.Modified()
+        self.applyLineStyle()
         self._actor.SetVisibility(self._data.GetNumberOfCells() > 0)
 
     def setVisible(self, visible: bool) -> None:

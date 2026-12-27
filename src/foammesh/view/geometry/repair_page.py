@@ -19,6 +19,7 @@ from foammesh.core.geometry.diagnostics.repair import (
 from foammesh.core.mesh.presentation import count_text
 from foammesh.core.naming import humanise_option
 from PySide6.QtWidgets import (
+    QScrollArea,
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
     QPushButton, QRadioButton, QSizePolicy, QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem,
@@ -149,10 +150,44 @@ def repair_effect_text(preview: dict) -> tuple[bool, str]:
     if small:
         sentences.append(display_unit.in_text(small))
     outcome = effect.get('outcome')
+    if outcome == 'stopped':                                    # DP-9346
+        return False, ('The repair took too long and was stopped before it '
+                       'finished. No new revision is written. Close other '
+                       'programs and try again, or choose fewer repairs.')
+    sentences.extend(_newFaults(preview))                       # DP-9396
+    if 'tess.collapse_slivers' in (effect.get('no_effect') or ()):
+        # DP-9385. Said why, and that it is not a stop.
+        sentences.append('The needle triangles stay: none of their short '
+                         'sides can be removed without changing the shape. '
+                         'They do not stop meshing.')
     if outcome == 'none':
         sentences.append('The surface is unchanged, so no new revision is '
                          'written.')
     return outcome != 'none', ' '.join(sentences)
+
+
+#: DP-9396. Faults a repair can make while it mends others.
+_REPAIR_FAULTS = ('open_edges', 'non_manifold_edges', 'duplicate_triangles',
+                  'degenerate_triangles', 'needle_triangles',
+                  'self_intersections')
+
+
+def _newFaults(preview: dict) -> list:
+    """What the previewed surface has more of than it had, and whether it is
+    still open, in the words of the findings."""
+    def found(key):
+        return {item.get('kind'): item for item in
+                ((preview.get(key) or {}).get('findings') or ())}
+
+    before, after = found('diagnostics_before'), found('diagnostics_after')
+    more = [str(item.get('message') or '').rstrip('.')
+            for kind, item in after.items()
+            if kind in _REPAIR_FAULTS and item.get('message')
+            and int(item.get('count') or 0)
+            > int((before.get(kind) or {}).get('count') or 0)]
+    if not more:
+        return []
+    return ['It also makes new faults: {0}.'.format('; '.join(more))]
 
 
 def _errorDetail(error) -> str:
@@ -197,6 +232,24 @@ def wrapRefusalText(error) -> str:
         return ('The geometry changed since the preview was built. Build '
                 'the coarse preview again.')
     return _errorDetail(error)
+
+
+def _findingsFirst(records: dict) -> dict:
+    """DP-9156. *records* with what was found and what will be done ahead
+    of the versions, fingerprints and ids."""
+    found = [{'name': humanise_option(finding.get('kind')),
+              'geometry': item.get('name'),
+              'count': finding.get('count'),
+              'said': display_unit.in_text(finding.get('message') or '')}
+             for item in (records.get('readiness') or {}).get('geometries', ())
+             for finding in (item.get('diagnostics') or {}).get('findings', ())
+             if finding.get('count')]
+    ordered = {'findings': found}
+    if 'plan' in records:
+        ordered['plan'] = records['plan']
+    ordered.update((key, value) for key, value in records.items()
+                   if key != 'plan')
+    return ordered
 
 
 def _sizeText(size, unit) -> str:
@@ -402,6 +455,8 @@ class GeometryRepairPage(StepPage):
         super().__init__(ui, widget)
         self._report = None
         self._readinessAsked = 0
+        #: DP-9049. The revisions the refusal on screen was said of.
+        self._refusedOf = None
         self._readinessOwed = False
         self._readinessCase = None
         self._followsMesher = False
@@ -641,7 +696,8 @@ class GeometryRepairPage(StepPage):
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._revisionSelect.setMinimumContentsLength(10)
         elide_combos(self._revisionSelect)
-        revisions.addWidget(self._revisionStrip, 1)
+        # DP-9368. Which revision is current has a line of its own.
+        layout.addWidget(self._revisionStrip)
         revisions.addWidget(self._revisionSelect, 1)
         revisions.addWidget(self._revisionRestore)
         layout.addLayout(revisions)
@@ -973,6 +1029,12 @@ class GeometryRepairPage(StepPage):
         self._wrapMode = QComboBox(tab)
         self._wrapMode.addItem(self.tr('External flow'), 'external')
         self._wrapMode.addItem(self.tr('Internal flow'), 'internal')
+        # DP-9157. A minimum width: the sheet's rows would otherwise let
+        # the box shrink and show `External ...`.
+        self._wrapMode.setMinimumWidth(max(
+            self._wrapMode.fontMetrics().horizontalAdvance(
+                self._wrapMode.itemText(index))
+            for index in range(self._wrapMode.count())) + 48)
         # DP-7718. Typed in the project's unit, handed over in metres.
         self._wrapSeeds = LengthPointsEdit(tab)
         self._wrapSeeds.setPlaceholderText('x,y,z; x,y,z')
@@ -1107,7 +1169,6 @@ class GeometryRepairPage(StepPage):
         layout.addWidget(self._asIsState)
         self._asIsMessage = self._refusalLabel(tab)
         layout.addWidget(self._asIsMessage)
-        buttons = QHBoxLayout()
         # DP-515. One sentence beside the press when it is switched off; the
         # full reason is the state line above.
         self._asIsBlockedNote = QLabel(self.tr(
@@ -1115,7 +1176,9 @@ class GeometryRepairPage(StepPage):
         self._asIsBlockedNote.setObjectName('geometryAsIsBlockedNote')
         self._asIsBlockedNote.setWordWrap(True)
         self._asIsBlockedNote.setVisible(False)
-        buttons.addWidget(self._asIsBlockedNote, 1)
+        # DP-9237. On its own row, over the whole width.
+        layout.addWidget(self._asIsBlockedNote)
+        buttons = QHBoxLayout()
         # DP-301. MEASURED: `Use geometry as-is` recorded the decision, froze
         # a revision and refreshed this tab -- and the reader, having pressed
         # the control that finishes preparation, was still on preparation and
@@ -1205,6 +1268,11 @@ class GeometryRepairPage(StepPage):
             # DP-6678. Nothing to repair and nothing to wrap: the findings
             # say what to do.
             return ' '.join(told)
+        if fatal == ['inconsistent_orientation']:
+            return self.tr(                                     # DP-9143
+                'The faces of this surface are wound two ways, and Gmsh '
+                'cannot mesh it. On the Repair tab apply "Point every '
+                'triangle the same way".')
         return self.tr(
             'This geometry cannot be meshed by {0} as it is: {1}. No '
             'acknowledgement changes that. Repair or wrap it on the tabs '
@@ -1212,6 +1280,16 @@ class GeometryRepairPage(StepPage):
                 humanise_option(engine) if engine
                 else self.tr('the chosen mesher'),
                 ', '.join(kind.replace('_', ' ') for kind in fatal))
+
+    def _decisionHolds(self) -> bool:
+        """Whether a recorded decision matches what is loaded."""
+        try:
+            preparation = query(app.facadeClient, 'workflow.status').payload[
+                'geometry_preparation']
+        except (FacadeError, KeyError, OSError, RuntimeError, ValueError):
+            return False
+        return bool(preparation.get('current')
+                    and preparation.get('decision') not in (None, 'undecided'))
 
     def _updateAsIsState(self):
         """Report the preparation decision on the tab that records it (F2)."""
@@ -1223,6 +1301,10 @@ class GeometryRepairPage(StepPage):
         if button is not None:
             button.setEnabled(not fatal)
         blocked = getattr(self, '_asIsBlockedNote', None)
+        # DP-9392: once a decision holds for what is loaded (an accepted
+        # wrap), the refusal of the surface it replaced is not said.
+        if fatal and self._decisionHolds():
+            fatal = []
         if blocked is not None:
             blocked.setVisible(bool(fatal))
         if fatal:
@@ -1255,6 +1337,9 @@ class GeometryRepairPage(StepPage):
         control.setDecimals(8)
         control.setRange(0, 1e12 / control.per)
         control.setSpecialValueText(self.tr('By resolution'))
+        # DP-9157: wide enough for the words it opens with
+        control.setMinimumWidth(control.fontMetrics().horizontalAdvance(
+            control.specialValueText()) + 48)
         control.setToolTip(self.tr('At 0 it follows the base resolution'))
         self._lengthBoxes.append(control)
         return control
@@ -1567,11 +1652,21 @@ class GeometryRepairPage(StepPage):
 
     def _preparationRefusal(self, state, stale):
         """Why Proceed stayed here, what is wrong, and where it is fixed."""
+        if not stale:
+            leak = self._wrapWentInside()
+            if leak:
+                return leak                                 # DP-9254
         kinds = self._blockingFindingKinds()
         named = (', '.join(kinds) if kinds
                  else self._reasonsWithoutFinding(state)
                  or self.tr('The findings listed above'))
-        if state == 'wrap_recommended':
+        if self._choices.currentIndex() == 1 \
+                and not getattr(self, '_justWrapped', False):
+            # DP-9236. Wrap is chosen, and Proceed does not wrap.
+            sentence = self.tr(
+                '{0}: this must be fixed before meshing. Proceed does not '
+                'wrap: press Apply wrap and proceed.').format(named)
+        elif state == 'wrap_recommended':
             sentence = self.tr(
                 '{0}: a wrap is recommended before meshing. Build one on '
                 'the Wrap tab, or accept the geometry on the Use as-is tab '
@@ -1587,6 +1682,16 @@ class GeometryRepairPage(StepPage):
                 'The recorded decision no longer applies: the geometry has '
                 'changed since it was taken. ') + sentence
         return sentence
+
+    def _wrapWentInside(self) -> str:
+        """DP-9254. The wrap leaked: that finding's own sentence says it and
+        what to change, in place of the edges it left."""
+        for item in (self._report or {}).get('geometries', ()):
+            for finding in item.get('diagnostics', {}).get('findings', ()):
+                if (finding.get('kind') == 'wrap_went_inside'
+                        and finding.get('severity') == 'error'):
+                    return display_unit.in_text(finding.get('message') or '')
+        return ''
 
     def _acceptedAsIsSentence(self, stale, state='ready', repaired=False):
         """What was decided on the reader's behalf, said where they can see.
@@ -1640,9 +1745,13 @@ class GeometryRepairPage(StepPage):
         stale = recorded
         fatal, engine = self._engineFatal()
         if fatal:
-            return PreparationVerdict(
-                False, False, stale, 'blocked',
-                self._engineFatalSentence(fatal, engine))
+            said = self._wrapWentInside() or self._engineFatalSentence(
+                fatal, engine)
+            if self._choices.currentIndex() == 1 \
+                    and not self._wrapWentInside():
+                said += ' ' + self.tr(
+                    'Proceed does not wrap: press Apply wrap and proceed.')
+            return PreparationVerdict(False, False, stale, 'blocked', said)
         state = self._worstState([
             item['diagnostics']['readiness']['state']
             for item in self._report.get('geometries', [])])
@@ -1789,7 +1898,7 @@ class GeometryRepairPage(StepPage):
         # mesher receives stays, last, with a copy button.
         from foammesh.view.widgets.record_tree import record_tree
         if records:
-            summary = record_tree(records, dialog)
+            summary = record_tree(_findingsFirst(records), dialog)
         else:
             summary = QLabel(self.tr('Nothing has been checked yet.'), dialog)
             summary.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -2078,6 +2187,14 @@ class GeometryRepairPage(StepPage):
         """Draw the readiness report `refresh()` asked for (C31-12)."""
         self._report = report
         geometries = self._report.get('geometries', [])
+        # DP-9049. A refusal about a revision that is no longer there goes.
+        shown = tuple((item.get('geometry_id'), item.get('revision'))
+                      for item in geometries)
+        if not self._refusedOf:
+            self._refusedOf = shown
+        elif self._refusedOf != shown:
+            self.clearRefusal()
+            self._refusedOf = shown
         self._bodyTree.clear()
         for geometry in geometries:
             root = self._identifiedItem(
@@ -2111,11 +2228,18 @@ class GeometryRepairPage(StepPage):
         engines = {(item['diagnostics']['readiness'] or {}).get('engine')
                    for item in geometries}
         engine = engines.pop() if len(engines) == 1 else None
+        # DP-9121. A case with no geometry read as blocked for want of a
+        # mesher, and as needing no repair.
+        self._findingsEmpty.setText(
+            self.tr('No readiness findings. Nothing here needs repairing.')
+            if geometries else self.tr('Nothing has been checked yet.'))
         # DP-300/DP-220. The verdict belongs beside the findings that earned
         # it, on the Repair choice, rather than above the three choices where
         # it stood between the reader and the decision. It no longer counts
         # the geometries either: the list below is the count.
-        if engine:
+        if not geometries:
+            note = self.tr('No geometry has been imported yet.')
+        elif engine:
             note = self.tr('Readiness for {0}: {1}.').format(
                 humanise_option(engine), humanise_option(state))
         else:
@@ -2182,6 +2306,10 @@ class GeometryRepairPage(StepPage):
                         item.setTextAlignment(Qt.AlignmentFlag.AlignRight
                                               | Qt.AlignmentFlag.AlignVCenter)
                     self._findings.setItem(row, column, item)
+            # DP-9380. A column of dashes took the room of the names.
+            self._findings.setColumnHidden(3, not any(
+                self._findings.item(row, 3).text() != '—'
+                for row in range(len(findings))))
         self._offerGeometries(geometries)
         with QSignalBlocker(self._revisionSelect):
             self._revisionSelect.clear()
@@ -2822,6 +2950,9 @@ class GeometryRepairPage(StepPage):
                 'The wrap was not written: {0}'), wrapRefusalText)
             return
         self.refresh()
+        # DP-9254. Proceed is read off the report of the wrap, not of the
+        # surface before it.
+        await self.readinessSettled()
         # The proceed slot is asynchronous: the flag has to outlive the emit
         # and is cleared by the next repair or as-is press.
         self._justWrapped, self._justRepaired = True, False
@@ -2857,7 +2988,9 @@ class GeometryRepairPage(StepPage):
                     coarse.get('resolution'), coarse.get('applied_resolution'))
         budget = float(coarse.get('deviation_budget') or 0.0)
         over = ''
-        if budget and coarse['deviation']['max'] > budget:
+        if budget and coarse['deviation']['max'] > budget \
+                and _sizeText(coarse['deviation']['max'], 'm') \
+                != _sizeText(budget, 'm'):                     # DP-9253
             # DP-8051. 16.5 mm stood beside a budget of 7.143 mm, unsaid.
             over = self.tr(
                 '  The maximum deviation is over the budget: part of the wrap '
@@ -3023,6 +3156,22 @@ class GeometryRepairPage(StepPage):
             label.style().polish(label)
         label.setText(display_unit.in_text(text))
         label.setVisible(True)
+        # DP-9049. What the geometry was when this was said.
+        self._refusedOf = self._shownRevisions()
+        # DP-9166. It can stand below the part of the sheet in sight.
+        QTimer.singleShot(0, label, lambda: _bringIntoSight(label))
+
+    def _shownRevisions(self):
+        """The geometries and revisions of the report on the page, or None
+        while the next one is on its way."""
+        task = getattr(self, '_readinessTask', None)
+        if task is not None and not task.done():
+            return None
+        if self._report is None:           # dropped by a reload (DP-7870)
+            return None
+        return tuple((item.get('geometry_id'), item.get('revision'))
+                     for item in (self._report or {}).get('geometries', ())) \
+            or None
 
     def _freezePreparedGeometry(self, preparation, then=None):
         """Materialize the prepared geometry the meshers actually consume.
@@ -3076,6 +3225,18 @@ _PARAMETER_LABELS = {
 #: unit stands beside it (DP-7926).
 _LENGTH_PARAMETERS = frozenset({'linear_deflection', 'tolerance',
                                 'max_hole_size', 'hole_size'})
+
+
+def _bringIntoSight(label):
+    """DP-9166. Scroll the sheet that holds *label* so that it can be read."""
+    parent = label.parentWidget()
+    while parent is not None and not isinstance(parent, QScrollArea):
+        parent = parent.parentWidget()
+    if parent is None or parent.widget() is None:
+        return
+    if parent.widget().layout() is not None:
+        parent.widget().layout().activate()
+    parent.ensureWidgetVisible(label)
 
 
 def _withUnit(control):

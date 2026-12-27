@@ -27,7 +27,8 @@ _DEFAULT = ('sizing',)
 
 #: Step word -> engine -> (task id, label shown).
 _STEPS = {
-    'sizing': {'snappy': ('snappy.base_grid', 'Sizing'),
+    # DP-9131. snappy has no Sizing step: its cell sizes are set on Refinement.
+    'sizing': {'snappy': ('snappy.surface_features', 'Refinement'),
                'gmsh': ('gmsh.global_sizing', 'Sizing')},
     'layers': {'snappy': ('snappy.layers', 'Layers'),
                'gmsh': ('gmsh.boundary_layers', 'Layers')},

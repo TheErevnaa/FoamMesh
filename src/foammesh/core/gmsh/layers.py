@@ -316,6 +316,12 @@ def _derive_stacks(value, inherited: dict, warnings: list,
                              'grows one stack')
         seen.add(key)
         mode = _enum_value(row.get('mode'), inherited['mode'])
+        # DP-9255. A first height typed on a row holds: under the page's
+        # Total and count, which works it out, the row was dropping it.
+        if (mode == 'total_and_count' and row.get('mode') in (None, '')
+                and row.get('firstHeight') not in (None, '')
+                and row.get('totalThickness') in (None, '')):
+            mode = 'first_and_ratio'
 
         def number(name, kind=float):
             raw = row.get(name)
@@ -570,6 +576,9 @@ EVERY_WALL = 'every ticked wall'
 
 #: Why a requested layer was not grown, as the runner records it.
 _DROP_REASONS = {
+    'did_not_fit': (                                             # DP-9246
+        'the boundary layer was left out: it does not fit this geometry, '
+        'and the mesh was built without it'),
     'dropped_after_landing': (
         'the boundary layer was dropped: the stack this wall carries before '
         'it folds is too thin for the mesh above it to rest on, so the mesh '
@@ -603,6 +612,9 @@ _DROP_REASONS = {
 #: reason and what gets a layer there. The thickness is not the cause, so the
 #: general advice (``NOT_GROWN_REMEDY``) is not given for them.
 _REMEDIES = {
+    'did_not_fit': (                                             # DP-9246
+        'The layers asked for do not fit this geometry. They may fit on '
+        'some walls only: choose those walls.'),
     'shared_by_two_layered_volumes': (
         'This wall lies between two volumes that both grow layers, and Gmsh '
         'cannot grow a layer on a wall two layered volumes share. To get one '
@@ -672,6 +684,22 @@ def _layer_count(value) -> int:
         return 0
 
 
+def _with_bare_walls(measured: dict, statistics: dict, intent: dict) -> dict:
+    """DP-9246: the walls left without a layer, beside those that grew one."""
+    dropped = statistics.get('layersDropped') or {}
+    grown = {row['patch'] for row in measured['patches']}
+    bare = [name for name in dropped.get('requestedPatches') or ()
+            if name not in grown]
+    if dropped.get('reason') != 'did_not_fit' or not bare:
+        return measured
+    rest = run_coverage(
+        {'layersDropped': {**dropped, 'requestedPatches': bare}}, intent)
+    merged = dict(measured)
+    for key in ('patches', 'failed_patches', 'warnings'):
+        merged[key] = list(measured.get(key) or ()) + list(rest.get(key) or ())
+    return merged
+
+
 def run_coverage(statistics: dict, layers_intent: dict | None = None) -> dict:
     """The coverage document one Gmsh run leaves, or ``{}`` for none.
 
@@ -698,7 +726,7 @@ def run_coverage(statistics: dict, layers_intent: dict | None = None) -> dict:
     intent = layers_intent if isinstance(layers_intent, dict) else {}
     measured = achieved_coverage(statistics, intent)
     if measured.get('patches'):
-        return measured
+        return _with_bare_walls(measured, statistics, intent)
 
     record = statistics.get('layers')
     record = record if isinstance(record, dict) else {}
@@ -734,7 +762,7 @@ def run_coverage(statistics: dict, layers_intent: dict | None = None) -> dict:
     else:
         reason, source = 'no_layer_cells', record
         names = list(record.get('patches') or ())
-    if not names:
+    if not names and reason != 'did_not_fit':       # DP-9246: every wall
         names = list(intent.get('patches') or ())
         names += [row.get('patch') for row in (intent.get('stacks') or ())
                   if isinstance(row, dict) and row.get('patch')]

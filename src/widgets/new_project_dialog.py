@@ -35,6 +35,10 @@ class NewProjectDialog(QDialog):
             # Plan 53 (DP-6725): the location is the project folder and the
             # case lands in its next version folder; there is no name box.
             self._widget.setProjectVersion(projectVersion)
+            if mode == 'save':
+                # DP-9174. Save case makes the folder that is typed; it said
+                # so, and under it that the folder is not a folder.
+                self._widget.setFoldersAreMade()
         if mode == 'create' and route is not False:
             # Plan 54 R1. *route* is the pair shown first (the last one
             # used, from the app settings); *routeOptions* are those of
@@ -77,6 +81,20 @@ class NewProjectDialog(QDialog):
         self.resize(560, self.sizeHint().height())
 
         self._connectSignalsSlots()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # DP-9366. The focus stood on Browse, so Enter opened the folder
+        # window and typing went nowhere. A sheet that asks for the project
+        # folder only has no name box: the focus is on the folder.
+        ui = self._widget._ui
+        self._buttonBox.button(
+            QDialogButtonBox.StandardButton.Ok).setDefault(True)
+        if ui.projectName.isVisibleTo(self):
+            ui.projectName.setFocus()
+            ui.projectName.selectAll()
+        else:
+            ui.projectLocation.setFocus()
 
     def _contentLayout(self):
         """Where the sheet's rows go; ``GetStartedDialog`` puts its list of

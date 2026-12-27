@@ -27,7 +27,7 @@ class LegendController:
     def __init__(self, window, parent):
         self._window = window
         self.legend = ViewportLegend(parent)
-        #: The session's scale. LY12 replaces this with the colour standard.
+        #: The scale painted with, and the saved standard (LY12).
         self.choice = lm.APP_STANDARD
         self.standard = lm.APP_STANDARD
         self._patchesShown = False
@@ -44,6 +44,16 @@ class LegendController:
         legend.scaleToChanged.connect(self.scaleToEdited)
         legend.scaleButtonClicked.connect(self.scaleButtonClicked)
         display_unit.subscribe(self._unitChanged)
+        # DP-9103. The bar and the scale's name follow a new choice at once.
+        colour_standard.subscribe(self._standardChanged)
+
+    def _standardChanged(self, _standard=None):
+        if self.mode() is not None:
+            self.refresh()
+
+    def _followStandard(self):
+        self.choice = _scaleChoice(colour_standard.current())
+        self.standard = _scaleChoice(colour_standard.saved())
 
     def _unitChanged(self):
         """DP-8121. The deviation's figures, bar and labels say the new unit."""
@@ -146,6 +156,7 @@ class LegendController:
         """Redraw the legend from the colouring on screen."""
         self._bindClearArea()
         try:
+            self._followStandard()
             mode = self.mode()
             self._tellMode(mode)
             rows = self._rows()
@@ -353,6 +364,11 @@ class LegendController:
         for box in boxes:
             if abs(box.mm() - float(value)) > 1e-12:
                 box.showMm(abs(float(value)))
+
+
+def _scaleChoice(standard) -> 'lm.ScaleChoice':
+    return lm.ScaleChoice(standard.scale_label, standard.reverse,
+                          standard.bands)
 
 
 def _low_is_bad():

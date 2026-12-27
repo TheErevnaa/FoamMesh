@@ -102,10 +102,19 @@ class _NameDelegate(QStyledItemDelegate):
 
     def initStyleOption(self, option, index) -> None:    # noqa: N802
         super().initStyleOption(option, index)
-        option.textElideMode = Qt.TextElideMode.ElideMiddle
+        # DP-9035: "Geomet...erence" told no two options apart. The group
+        # goes first when the name does not fit, then its start.
+        option.textElideMode = Qt.TextElideMode.ElideLeft
+        suffix = ''
         if index.data(PAGE_ROLE):
-            option.text = option.text + '  · ' + QCoreApplication.translate(
+            suffix = '  · ' + QCoreApplication.translate(
                 'GmshOptionsPanel', 'page')
+        name = option.text
+        width = option.rect.width() - NAME_PADDING
+        if width > 0 and option.fontMetrics.horizontalAdvance(
+                name + suffix) > width:
+            name = name.split('.', 1)[-1]
+        option.text = name + suffix
 
 
 class _UnitLengthDelegate(LengthItemDelegate):

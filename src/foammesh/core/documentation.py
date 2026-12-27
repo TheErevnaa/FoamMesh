@@ -65,6 +65,50 @@ def manual_path(*, roots: tuple[Path, ...] | None = None) -> Path | None:
     return None
 
 
+#: DP-9360. The page of the shipped manual that is each step's chapter.
+STEP_MANUAL_PAGES = {
+    'setup.geometry': 'geometry.import_file',
+    'setup.preparation': 'prepare.use_as_is',
+    'snappy.base_grid': 'snappy.base_grid.block',
+    'snappy.domain_regions': 'snappy.regions',
+    'snappy.surface_features': 'snappy.features',
+    'snappy.castellation': 'snappy.castellation_settings',
+    'snappy.snap': 'snappy.snap',
+    'snappy.layers': 'snappy.layers_settings',
+    'snappy.qa': 'quality.checks_scope',
+    'gmsh.describe_geometry': 'gmsh.geometry.build',
+    'gmsh.geometry': 'gmsh.geometry.build',
+    'gmsh.global_sizing': 'gmsh.sizing.global',
+    'gmsh.size_fields': 'gmsh.sizing.size_fields',
+    'gmsh.periodic': 'gmsh.periodic.pairs',
+    'gmsh.curve_controls': 'gmsh.sizing.curve_controls',
+    'gmsh.volume_controls': 'gmsh.structure.volume_controls',
+    'gmsh.boundary_layers': 'gmsh.layers.boundary_layers',
+    'gmsh.compute': 'gmsh.generate.menu',
+    'gmsh.publish': 'export.formats',
+    'gmsh.qa': 'quality.checks_scope',
+    'common.reference_readiness': 'quality.outputs',
+    'common.fidelity': 'quality.outputs',
+    'common.resolution': 'quality.outputs',
+    'common.summary': 'quality.outputs',
+    'common.export': 'export.formats',
+    'gmsh.fidelity_native': 'quality.outputs',
+    'snappy.fidelity_snap': 'quality.outputs',
+}
+
+
+def manual_step_url(step_id, *, roots: tuple[Path, ...] | None = None) -> QUrl:
+    """The manual's chapter of *step_id*; a build without that page gives
+    what Help > User manual gives."""
+    index = manual_path(roots=roots)
+    slug = STEP_MANUAL_PAGES.get(str(step_id or ''))
+    if index is not None and slug:
+        page = index.parent / 'page' / f'{slug}.html'
+        if page.is_file():
+            return QUrl.fromLocalFile(str(page))
+    return manual_url(roots=roots)
+
+
 def manual_url(*, environment: dict[str, str] | None = None,
                roots: tuple[Path, ...] | None = None) -> QUrl:
     """Help > User manual: the manual shipped in ``docs/manual``.

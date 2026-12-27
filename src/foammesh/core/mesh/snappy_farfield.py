@@ -132,6 +132,12 @@ class Farfield:
     def shape(self) -> str:
         return str(self.primitive['shape'])
 
+    @property
+    def sided(self) -> bool:
+        """DP-9111. Whether its six sides are set one by one: the base grid is
+        then this box, and its six faces are the sides."""
+        return bool(self.primitive.get('sides'))
+
     def bounds(self) -> tuple[float, ...]:
         return primitive_bounds(self.primitive)
 
@@ -238,6 +244,22 @@ def refinement_entry() -> dict:
     return {'level': [0, 0], 'patchInfo': {'type': 'patch'}}
 
 
+def fluid_volume(farfield, box, volume) -> float:
+    """DP-9034. The outside space is measured in the surrounding block
+    *box*; what lies between the block and the outer domain is not meshed."""
+    primitive = farfield.primitive
+    radius = float(primitive.get('radius', 0.0))
+    if primitive['shape'] == 'box':
+        shape = math.prod(float(value) for value in primitive['span'])
+    elif primitive['shape'] == 'sphere':
+        shape = 4.0 / 3.0 * math.pi * radius ** 3
+    else:
+        shape = math.pi * radius ** 2 * float(primitive['length'])
+    block = math.prod(box[2 * axis + 1] - box[2 * axis] for axis in range(3))
+    cut = max(0.0, block - shape)
+    return max(0.0, float(volume) - cut)
+
+
 def primitive_bounds(primitive) -> tuple[float, ...]:
     """The primitive's exact extent, ``(xmin, xmax, ymin, ymax, zmin, zmax)``."""
     shape = primitive['shape']
@@ -273,7 +295,10 @@ def clearance(primitive, cell=None) -> float:
 
 
 def enclosing_bounds(base, primitive, cell=None) -> tuple[float, ...]:
-    """*base* grown to hold the farfield with :func:`clearance` around it."""
+    """*base* grown to hold the farfield with :func:`clearance` around it;
+    the farfield itself when its sides are the faces of the block."""
+    if primitive.get('sides'):
+        return primitive_bounds(primitive)
     room = clearance(primitive, cell)
     held = primitive_bounds(primitive)
     base = tuple(float(value) for value in (
@@ -649,6 +674,20 @@ def patch_names(shape) -> tuple[str, ...]:
     return (PATCH,)
 
 
+def patch_names_of(spec) -> tuple[str, ...]:
+    """The patches *spec* gives a mesh; none for no farfield. A box set side
+    by side is the base grid itself, with a patch for each side (DP-9111)."""
+    if spec is None:
+        return ()
+    if not spec.sided:
+        return patch_names(spec.shape)
+    try:
+        return tuple(farfield_spec.primitives().side_categories(
+            spec.to_values()))
+    except ValueError:                  # refused where it is written
+        return ()
+
+
 def naming_note(shape) -> str:
     """How the snappy patch names differ from Gmsh's for *shape*, or ``''``."""
     gmsh = farfield_spec.primitives().patch_names(shape)
@@ -668,6 +707,11 @@ def support_text(db, engine='snappy') -> str:
     answer = farfield_spec.support(spec, engine, farfield_spec.TESSELLATED)
     if not answer.supported:
         return answer.reason
+    if spec.sided:
+        return (f'Outer boundary: farfield box, patches '
+                f'{", ".join(patch_names_of(spec))}. The base grid is this '
+                f'box. The fluid is the space inside it and outside every '
+                f'body.')
     note = naming_note(spec.shape)
     return ' '.join(part for part in (
         f'Outer boundary: farfield {spec.shape}, patch {PATCH}.',

@@ -374,6 +374,25 @@ def _existing_solid(data, key) -> str:
     return key
 
 
+def _refuse_for_su2(session, data, key, kind) -> None:
+    """DP-9280. Refuse at OK what the SU2 run refuses later: an SU2 mesh has
+    no cell zone, so no kind of zone reaches it."""
+    from foammesh.core.engine.registry import configured_target_solver
+    from foammesh.core.geometry.zone_bodies import su2_refusal
+
+    try:
+        target = str(configured_target_solver(session.state.db) or '')
+    except Exception:       # noqa: BLE001 - no target chosen is not SU2
+        return
+    if target.lower() != 'su2':
+        return
+    name = _text(((data.data().get('geometry') or {}).get(key) or {})
+                 .get('name')) or key
+    reason, remedy = su2_refusal([name], rotating=kind in ROTATING_KINDS)
+    raise _refuse('su2_has_no_cell_zone', f'{reason}. {remedy}',
+                  geometry_id=str(key))
+
+
 def handlers():
     def read(session, command):
         from foammesh.core.facade.facade import _session_engine
@@ -412,6 +431,7 @@ def handlers():
             session.zone_roles.undone(data, key)
             before = session.zone_roles.held(data.data())
             data.setValue(f'geometry/{key}/cfdType', 'cellZone')
+        _refuse_for_su2(session, data, key, kind)            # DP-9280
         surfaces = next(row['surfaces'] for row in solids(data.data())
                         if row['geometry_id'] == key)
         if not surfaces:

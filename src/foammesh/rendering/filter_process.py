@@ -369,7 +369,7 @@ def cut_request(actor, cut_spec, cell_spec) -> dict:
 class _Builder:
     """What ``ActorInfo._clipStage``/``_sliceStage`` read off a volume."""
 
-    def __init__(self, request):
+    def __init__(self, request, data):
         from types import SimpleNamespace
 
         from foammesh.rendering.actor_info import (
@@ -381,6 +381,8 @@ class _Builder:
         self._cutMode = CutMode[request['cut_mode']]
         self._properties = SimpleNamespace(cutEnabled=request['cut_enabled'])
         self._surfaceFilter = None
+        # DP-9440: what the cut stages size their point locator by.
+        self._dataSet = data
         self._clipStageOf = ActorInfo._clipStage
         self._sliceStageOf = ActorInfo._sliceStage
         self._clipFilterOf = owner._clipFilter
@@ -470,7 +472,7 @@ class _Server:
         request = header['spec']
         combine_clip.set_options(request['combine'], request['rule'])
         try:
-            builder = _Builder(request)
+            builder = _Builder(request, data)
             source = vtkTrivialProducer()
             source.SetOutput(data)
             if request.get('actor') == 'boundary':

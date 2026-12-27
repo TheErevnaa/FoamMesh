@@ -22,6 +22,7 @@ from foammesh.core.mesh.presentation import (
     BASE_GRID_VOLUME_OPACITY, BASE_GRID_WALL_OPACITY, EMPTY, ENCLOSURE_OPACITY,
     GRID_FADE_THROTTLE_MS, VOLUME_DEPTH_BIAS, artifact_kind,
     display_mode_name, enclosing_part_ids, grid_cell_pixels, grid_line_fade,
+    mesh_line_fade,
     hides_geometry, summary_text, world_per_pixel)
 from foammesh.core.mesh.mesh_preview import estimated_cells
 from foammesh.core.case import mesh_guard
@@ -1664,6 +1665,8 @@ class MeshManager(ActorManager):
             self._applyBaseGrid(patch_ids, set(volume_of.values()))
         else:
             self._fadeEnclosures(patch_bounds, volume_of)
+            self._clearBaseGrid()
+            self._watchGridCamera()                            # DP-9284
         yield
         for key in (set(hidden) | MeshManager._hiddenByView(new=True)) & set(
                 self._actorInfos):
@@ -2072,7 +2075,10 @@ class MeshManager(ActorManager):
         8 px or more they are full, linear between. Repaints only on a
         change, so the repaint's own camera touch does not loop.
         """
-        if not self._gridWalls:
+        # DP-9284. Without a base grid the mesh's own walls are faded, so
+        # cells below a few pixels do not turn the model into one colour.
+        walls = self._gridWalls or getattr(self, '_patchIds', ())
+        if not walls:
             return False
         renderer = self._gridRenderer()
         camera = renderer.GetActiveCamera() if renderer is not None else None
@@ -2086,13 +2092,15 @@ class MeshManager(ActorManager):
                 camera.GetParallelProjection(), camera.GetParallelScale(),
                 camera.GetDistance(), camera.GetViewAngle(), height)
         changed = False
-        for actor_id in self._gridWalls:
+        fadeOf = grid_line_fade if self._gridWalls else mesh_line_fade
+        for actor_id in walls:
             actor = self._actorInfos.get(actor_id)
-            if actor is None or not actor.farWalls():
+            if (actor is None or not hasattr(actor, 'setGridLineFade')
+                    or (self._gridWalls and not actor.farWalls())):
                 continue
             pixels = (grid_cell_pixels(actor.meanFaceSize(), per_pixel)
                       if per_pixel is not None else None)
-            changed = actor.setGridLineFade(grid_line_fade(pixels)) or changed
+            changed = actor.setGridLineFade(fadeOf(pixels)) or changed
         if changed:
             self._displayControl.refreshView()
         return changed

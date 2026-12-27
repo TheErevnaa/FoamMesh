@@ -373,6 +373,12 @@ def _number(option: Option, raw) -> float:
     return value
 
 
+#: Counts and sizes of the Sizing page that have no meaning below zero.
+NEVER_NEGATIVE = frozenset((
+    'Mesh.MeshSizeFromCurvature', 'Mesh.MaxRetries', 'Mesh.MeshSizeMin',
+    'Mesh.MeshSizeMax', 'Mesh.MeshSizeFactor'))
+
+
 def parse_value(name: str, raw):
     """The value Gmsh is to be given for *name*, or :class:`OptionRefusal`."""
     option = get(name)
@@ -402,6 +408,9 @@ def parse_value(name: str, raw):
                 'alpha, each 0 to 255')
         return tuple(parts)
     value = _number(option, raw)
+    if (option.name in NEVER_NEGATIVE and value < 0):
+        # DP-9235. Gmsh took -5 and applied it over the value on the page.
+        raise OptionRefusal(f'{name} cannot be negative: {raw!r}')
     if option.kind == 'enum':
         retired = RETIRED_CHOICES.get(name, {})
         if value == int(value) and int(value) in retired:

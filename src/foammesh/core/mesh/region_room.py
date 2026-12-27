@@ -112,7 +112,7 @@ def sentence(surfaces, regions, cell: float, target: float) -> str:
         return (f'The space of region {label} is about '
                 f'{format_length(float(f"{wide:.2g}"))} wide at its widest, '
                 f'and the cells are {format_length(cell)}: {TOO_FEW}. '
-                f'On Base Grid, set Target cell size to '
+                f'On Base grid, set Target cell size to '
                 f'{format_length(size)} or less. If another space was meant, '
                 f'move the point on Regions.')
     return ''

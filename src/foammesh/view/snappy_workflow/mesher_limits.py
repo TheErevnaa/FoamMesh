@@ -59,6 +59,8 @@ RELAXED_LIMIT_FIELDS = tuple(
 #: meshing input, so changing one stales Snap onward and Proceed meshes again
 #: from Snap.
 RERUN_NOTE = 'Changing a limit re-runs the mesh from Snap'
+#: DP-9233. The relaxed limits are read while layers are added only.
+RELAXED_RERUN_NOTE = 'Changing a limit re-runs the mesh from Layers'
 
 
 class MesherLimitsGroup(FieldGroupPage):
@@ -78,7 +80,7 @@ class MesherLimitsGroup(FieldGroupPage):
         self.purpose = (
             'The looser limits snappyHexMesh falls back to when layer '
             'addition cannot meet the strict ones. An empty box keeps the '
-            'strict value. A change takes effect when Snap and Layers run '
+            'strict value. A change takes effect when Layers runs '
             'again.' if relaxed else
             'The limits snappyHexMesh holds every Snap and Layers step to; '
             'it reverts a step that would breach one. A change takes effect '
@@ -154,7 +156,8 @@ class MesherLimitsGroup(FieldGroupPage):
         if self._engine_id != 'snappy':
             self._rerunNote = None
             return
-        note = QLabel(self.tr(RERUN_NOTE), self._form)
+        note = QLabel(self.tr(
+            RELAXED_RERUN_NOTE if self.relaxed else RERUN_NOTE), self._form)
         note.setObjectName('meshQualityRerunNote')
         note.setWordWrap(True)
         note.setProperty('foammeshStatus', 'info')

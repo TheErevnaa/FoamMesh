@@ -10,7 +10,7 @@ while the Gmsh engine is active, so a snappy project never sees them.
 from __future__ import annotations
 
 from PySide6.QtWidgets import (
-    QGroupBox, QHeaderView, QLabel, QPushButton, QTableWidget,
+    QGroupBox, QLabel, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -23,7 +23,7 @@ from foammesh.view.widgets.folded_note import FoldedNote
 from foammesh.view.quality_page import QualityItems
 
 from foammesh.view.workflow_controls.checkmesh_findings import (
-    count_findings, fit_table_to_rows, fold_findings_table)
+    count_findings, fold_findings_table, keep_detail_readable)
 from .folds import add_fold, clip_header, count_fold, fold_rows
 
 
@@ -71,11 +71,7 @@ class Su2ReadinessFindings(QGroupBox):
         self._table.setTabKeyNavigation(False)
         self._table.verticalHeader().setVisible(False)
         self._table.setWordWrap(True)
-        header = self._table.horizontalHeader()
-        for column in (0, 1):
-            header.setSectionResizeMode(
-                column, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self._columns = keep_detail_readable(self._table)
         inner.addWidget(self._table)
         self._fold = fold_findings_table(
             inner, self._table, self.tr('Readiness checks and measurements'),
@@ -125,8 +121,7 @@ class Su2ReadinessFindings(QGroupBox):
                     (row.name, row.shown, row.detail)):
                 self._table.setItem(index, column,
                                     QTableWidgetItem(str(value)))
-        self._table.resizeRowsToContents()
-        fit_table_to_rows(self._table)
+        self._columns.share()
         count_findings(self._fold, self._table, len(readout.rows))
 
 
@@ -173,8 +168,8 @@ class GmshQualityItems(QualityItems):
         page._runReadiness = QPushButton(page.tr('Run SU2 readiness'))
         page._runReadiness.setObjectName('gmshQaRunSu2Readiness')
         page._runReadiness.setAccessibleDescription(
-            'Run the SU2 readiness check on the mesh Gmsh wrote. Optional: '
-            'it needs no OpenFOAM runtime.')
+            'Run the SU2 readiness check on the mesh Gmsh wrote. It needs no '
+            'OpenFOAM runtime.')
         page._runReadiness.clicked.connect(
             lambda: page._runCheck('quality.su2_readiness'))
         # Plan 44 FITG2 (DP-2594). The readiness check is the optional,
@@ -271,6 +266,17 @@ class GmshQualityItems(QualityItems):
         runner = getattr(self.page, '_runReadiness', None)
         if runner is not None:
             enable_in_place(runner, not busy)
+
+    def offer_su2_check(self, su2: bool) -> None:
+        page = self.page
+        runner = getattr(page, '_runReadiness', None)
+        if runner is not None:
+            runner.setVisible(su2)
+        if not su2:
+            for name in ('_foldSu2Findings', '_su2Findings'):
+                widget = getattr(page, name, None)
+                if widget is not None:
+                    widget.setVisible(False)
 
     def refresh(self) -> None:
         page = self.page

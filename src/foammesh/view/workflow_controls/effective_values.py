@@ -86,15 +86,21 @@ def size_effective_texts(client, field_ids) -> dict:
         values = client.field_values(tuple(_TYPED) + ('mesh.size_preset',))
         typed = {name: values.get(field) for field, name in _TYPED.items()
                  if values.get(field) not in (None, '')}
-        proposal = derive_sizes(values.get('mesh.size_preset'), bounds,
-                                typed=typed,
-                                section_body=section_body(client))
+        body = section_body(client)
+        sizes = {}
+        for field in wanted:
+            # DP-9196. What *Auto* stands for leaves the field's own stored
+            # value out: the box set back to Auto showed the value removed.
+            proposal = derive_sizes(
+                values.get('mesh.size_preset'), bounds,
+                typed={name: value for name, value in typed.items()
+                       if name != SIZE_FIELDS[field]},
+                section_body=body)
+            if proposal is None:
+                return {}
+            sizes[field] = getattr(proposal, SIZE_FIELDS[field]).value
     except Exception:                                       # noqa: BLE001
         return {}
-    if proposal is None:
-        return {}
-    sizes = {field: getattr(proposal, SIZE_FIELDS[field]).value
-             for field in wanted}
     if BASE_CELL in sizes and 'background_cell' not in typed:
         # DP-8382. The proposal knows the model alone; the grid is made round
         # it with a standoff or an Outer domain, and its Auto size with it.

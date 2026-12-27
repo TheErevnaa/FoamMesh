@@ -675,6 +675,19 @@ def mend_subdivided(gmsh, refine=None):
     return answer
 
 
+def split_about_centres(gmsh) -> None:
+    """DP-9105. The barycentric split, once the cells are optimised.
+
+    The explicit Netgen passes make the cells of a volume anew. MEASURED
+    (4.15.2, a box): 922 tetrahedra, 3,688 after the split, 1,005 after one
+    ``optimize('Netgen')``. So both routes hold the split back until those
+    passes are done, and make it here."""
+    gmsh.option.setNumber('Mesh.SubdivisionAlgorithm', BARYCENTRIC)
+    if gmsh.option.getNumber('Mesh.ElementOrder') > 1:
+        gmsh.model.mesh.setOrder(1)             # raised again after it
+    mend_subdivided(gmsh, gmsh.model.mesh.refine)
+
+
 NOT_SMOOTHED = ('Gmsh cannot move the nodes of a surface that has no CAD, as '
                 'in a mesh read from a file: {} stayed where they were')
 

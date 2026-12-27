@@ -1,17 +1,17 @@
 """Import healing and OCC options.
 
-Both healing options default off, and both defaults were chosen from measured
-failures rather than from what sounds safe:
+Both healing options default off, from measured results rather than from what
+sounds safe:
 
 * ``Geometry.OCCSewFaces`` turns a closed solid into a bare face set. Volumes
   drop from one to zero and ``generate(3)`` produces a surface mesh with no
   cells and raises nothing at all.
-* ``Geometry.OCCFixDegenerated`` strips the degenerate seam at a sphere's
-  poles, after which the surface cannot be meshed: *"Impossible to mesh
-  periodic surface 1"*.
+* ``Geometry.OCCFixDegenerated``, as every other repair, strips the lines of no
+  length at a sphere's poles, and the surface could not be meshed. The run
+  puts them back since DP-9448.
 
 Enabling either is therefore a deliberate act for a specific broken import,
-and the derivation says so on the job.
+and the derivation says so on the job for the first.
 
 Plan 31 adds the repair *pass* beside those import flags. The four above
 reconfigure the OCC importer; ``gmsh.model.occ.healShapes`` repairs what it
@@ -130,10 +130,6 @@ def derive_healing(values: dict) -> Healing:
             'face sewing is on without solid reconstruction: if the import '
             'loses its volumes the mesh will come back as a surface with no '
             'cells. Turn on "rebuild solids" as well.')
-    if fix:
-        warnings.append(
-            'degenerate-edge fixing is on: geometry with poles or apexes '
-            '(spheres, cones) may become unmeshable')
 
     def _positive(key: str, fallback: float) -> float:
         try:

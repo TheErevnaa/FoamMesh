@@ -49,7 +49,7 @@ from foammesh.core.section.section_jobs import (
     SectionJobs, SectionRequest, is_current, manifest_key)
 from foammesh.core.section.plane_state import local_basis
 from foammesh.rendering.actor_info import (
-    BoundaryActor, CutMode, GeometryActor, MeshActor)
+    BoundaryActor, CutMode, GeometryActor, MeshActor, meshLineStyleNotifier)
 from foammesh.rendering import combine_clip
 from foammesh.rendering.cut_cells import cellLayout
 from foammesh.rendering.highlight_cut import WholeCellCut
@@ -66,7 +66,7 @@ from foammesh.rendering.section_fill import (
     CAP_APPROXIMATE, CAP_CLOSED, CAP_OPEN, SectionCapActor, sectionCap)
 from foammesh.rendering.skin_keeper import SkinKeeper
 from foammesh.rendering.worker_section import (
-    WorkerSectionActor, fieldString, readSectionSurface)
+    WorkerSectionActor, fieldStrings, readSectionSurface)
 from foammesh.support.mesh import Bounds
 from foammesh.support import resource_budget
 
@@ -171,6 +171,13 @@ def _mergedBounds(method):
             merged.merge(bounds)
 
     return merged
+
+
+def misses(corners, origin, normal) -> bool:
+    """DP-9181. Whether the plane leaves every corner on one side of it."""
+    sides = [sum((c - o) * n for c, o, n in zip(corner, origin, normal))
+             for corner in corners]
+    return min(sides) > 0 or max(sides) < 0
 
 
 def _holds(bounds, point) -> bool:
@@ -496,6 +503,7 @@ class CutTool(QObject):
         panel.loadCellsRequested.connect(self.loadCellsForCut)
         panel.cancelSectionRequested.connect(self.cancelSection)
         panel.lookAlongRequested.connect(self.lookAlongPlane)
+        panel.shown.connect(self.offerForMesh)
         panel.colourChanged.connect(self.setSectionColour)
         panel.planesChanged.connect(self._mirrorGizmos)
         panel.saveSectionRequested.connect(self.saveNamedSection)
@@ -860,6 +868,7 @@ class CutTool(QObject):
         self._panel.loadVolumeRequested.connect(self._loadVolume)
         self._panel.loadCellsRequested.connect(self.loadCellsForCut)
         self._panel.cancelSectionRequested.connect(self.cancelSection)
+        self._panel.shown.connect(self.offerForMesh)
         self._panel.gizmosChanged.connect(self._syncGizmos)
         self._panel.viewNormalRequested.connect(self._useViewNormal)
         self._panel.activePlaneChanged.connect(lambda _index: self._syncGizmos())
@@ -1483,6 +1492,9 @@ class CutTool(QObject):
                                   previous=self._moving == 'outline')
                    if self._option else [])
         texts = [self.tr(notice) for notice in notices]
+        if self._planesMiss():
+            texts.insert(0, self.tr(                            # DP-9181
+                'The plane is outside the model: nothing is cut.'))
         explanation = '\n'.join(self.tr(EXPLANATIONS[notice])
                                 for notice in notices)
         if self._workerMessage and self._option:
@@ -1494,7 +1506,10 @@ class CutTool(QObject):
         # worker's section of this cut is on screen or on its way.
         # Plan 39 VI2 (F1a). A loaded volume is offered the worker's exact
         # cut as well: it is drawn over the volume, which stays the body.
-        cellsOffered = ((offered or (bool(self._option) and hasVolume))
+        # DP-9055: a small boundary picture has no preview kind, and is a
+        # boundary with no cells all the same.
+        cellsOffered = ((offered or (bool(self._option)
+                                     and (hasVolume or self._boundaryShown())))
                         and self._workerState != WORKER_CURRENT
                         and not running)
         _case, why = self._workerTarget()
@@ -1522,6 +1537,27 @@ class CutTool(QObject):
             if setBusy is not None:
                 setBusy(bool(self._option) and (
                     running or self._volumeCutting()))
+
+    def _planesMiss(self) -> bool:
+        """Whether no plane of the cut meets what is on screen."""
+        if not self._option:
+            return False
+        try:
+            bounds = _mergedBounds('getBounds')
+            if bounds is None:
+                return False
+            x0, x1, y0, y1, z0, z1 = bounds.toTuple()
+            corners = [(x, y, z) for x in (x0, x1) for y in (y0, y1)
+                       for z in (z0, z1)]
+            return all(misses(corners, plane.GetOrigin(), plane.GetNormal())
+                       for plane in self._option[1])
+        except Exception:                                    # noqa: BLE001
+            return False
+
+    def _boundaryShown(self) -> bool:
+        manager = getattr(app.window, 'meshManager', None)
+        return manager is not None and any(
+            isinstance(info, BoundaryActor) for info in self._shown(manager))
 
     def _totalCells(self) -> int:
         manager = getattr(app.window, 'meshManager', None)
@@ -1839,6 +1875,22 @@ class CutTool(QObject):
             targets.append((prop, mapper, mapper.GetInput()))
         return targets
 
+    def offerForMesh(self):
+        """DP-9179, DP-9244. List the colours and the stages the mesh on
+        screen has: before the first cut both panels offered the other
+        mesher's."""
+        manager = getattr(app.window, 'meshManager', None)
+        native = self._isNative()
+        measured = native or bool(
+            getattr(manager, 'hasGmshQuality', None)
+            and manager.hasGmshQuality())
+        for panel in [self._panel, *self._mirrors]:
+            try:
+                panel.setCompareGmsh(native)
+                panel.offerGmshColours(measured)
+            except (AttributeError, RuntimeError):
+                pass
+
     def _recolour(self):
         """Colour the cut on screen by the choice, or say why not.
 
@@ -1919,7 +1971,7 @@ class CutTool(QObject):
                 if item.key == section_colour.CELL_ZONE and field is not None:
                     names = field.names
                 elif item.key == section_colour.CELL_ZONE and targets:
-                    names = fieldString(targets[0][2], 'cellZoneNames')
+                    names = fieldStrings(targets[0][2], 'cellZoneNames')
                 if gmshField and field is not None:
                     from foammesh.rendering import section_colour_map
                     mapped = section_colour_map.gmshMapping(
@@ -2009,6 +2061,9 @@ class CutTool(QObject):
         if error:
             return (False, error), None
         if not present:
+            regions = self._regionField(key, revision)
+            if regions is not None:                             # DP-9259
+                return (True, ''), regions
             return (False, case_fields.absent_reason(key)), None
         for info in self._volumeActors():
             data = info.dataSet()
@@ -2028,6 +2083,25 @@ class CutTool(QObject):
                 return (False, field.reason), None
             return (True, ''), field
         return (True, ''), None
+
+    def _regionField(self, key, revision):
+        """The regions the loaded volume names, as the cell zones of a mesh
+        that has none; else ``None``."""
+        if key != section_colour.CELL_ZONE:
+            return None
+        for info in self._volumeActors():
+            data = info.dataSet()
+            values = (data.GetCellData().GetArray('foammeshRegion')
+                      if data is not None else None)
+            said = (data.GetFieldData().GetAbstractArray('foammeshRegionNames')
+                    if values is not None else None)
+            if said is not None:
+                return case_fields.CaseCellField(
+                    key, case_fields.READ, revision,
+                    values=vtk_to_numpy(values).astype(np.int32),
+                    names=tuple(said.GetValue(i) for i in
+                                range(said.GetNumberOfValues())))
+        return None
 
     #: Seconds an answer about the case's files is trusted before it is asked
     #: again (off the GUI thread).
@@ -2540,10 +2614,12 @@ class CutTool(QObject):
                 plane['enabled'] = index == solo
             active = solo
         prefer, self._prefer = self._prefer, None
+        arrays = tuple(self._workerArrays())
         return SectionRequest(
+            region_seeds=self._regionSeeds(case, arrays),
             case_dir=case, case_id=case, generation=self._generation,
             mode=mode.value, planes=tuple(asked),
-            active=active, arrays=tuple(self._workerArrays()),
+            active=active, arrays=arrays,
             combine=self._panel.combine().value if mode.clips else None,
             cell_rule=self._panel.cellRule().value if mode in (
                 SectionMode.CLIP_WHOLE_CELLS, SectionMode.CUT_CELLS)
@@ -2554,6 +2630,19 @@ class CutTool(QObject):
         """The source arrays the worker is asked for (UF9 colours)."""
         item = section_colour.choice(self._colourKey)
         return (item.worker,) if item.worker else ()
+
+    @staticmethod
+    def _regionSeeds(case, arrays) -> tuple:
+        """DP-9259. The region points, when the cut is coloured by region."""
+        if 'cell_zone' not in arrays:
+            return ()
+        try:
+            from foammesh.view.main_window.mesh_manager import MeshManager
+
+            return tuple((str(name), tuple(float(v) for v in point))
+                         for name, point in MeshManager._seedsOnTheMesh(case))
+        except Exception:                                    # noqa: BLE001
+            return ()
 
     def loadCellsForCut(self):
         """*Load cells for the cut*: the worker cuts the cells the planes
@@ -2684,8 +2773,14 @@ class CutTool(QObject):
     def _workerSectionActor(self):
         if self._workerActor is None:
             self._workerActor = WorkerSectionActor()
+            meshLineStyleNotifier().changed.connect(self._meshLinesChanged)
         self._keepInView(self._workerActor.actor())
         return self._workerActor
+
+    def _meshLinesChanged(self):
+        if self._workerActor is not None:
+            self._workerActor.applyLineStyle()
+            self._view.refresh()
 
     def _dropWorkerSection(self):
         actor = self._workerActor
@@ -2863,7 +2958,7 @@ class CutTool(QObject):
         if item.key != section_colour.NONE:
             for _section, data in drawn:
                 values.append(cellArray(data, item.array))
-                names = names or fieldString(data, 'cellZoneNames')
+                names = names or fieldStrings(data, 'cellZoneNames')
         missing = [section.label for (section, _d), array
                    in zip(drawn, values) if array is None]
         mapped = {'kind': 'none'}
@@ -2894,6 +2989,9 @@ class CutTool(QObject):
                     self._compareView.spacing())))
         self._compareMapping = mapped
         self._comparePanels(lines, legend, shown=bool(drawn))
+        fit = getattr(self._view, 'fitCameraFromUser', None)
+        if len(drawn) > 1 and callable(fit):
+            fit()                       # DP-9182. Every stage is in view.
         refresh = getattr(self._view, 'refresh', None)
         if callable(refresh):
             refresh()

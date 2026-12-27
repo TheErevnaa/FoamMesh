@@ -38,20 +38,23 @@ def _token(name: str, fallback: str) -> str:
     return fallback
 
 
-def label_text(shape: str, engine: str = 'snappy') -> str:
+def label_text(shape: str, engine: str = 'snappy', names=()) -> str:
     """What the label says: the role, the shape and the patch it becomes.
 
     The patch names are the engine's: snappy publishes one ``far_field``
     patch on every shape, Gmsh names the primitive's faces (the Geometry
     page draws the farfield for whichever engine the case has chosen).
     With ``engine=''`` (the Geometry page, before the fork) it names the
-    shape only: patch names belong to an engine.
+    shape only: patch names belong to an engine. *names* are those given to
+    the sides of a box (DP-9111), the same on both.
     """
     from foammesh.core.mesh.farfield_spec import GMSH, ROLE_TITLE, primitives
     from foammesh.core.mesh.snappy_farfield import PATCH
 
     if not str(engine or '').strip():
         return f'{ROLE_TITLE} · {shape}'
+    if names:
+        return f'{ROLE_TITLE} · {shape} · patches {", ".join(names)}'
     if str(engine or '').strip().lower() == GMSH:
         names = tuple(primitives().patch_names(shape))
         if len(names) == 1:
@@ -136,7 +139,9 @@ def farfieldLabelActor(primitive, engine: str = 'snappy'):
     from foammesh.view.theming.vtk_theme import rgb
 
     actor = vtkTextActor()
-    actor.SetInput(label_text(primitive['shape'], engine))
+    actor.SetInput(label_text(
+        primitive['shape'], engine,
+        [row['name'] for row in (primitive.get('sides') or {}).values()]))
     anchor = actor.GetPositionCoordinate()
     anchor.SetCoordinateSystemToWorld()
     anchor.SetValue(*label_anchor(primitive))

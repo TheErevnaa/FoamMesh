@@ -204,6 +204,23 @@ def facePresetAt(position) -> str | None:
     return ('+' if values[axis] > 0 else '-') + 'xyz'[axis]
 
 
+def faceSeenAlong(near, far, half) -> str | None:
+    """DP-9041. The preset of the first face of the cube (centred on the
+    origin, ``half`` to each side) that the line from *near* to *far* meets."""
+    enter, leave, face = float('-inf'), float('inf'), None
+    for axis, name in enumerate('xyz'):
+        start, step = near[axis], far[axis] - near[axis]
+        if abs(step) < 1e-12:
+            if abs(start) > half:
+                return None
+            continue
+        first, second = sorted(((-half - start) / step, (half - start) / step))
+        if first > enter:
+            enter, face = first, ('-' if step > 0 else '+') + name
+        leave = min(leave, second)
+    return face if enter <= leave else None
+
+
 def cornerSize(width: int, height: int, device_pixel_ratio: float = 1.0) -> int:
     """Device pixels on a side of the orientation triad for a view this size.
 
@@ -3768,12 +3785,14 @@ class RenderingWidget(QWidget):
         self._userBackground['bottom'] = (r, g, b)
         self._renderer.SetBackground(r, g, b)
         self._renderer.TexturedBackgroundOff()
+        self._seenOnBackground()
         _backgroundChanged()
 
     def setBackground2(self, r, g, b):
         self._userBackground['top'] = (r, g, b)
         self._renderer.SetBackground2(r, g, b)
         self._renderer.TexturedBackgroundOff()
+        self._seenOnBackground()
         _backgroundChanged()
 
     def _keepUserBackground(self):
@@ -3812,8 +3831,31 @@ class RenderingWidget(QWidget):
                             cube_axes=self._cubeAxesActor,
                             origin_axes=self._originAxesActor,
                             logo=self._logoRepresentation)
+        self._seenOnBackground()
         self.refresh()
         _backgroundChanged()
+
+    def _seenOnBackground(self):
+        """DP-9199. A pale picked background takes dark mesh lines and a
+        darker view cube; the theme's light ones vanish on it."""
+        ends = [self._userBackground[key] for key in ('bottom', 'top')
+                if key in self._userBackground]
+        pale = bool(ends) and all(
+            0.2126 * r + 0.7152 * g + 0.0722 * b > 0.7 for r, g, b in ends)
+        try:
+            from foammesh.rendering.actor_info import setPaleBackground
+        except ImportError:
+            return
+        setPaleBackground(pale)
+        cube = self._cornerCube
+        if cube is None:
+            return
+        if pale:
+            cube.GetCubeProperty().SetColor(0.78, 0.80, 0.83)
+            cube.GetCubeProperty().SetEdgeColor(0.2, 0.22, 0.25)
+            cube.GetTextEdgesProperty().SetColor(0.2, 0.22, 0.25)
+        elif self._themeTokens is not None:
+            apply_triad_theme(cube, self._originAxesActor, self._themeTokens)
 
     def applyTheme(self, tokens):
         """Apply semantic viewport tokens supplied by the runtime theme manager."""
@@ -3828,6 +3870,7 @@ class RenderingWidget(QWidget):
         for bar in getattr(self, '_legends', {}).values():   # DP-8679
             apply_scalar_bar_theme(bar, tokens)
         self._keepUserBackground()
+        self._seenOnBackground()
         self.refresh()
 
     def _themeChanged(self, _name):
@@ -4155,11 +4198,11 @@ class RenderingWidget(QWidget):
             cube.GetCubeProperty().SetOpacity(0.55)
             cube.GetTextEdgesProperty().SetColor(0.3, 0.3, 0.34)
             cube.GetTextEdgesProperty().SetLineWidth(1)
-            # 52 px is too small to read a face's name; the cube is a flat
-            # fill with a stroke (MF15), the faces still pick as presets.
+            # DP-9041. A pale fill with a stroke (MF15), and each face's
+            # name in the colour of its axis, so the faces are told apart.
             cube.SetTextEdgesVisibility(False)
             cube.SetCubeVisibility(True)
-            cube.SetFaceTextVisibility(False)
+            cube.SetFaceTextVisibility(True)
             cube.GetCubeProperty().EdgeVisibilityOn()
             cube.GetCubeProperty().SetLineWidth(max(self.devicePixelRatioF(), 1.0))
             for face, colour in (('X', (0.85, 0.3, 0.3)), ('Y', (0.3, 0.7, 0.35)),
@@ -4167,7 +4210,7 @@ class RenderingWidget(QWidget):
                 for sign in ('Plus', 'Minus'):
                     prop = getattr(cube, f'Get{face}{sign}FaceProperty')()
                     prop.SetColor(*colour)
-                    prop.SetOpacity(TRIAD_FACE_OPACITY)
+                    prop.SetOpacity(1.0)
             cube.GetCubeProperty().SetOpacity(TRIAD_FACE_OPACITY)
             cube.SetScale(CORNER_CUBE_SCALE)
             assembly = vtkPropAssembly()
@@ -4260,10 +4303,17 @@ class RenderingWidget(QWidget):
         if (x < viewport[0] * window[0] or x > viewport[2] * window[0]
                 or y < viewport[1] * window[1] or y > viewport[3] * window[1]):
             return None
-        picker = vtkPropPicker()
-        if not pick_prop(picker, float(x), float(y), renderer):
-            return None
-        return facePresetAt(picker.GetPickPosition())
+        # DP-9041. The faces are see-through, so a hardware pick answered
+        # with a face behind: the face seen is the first the eye's ray meets.
+        ends = []
+        for depth in (0.0, 1.0):
+            renderer.SetDisplayPoint(float(x), float(y), depth)
+            renderer.DisplayToWorld()
+            point = renderer.GetWorldPoint()
+            if not point[3]:
+                return None
+            ends.append([value / point[3] for value in point[:3]])
+        return faceSeenAlong(ends[0], ends[1], 0.5 * CORNER_CUBE_SCALE)
 
     def cornerFaceDisplayPoint(self, preset: str):
         """Display point (render-window pixels) of a cube face's centre."""

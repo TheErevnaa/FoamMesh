@@ -16,7 +16,8 @@ after it. An entity whose fingerprint is unchanged keeps its identity and
 name; one that moved to another tag with the same fingerprint follows it; one
 with none is gone, and its name with it. A new entity takes its name from
 the physical group the build made over it (``front``/``back``/``sides``,
-``fluid``), else the generated ``face_<tag>``. Nothing is ever named by a tag
+``fluid``), else the generated ``face_<tag>`` (``fillet1``,
+``chamfer1`` for a face a fillet or a chamfer made, DP-9268). Nothing is ever named by a tag
 the model reused.
 
 A fillet, a chamfer, a defeature and a Boolean leave most faces of a body
@@ -187,6 +188,26 @@ class BuildFollowStage:
             successors[3][old] = volumes
         return merged
 
+    def _name_after_the_step(self, snapshot, new, kinds) -> None:
+        """DP-9268. A face a fillet or a chamfer made is called after it,
+        ``fillet1``: ``face_3`` beside the body's ``face3`` did not say which
+        face was made. The faces that were there keep their names."""
+        kinds = [str(kind) for kind in kinds]
+        if len(kinds) != 1 or kinds[0] not in ('fillet', 'chamfer'):
+            return
+        used = ({str(name) for name in snapshot['surfaces'].values()}
+                | {str(name) for name in self.build_group_names.values()}
+                | set(self.build_replaced_names)
+                | set(self.build_surface_names.values()))
+        number = 0
+        for dim, tag in sorted(new):
+            if dim != 2 or self._own_surface_name(tag):
+                continue
+            number += 1
+            while f'{kinds[0]}{number}' in used:
+                number += 1
+            self.build_surface_names[tag] = f'{kinds[0]}{number}'
+
     def _name_what_is_new(self, snapshot, new) -> None:
         """DP-8324. OpenCASCADE gives a new face the number of an old one:
         a face named by its number must not take that one's name over."""
@@ -302,6 +323,7 @@ class BuildFollowStage:
             self._follow_groups(snapshot, successors)
         self.take_build_groups()
         if snapshot.get('faces'):
+            self._name_after_the_step(snapshot, new, kinds)
             self._name_what_is_new(snapshot, new)
         record = {'replaced': list(self.build_replaced_names),
                   'newSurfaces': sum(1 for d, _t in new if d == 2),
@@ -642,6 +664,13 @@ class BuildFollowStage:
         if getattr(self, 'geometry_built', False):
             categories = {**(self.job.get('builtCategories') or {}),
                           **categories}
+        # DP-9111. No layer grows on the outer domain, whatever a side of it
+        # is called or is.
+        from farfield_primitives import FAR_FIELD, side_categories
+        farfield = (getattr(self, 'intent', None) or {}).get('farfield') or {}
+        if farfield.get('enabled') and farfield.get('eachSide'):
+            categories.update(dict.fromkeys(
+                side_categories(farfield), FAR_FIELD))
         return [(name, categories.get(name, '')) for name in names]
 
     #: The build presets that leave a mesh one cell thick (DP-5717).

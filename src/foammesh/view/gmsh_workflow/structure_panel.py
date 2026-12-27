@@ -976,17 +976,24 @@ class StructurePanel(StoredListEdit, QWidget):
             return '\n'.join(lines)
         if what in ('qualify', 'structured'):
             good = result.get('qualifies', [])
-            lines = [self.tr('%1 can be structured (green): %2.')
-                     .replace('%1', str(len(good)))
-                     .replace('%2', ', '.join(str(t) for t in good) or '-')]
+            # DP-9152. Name what each number is.
+            tags = ', '.join(str(t) for t in good)
+            if int(result.get('dim', 3)) == 2:
+                named = self.tr('surface') if len(good) == 1 \
+                    else self.tr('surfaces')
+            else:
+                named = self.tr('volume') if len(good) == 1 \
+                    else self.tr('volumes')
+            lines = [self.tr('Can be structured (green): %1.').replace(
+                '%1', f'{named} {tags}' if good else self.tr('none'))]
             for item in result.get('rejected', []):
                 lines.append(self.tr('Not structured (red) %1: %2')
                              .replace('%1', str(item['tag']))
                              .replace('%2', item['reason']))
             if what == 'structured':
                 lines.append(self.tr(
-                    'Transfinite constraints set on the green ones; mesh to '
-                    'see the hexahedra.') if result.get('applied')
+                    'One Automatic row for them is in the table; mesh to see '
+                    'the hexahedra.') if result.get('applied')
                     else self.tr('Nothing could be structured.'))
             return '\n'.join(lines)
         if what == 'hex':

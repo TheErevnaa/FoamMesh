@@ -42,6 +42,22 @@ def periodic_step_needed(document) -> bool:
                for row in rows(document.get('surfaceRelations')))
 
 
+def geometry_pairs(document) -> list:
+    """DP-9336. The periodic pairs of the Geometry page: ``(key, row)``."""
+    node = (document or {}).get('interfacePairs') or {}
+    items = node.items() if isinstance(node, dict) else enumerate(node)
+    return [(key, row) for key, row in items if isinstance(row, dict)
+            and str(getattr(row.get('coupling'), 'value', row.get('coupling'))
+                    or '') == 'cyclic']
+
+
+def geometry_pair_names(document) -> list[str]:
+    """The names of those the run uses (one switched off is not)."""
+    return [str(row.get('name') or 'pair')
+            for _key, row in geometry_pairs(document)
+            if row.get('enabled', True)]
+
+
 class GmshPeriodicPage(GmshTaskPage):
     """Periodic pairs, published as matched OpenFOAM cyclic patches."""
 
@@ -78,18 +94,13 @@ class GmshPeriodicPage(GmshTaskPage):
             document = self._client.configuration()
         except Exception:                                    # noqa: BLE001
             return []
-        node = document.get('interfacePairs') or {}
         labels = {}
         for relation in (document.get('surfaceRelations') or {}).values():
             if isinstance(relation, dict):
                 labels[str(relation.get('legacySource') or '')] = (
                     relation.get('ownerLabel'), relation.get('neighbourLabel'))
-        items = node.items() if isinstance(node, dict) else enumerate(node)
         lines = []
-        for key, row in items:
-            if not isinstance(row, dict) or str(
-                    row.get('coupling') or '') != 'cyclic':
-                continue
+        for key, row in geometry_pairs(document):
             state = '' if row.get('enabled', True) else ' (off)'
             owner, neighbour = labels.get(f'interfacePairs/{key}',
                                           (None, None))
@@ -149,6 +160,7 @@ class GmshPeriodicPage(GmshTaskPage):
         self.panelEmpty = attach_empty_state(
             self.panel.table, self.tr('No periodic pairs yet.'),
             'gmshPeriodicEmpty', cap_rows=8)
+        self._showGeometryPairs()
 
         # Plan 41 GN11 (M-33). The source -> target arrow of the selected pair.
         self.arrow = PeriodicArrowView(self)
@@ -210,6 +222,17 @@ class GmshPeriodicPage(GmshTaskPage):
             + '\n'.join(lines) if lines else
             self.tr('Pairs defined on Geometry: none. Cyclic pairs are '
                     'added there and used here as they are.'))
+        empty = getattr(self, 'panelEmpty', None)
+        if empty is not None:
+            # DP-9336. "No periodic pairs yet" stood below the pair's name.
+            try:
+                names = geometry_pair_names(self._client.configuration())
+            except Exception:                                # noqa: BLE001
+                names = []
+            empty.setText(
+                self.tr('Set on Geometry: %s. No pair added here.')
+                % ', '.join(names) if names
+                else self.tr('No periodic pairs yet.'))
 
     def refresh(self) -> None:
         super().refresh()

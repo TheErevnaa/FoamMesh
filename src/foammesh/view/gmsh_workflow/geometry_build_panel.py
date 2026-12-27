@@ -50,6 +50,7 @@ from foammesh.core.gmsh import session_entities as entities
 from foammesh.support.weak_slot import weak_slot
 from foammesh.view.case_change import AsBuilt
 from foammesh.view.combo_items import set_item_enabled
+from foammesh.view.gmsh_workflow.entity_panel import SOLIDS
 from foammesh.view.gmsh_workflow.prepare_first import when_prepared
 from foammesh.view.workflow_controls.length_box import (
     LengthExpressionEdit, LengthListEdit, format_model_units,
@@ -837,7 +838,13 @@ class GmshGeometryBuildPanel(QWidget):
             return
         self._target = field
         self._pickBodies()
-        if not self._entityPanel.pickFor(field.filterName()):
+        kind = field.filterName()
+        if (kind is None and gb.operation(self.operationId()).kind == 'boolean'
+                and not (self.operationId() == 'fragment'
+                         and field.spec.name == 'tools')):
+            # DP-9269: surfaces stay pickable as the tools that cut a solid
+            kind = SOLIDS
+        if not self._entityPanel.pickFor(kind):
             self._target = None
             self._say(self._entityPanel.status())
             return

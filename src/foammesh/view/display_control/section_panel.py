@@ -26,10 +26,11 @@ from __future__ import annotations
 import math
 from enum import Enum, auto
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout,
-    QLabel, QLineEdit, QPushButton, QSizePolicy, QSlider, QTabWidget,
+    QLabel, QLineEdit, QPushButton, QScrollArea, QSizePolicy, QSlider,
+    QTabWidget,
     QVBoxLayout, QWidget)
 
 from foammesh.view.case_change import AsBuilt
@@ -293,11 +294,39 @@ def _compactButton(text, tooltip):
     return button
 
 
+class _WholeScroll(QScrollArea):
+    """A scroll area that asks for the whole of what it holds, and scrolls
+    only when it is given less."""
+
+    def __init__(self, widget):
+        super().__init__()
+        self.setObjectName('sectionTabsScroll')
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWidget(widget)
+
+    def sizeHint(self):
+        return self.widget().sizeHint()
+
+    def minimumSizeHint(self):
+        return QSize(self.widget().minimumSizeHint().width(), 80)
+
+    def eventFilter(self, watched, event):
+        # The tabs grew or shrank: the panel is as tall as they now ask.
+        if event.type() == QEvent.Type.LayoutRequest:
+            self.updateGeometry()
+        return super().eventFilter(watched, event)
+
+
 class SectionPanel(QWidget):
     """Editing surface for a list of :class:`SectionPlaneState`."""
 
     #: The section changed and should be re-applied to the scene.
     sectionChanged = Signal()
+    #: The panel came on screen: what it offers is asked again.
+    shown = Signal()
     #: DP-8739. The Position slider is being pulled, and was let go.
     positionPulled = Signal()
     positionReleased = Signal()
@@ -412,7 +441,10 @@ class SectionPanel(QWidget):
         self._sectionTab = sectionTab
         self._tabs.addTab(cutTab, self.tr('Cut plane'))
         self._tabs.addTab(sectionTab, self.tr('Section'))
-        layout.addWidget(self._tabs, 1)
+        # DP-9040. The tabs are what scrolls: Live, Clear and Apply stay in
+        # sight under them in a low window.
+        self._tabsScroll = _WholeScroll(self._tabs)
+        layout.addWidget(self._tabsScroll, 1)
         layout.addWidget(self._buildFooter())
 
         self._connectSignalsSlots()
@@ -1113,8 +1145,8 @@ class SectionPanel(QWidget):
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(GAP_TIGHT)
 
-        self._originFields = [_field() for _ in range(3)]
-        self._normalFields = [_field() for _ in range(3)]
+        self._originFields = [_field(96) for _ in range(3)]
+        self._normalFields = [_field(96) for _ in range(3)]
         for axis, edit in zip('XYZ', self._originFields):
             edit.setAccessibleName(self.tr('Point on plane {0}').format(axis))
         for axis, edit in zip('XYZ', self._normalFields):
@@ -1126,7 +1158,9 @@ class SectionPanel(QWidget):
             originRow.addWidget(edit)
         self._pointUnit = QLabel()
         originRow.addWidget(self._pointUnit)
-        grid.addWidget(self._row(self.tr('Point'), originRow))
+        # DP-9178. Over the boxes, as Normal is: a coordinate was cut too.
+        grid.addWidget(self._row(None, QLabel(self.tr('Point'))))
+        grid.addWidget(self._row(None, originRow, stretch=False))
 
         # VI10 (F2d). A relative move: type how far, press Enter, the plane
         # goes there and the box clears.
@@ -1150,7 +1184,10 @@ class SectionPanel(QWidget):
         normalRow.setContentsMargins(0, 0, 0, 0)
         for edit in self._normalFields:
             normalRow.addWidget(edit)
-        grid.addWidget(self._row(self.tr('Normal'), normalRow))
+        # DP-9178. The caption over the boxes: beside them the sign of a
+        # normal or of an equation's term was cut off.
+        grid.addWidget(self._row(None, QLabel(self.tr('Normal'))))
+        grid.addWidget(self._row(None, normalRow, stretch=False))
 
         self._tiltField = _field(56)
         self._tiltField.setText(_NO_TURN)
@@ -1202,9 +1239,10 @@ class SectionPanel(QWidget):
 
         # Plan 42 SG12 (was the Gmsh Clip tab). The same plane as an equation
         # a x + b y + c z + d = 0; the side a x + b y + c z + d >= 0 stays.
-        equationRow = QHBoxLayout()
-        equationRow.setContentsMargins(0, 0, 0, 0)
-        self._equationFields = [_field(64) for _ in range(4)]
+        equationRows = [QHBoxLayout(), QHBoxLayout()]
+        for row in equationRows:
+            row.setContentsMargins(0, 0, 0, 0)
+        self._equationFields = [_field(120) for _ in range(4)]
         for letter, edit in zip('abcd', self._equationFields):
             edit.setObjectName('sectionEquation' + letter.upper())
             edit.setAccessibleName(self.tr('Plane equation {0}').format(letter))
@@ -1213,8 +1251,10 @@ class SectionPanel(QWidget):
                 'The plane equation a x + b y + c z + d = 0. The side where '
                 'a x + b y + c z + d is not negative stays. d is in the '
                 'unit beside the point.'))
-            equationRow.addWidget(edit)
-        grid.addWidget(self._row(self.tr('Equation'), equationRow))
+            equationRows['abcd'.index(letter) // 2].addWidget(edit)
+        grid.addWidget(self._row(None, QLabel(self.tr('Equation'))))
+        for row in equationRows:
+            grid.addWidget(self._row(None, row, stretch=False))
 
         self._referenceLabel = QLabel()
         self._referenceLabel.setObjectName('sectionReference')
@@ -1333,20 +1373,30 @@ class SectionPanel(QWidget):
             self._colourBox.setCurrentIndex(index)
             self._colourBox.blockSignals(False)
 
+    def offerGmshColours(self, offer: bool):
+        """List the Gmsh measures, or not (Plan 42 SG6)."""
+        view = self._colourBox.view()
+        for index in range(self._colourBox.count()):
+            try:
+                view.setRowHidden(index, bool(
+                    not offer and section_colour.choice(
+                        self._colourBox.itemData(index)).gmsh))
+            except (AttributeError, KeyError):
+                pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.shown.emit()
+
     def setColourChoices(self, states: dict, offerGmsh: bool = True):
         """*states*: {key: (allowed, reason)}; a refused choice is disabled
         with its reason as the tooltip. Plan 42 SG6: with *offerGmsh*
         ``False`` (the mesh on screen carries no Gmsh measures) the Gmsh
         choices are not listed at all."""
-        view = self._colourBox.view()
+        self.offerGmshColours(offerGmsh)
         for index in range(self._colourBox.count()):
             key = self._colourBox.itemData(index)
             allowed, reason = states.get(key, (True, ''))
-            try:
-                view.setRowHidden(index, bool(
-                    not offerGmsh and section_colour.choice(key).gmsh))
-            except (AttributeError, KeyError):
-                pass
             set_item_enabled(self._colourBox, index, bool(allowed))
             self._colourBox.setItemData(index, reason or None,
                                         Qt.ItemDataRole.ToolTipRole)
@@ -2534,11 +2584,14 @@ class SectionPanel(QWidget):
             for axis in range(3):
                 self._originFields[axis].setText(
                     to_display(plane.origin[axis], scale, noise))
+                self._originFields[axis].setCursorPosition(0)
                 self._normalFields[axis].setText(
                     self._normalText(plane.normal[axis]))
+                self._normalFields[axis].setCursorPosition(0)
             for edit, text in zip(self._equationFields, self._equationTexts(
                     to_equation(plane.origin, plane.normalised()))):
                 edit.setText(text)
+                edit.setCursorPosition(0)
             self._pointUnit.setText(suffix)
             self._deltaUnit.setText(suffix)
             reference = ', '.join(to_display(value, scale, noise)

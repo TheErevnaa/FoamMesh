@@ -2011,7 +2011,8 @@ def publish(msh_path: str | Path, destination: str | Path, *,
         topology = agglomerated_topology(mesh, protected_keys=(
             internal_face_keys(mesh, document, roles.internal)
             if roles.internal else ()))
-        zones = (internal_face_zones(mesh, document, roles.internal, topology)
+        zones = (internal_face_zones(mesh, document, roles.internal, topology,
+                                     roles.internal_names)
                  if roles.internal else [])
         couplings = non_conformal_couplings(
             mesh, roles.non_conformal, topology)
@@ -2028,7 +2029,14 @@ def publish(msh_path: str | Path, destination: str | Path, *,
         written = FoamPolyMeshWriter().write(
             destination, mesh, topology=topology)
     except PolyMeshWriteError as error:
-        raise PublishError(str(error)) from error
+        message = str(error)
+        if extrusion is not None and 'cells are flat' in message \
+                and extrusion.mode == 'planar':
+            # DP-9217. A section's cells take their depth from one setting.
+            message += (f'. A flat section is one cell deep, by the Thickness '
+                        f'on Generate ({extrusion.thickness:g} m here): set it '
+                        'near the size of the section.')
+        raise PublishError(message) from error
     renamed = _names_written_otherwise(mesh)
     export = written.to_dict()
     if zones:

@@ -158,7 +158,9 @@ class GmshRunReadout:
         if str(run.get('status') or '') not in ('succeeded', ''):
             error = str(run.get('error') or '').strip()
             if error:
-                found.append('the run failed: ' + error)
+                # DP-9272. A run the person stopped did not fail.
+                found.append(error if run.get('status') == 'cancelled'
+                             else 'the run failed: ' + error)
         publication = run.get('publication')
         if isinstance(publication, dict):
             # DP-7366. A run published before keeps that record; why its

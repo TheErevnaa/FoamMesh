@@ -19,12 +19,13 @@ from __future__ import annotations
 import re
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFrame, QHeaderView, QLabel, QScrollArea,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from foammesh.core import documentation
 from foammesh.view.menu.help.step_help_texts import task_help
 
 #: DP-6631. One width for every step's help, whatever its length: short
@@ -126,6 +127,19 @@ class StepHelpDialog(QDialog):
                 Qt.TextInteractionFlag.TextSelectableByMouse)
             label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             layout.addWidget(label)
+        # DP-9360. The step's chapter of the manual, under its How to.
+        self._manual = QPushButton(self.tr('Open manual'), self)
+        self._manual.setObjectName('taskHelpOpenManual')
+        self._manual.setFlat(True)
+        self._manual.setAutoDefault(False)
+        self._manual.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._manual.setAccessibleDescription(self.tr(
+            'Open this step in the FoamMesh user manual.'))
+        self._manual.clicked.connect(lambda _checked=False: self.openManual())
+        layout.insertWidget(layout.indexOf(self._requires), self._manual,
+                            0, Qt.AlignmentFlag.AlignLeft)
+        self._manual.setVisible(
+            self._taskId in documentation.STEP_MANUAL_PAGES)
         self._purpose.setVisible(True)
         self._howToTitle.setVisible(bool(steps))
         self._howTo.setVisible(bool(steps))
@@ -147,6 +161,11 @@ class StepHelpDialog(QDialog):
         self.resize(STEP_HELP_WIDTH,
                     max(layout.totalHeightForWidth(STEP_HELP_WIDTH),
                         layout.totalMinimumSize().height()))
+
+    def openManual(self) -> bool:
+        """Open the manual at this step's chapter (DP-9360)."""
+        return QDesktopServices.openUrl(
+            documentation.manual_step_url(self._taskId))
 
     def labels(self) -> tuple:
         """The labels that carry the words, in reading order."""

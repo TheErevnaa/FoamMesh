@@ -38,8 +38,34 @@ from foammesh.support.utils import replace_retrying
 #: and nothing about why or what to change.
 NOT_GROWN_REMEDY = (
     'A first layer much thinner than the wall cells is the usual cause: '
-    'thicken the first layer or use relative sizes, refine the wall so its '
-    'cells come closer to the layer, or ask for fewer layers.')
+    'thicken the first layer, refine the wall so its cells come closer to '
+    'the layer, or ask for fewer layers.')
+
+#: DP-9306, DP-9393. The causes the layers log names itself.
+QUALITY_REMEDY = (
+    'The mesh quality limits removed the layers: loosen them under Relaxed '
+    'mesher limits on Layers, or ask for thinner or fewer layers.')
+MEDIAL_REMEDY = (
+    'The mesher held the layers back because they are thick for the width of '
+    'the space: lower Min medial axis angle on Layers, or ask for thinner or '
+    'fewer layers.')
+
+#: The layer iterations begin where the mesh mover is chosen.
+_MOVER = 'externalDisplacementMeshMover'
+_BAD_FACES = re.compile(r'^\s*faces with [^:\n]*:\s*[1-9]\d*\s*$'
+                        r'|^\s*non-orthogonality [^:\n]*:\s*[1-9]\d*\s*$', re.M)
+_MEDIAL = re.compile(r'Reducing layer thickness at [1-9]\d* nodes where '
+                     r'thickness to medial axis distance is large')
+
+
+def measured_remedy(log: str) -> str:
+    """What to change for layers the log says were removed, or ``''``."""
+    if _MOVER not in log:
+        return ''
+    body = log.split(_MOVER, 1)[1]
+    if _BAD_FACES.search(body):
+        return QUALITY_REMEDY
+    return MEDIAL_REMEDY if _MEDIAL.search(body) else ''
 
 #: DP-7678. Why a baffle has none (DP-7571 measured it). No height changes it.
 BAFFLE_REMEDY = (
@@ -321,6 +347,10 @@ def _figure(value) -> str:
     return f'{number:g}'
 
 
+#: The share of the layers asked for that counts as all of them (DP-9314).
+COMPLETE_SHARE = 99.0
+
+
 def coverage_verdict(patch) -> str:
     """One word for what happened to this patch's layers.
 
@@ -366,7 +396,8 @@ def coverage_verdict(patch) -> str:
         if patch.get('coverage_pct', 0) is None:
             return 'complete'
         share = float(patch.get('coverage_pct') or 0.0)
-    if share >= 100.0:
+    # DP-9314. 2.99 of 3 layers is all of them to a person.
+    if share >= COMPLETE_SHARE:
         return 'partial' if thinned(patch) else 'complete'
     if share >= DEFAULT_COVERAGE_FLOOR:
         return 'partial'
@@ -464,6 +495,7 @@ def parse_layer_log(log: str,
     if ACHIEVED_HEADER in log:
         report.merged_cells = _merged_cells(log)
     lost = ZONES_MERGED_BACK in log
+    cause = measured_remedy(log)
     for line in body.splitlines():
         m = _ROW.match(line)
         if not m:
@@ -487,6 +519,9 @@ def parse_layer_log(log: str,
                 # The faces of a zone are inside the mesh again after the
                 # run, and on no patch; those of a baffle stay on theirs.
                 absent=int(m.group(2)) == 0 and name not in shared,
+                remedy=(cause if layers <= 0 and requested.get(name)
+                        and name not in baffles and name not in shared
+                        else ''),
             ))
         except ValueError:
             continue

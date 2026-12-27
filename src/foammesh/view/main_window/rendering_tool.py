@@ -651,7 +651,8 @@ class RenderingTool(QObject):
             checkable=True)
         self._failedCellsButton = self._toolButton(
             'failedCells.svg',
-            self.tr('Show the cell sets the last mesh check wrote'),
+            self.tr('Show the cell sets the last mesh check wrote; the arrow '
+                    'lists them'),
             self._failedCellsPressed, objectName='viewportFailedCells',
             checkable=True)
         # VIEW-03. The button steps through the sets; the menu names them and
@@ -1945,7 +1946,8 @@ class RenderingTool(QObject):
             default = button.toolTip()
             button.setProperty('foammeshDefaultTip', default)
         button.setToolTip(
-            self.tr('Showing the failed cells in {0}').format(name)
+            self.tr('Showing the failed cells in {0}; the arrow lists the '
+                    'other sets').format(name)
             if name else default)
 
     def _rebuildFailedCellMenu(self):
@@ -1981,7 +1983,9 @@ class RenderingTool(QObject):
         self.failedCellsRequested.emit()
 
     def _failedCellsPressed(self):
-        self._requestedFailedCellSet = None
+        # DP-9067. A press that unchecks the button asks for none.
+        self._requestedFailedCellSet = (
+            None if self._failedCellsButton.isChecked() else '')
         self.failedCellsRequested.emit()
 
     def requestedFailedCellSet(self):

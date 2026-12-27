@@ -67,6 +67,9 @@ class SectionRequest:
     combine: str | None = None
     cell_rule: str | None = None
     prefer: str | None = None
+    #: DP-9259. ``((name, point), ...)``: the region points, which name the
+    #: regions of a mesh that has no cell zones.
+    region_seeds: tuple = ()
 
     def key(self, revision=None) -> tuple:
         return section_key(self.case_id, revision or self.mesh_revision,
@@ -84,6 +87,9 @@ class SectionRequest:
             args['mesh_revision'] = self.mesh_revision
         if self.tolerance:
             args['tolerance'] = self.tolerance
+        if self.region_seeds:
+            args['region_seeds'] = [[name, list(point)]
+                                    for name, point in self.region_seeds]
         if self.cells is not None:
             args['cells'] = [list(run) for run in self.cells]
         for name in ('combine', 'cell_rule', 'prefer'):

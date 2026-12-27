@@ -383,7 +383,7 @@ class ProgressDialog(QDialog):
             self._timer = None
 
 
-def closeProgressWindowsOf(window) -> int:
+def closeProgressWindowsOf(window, ended_only: bool = False) -> int:
     """Close every progress window that belongs to ``window``; answer how many.
 
     MEASURED in the guided walks: a finished export window ("Export
@@ -397,6 +397,8 @@ def closeProgressWindowsOf(window) -> int:
         return closed
     for dialog in window.findChildren(ProgressDialog):
         try:
+            if ended_only and dialog.isRunning():
+                continue
             if dialog.isVisible() or dialog._registered:
                 dialog.close()
                 closed += 1

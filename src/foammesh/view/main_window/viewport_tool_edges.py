@@ -84,6 +84,8 @@ class ViewportToolEdges(QObject):
                        'rail': rail.edge()}
         self._buildPartsPanel()
         rail.topBarRect = self._topPlace                         # DP-7919
+        rail.bottomBarRect = self.bottomRect                     # DP-9140
+        self.bottomChanged.connect(rail.arrange)
 
     # -- the top bar -------------------------------------------------------- #
 

@@ -103,6 +103,26 @@ SPLIT_OPERATION = 'geometry.split_interfaces'
 REPAIR_OPERATION = 'geometry.repair.apply'
 
 
+#: DP-9346. What a repair that ran out of its time says.
+REPAIR_STOPPED = ('The repair took too long and was stopped before it finished. '
+                  'Nothing was changed. Close other programs and try again, or '
+                  'choose fewer repairs.')
+
+
+def _repair_time_spent(budget) -> bool:
+    """DP-9346. Whether the whole repair has used up its time.
+
+    Only the longest wait stops it. `budget.check_in` judged the time of all
+    the checks before it against what one of them should cost, so a small
+    surface was stopped before its first repair on a busy PC.
+    """
+    from .diagnostics.budget import BudgetPolicy
+
+    return bool(budget.policy is BudgetPolicy.ABORT
+                and budget.maximum_seconds > 0
+                and budget.elapsed > budget.maximum_seconds)
+
+
 def gmsh_mixed_sources_refusal(entries=(), new_sources=()) -> str | None:
     """Why Gmsh cannot mesh these sources together, or ``None``.
 
@@ -1289,6 +1309,24 @@ def _excuse_cut_seams(reports, entries, engine) -> list[dict]:
     return result
 
 
+def _a_lone_flat_surface_is_warned(reports, entries):
+    """DP-9143. A flat surface that is all the case has can be meshed only as
+    a section, so it is a warning and not a note. Beside other files a flat
+    surface is a side of a region or a baffle, and nothing is wrong with it."""
+    if len(entries) != 1:
+        return reports
+    out = []
+    for report in reports:
+        diagnostics = report.get('diagnostics') or {}
+        findings = [
+            {**finding, 'severity': 'warning'}
+            if finding.get('kind') == 'planar_section' and finding.get('count')
+            else finding for finding in diagnostics.get('findings') or ()]
+        out.append({**report, 'diagnostics': {**diagnostics,
+                                              'findings': findings}})
+    return out
+
+
 def _interfaces_are_no_fragments(reports, engine) -> list[dict]:
     """DP-8389. The wall two bodies share may be small, or of several pieces;
     none of it is stray, and no repair is offered that takes it away."""
@@ -2418,6 +2456,37 @@ class GeometryArtifactStore:
                 return tessellation_override(entry)
         return None
 
+    def rename_body(self, geometry_id: str, previous: str, name: str,
+                    region_uuid: str = '', only_body: bool = False) -> bool:
+        """DP-9239. Give the region of one body the body's new name, which is
+        what the meshers call its volume. *only_body*: the tree shows one body
+        for this file, so the file's one region is that body."""
+        entries = self.entries()
+        try:
+            index, entry = self._entry(entries, geometry_id)
+        except (KeyError, ValueError):
+            return False
+        regions = [dict(item) for item in entry.get('regions') or ()]
+        meant = [item for item in regions
+                 if (region_uuid and item.get('region_uuid') == region_uuid)
+                 or (not region_uuid and item.get('name') == previous)]
+        if not meant and only_body and len(regions) == 1:
+            meant = regions
+        entry = dict(entry)
+        for item in meant:
+            item['name'] = name
+        if meant:
+            entry['regions'] = regions
+        # A file with no regions of its own is meshed under its own name.
+        whole = not regions and (only_body or entry.get('name') == previous)
+        if whole or (meant and entry.get('name') == previous):
+            entry['name'] = name
+        elif not meant:
+            return False
+        entries[index] = entry
+        self._save(entries)
+        return True
+
     def _mark_override(self, geometry_id: str, override: dict) -> dict:
         """Record *override* as the body's own deflection (T4)."""
         entries = self.entries()
@@ -2905,6 +2974,7 @@ class GeometryArtifactStore:
         # fingerprint cannot see.
         active_entries = self.entries()
         reports = _interfaces_are_no_fragments(reports, engine)
+        reports = _a_lone_flat_surface_is_warned(reports, active_entries)
         reports = _wraps_in_an_outer_domain(
             reports, active_entries, list(carried), engine, outer_domain)
         return _flag_overlapping_bodies(_excuse_cut_seams(
@@ -4499,8 +4569,34 @@ class GeometryArtifactStore:
             'base_fingerprint': self.entry_fingerprint(entry),
         }
 
+    def _tolerance_must_fit(self, plan: dict) -> None:
+        """DP-9048. A tolerance larger than a tenth of the model is refused:
+        1e9 m on a 0.43 m elbow welded it into a revision with no boundary."""
+        stated = [float(value) for value in (
+            (action.get('params') or {}).get('tolerance')
+            for action in plan.get('actions', ())
+            if action.get('enabled', True))
+            if isinstance(value, (int, float))]
+        if not stated:
+            return
+        _, entry = self._entry(self.entries(),
+                               str(plan.get('geometry_id') or ''))
+        box = entry.get('bbox') or ()
+        if len(box) != 6:
+            return
+        diagonal = sum((box[i * 2 + 1] - box[i * 2]) ** 2
+                       for i in range(3)) ** .5
+        if diagonal <= 0:
+            return
+        limit = diagonal / 10
+        if not all(0 <= value <= limit for value in stated):
+            raise ValueError(
+                'The repair tolerance does not fit this model. It must be '
+                f'between 0 and {limit:.3g} m, a tenth of the model size.')
+
     def preview_repair_plan(self, plan: dict, *, progress=None, cancelled=None,
                             wanted=()) -> dict:
+        self._tolerance_must_fit(plan)
         if plan.get('route') == 'cad':
             return self._preview_cad_repair_plan(
                 plan, progress=progress, cancelled=cancelled, wanted=wanted)
@@ -4538,6 +4634,7 @@ class GeometryArtifactStore:
         before = assess(polydata, budget=budget)
         reports = []
         highlights = {}
+        stopped = False
         enabled_actions = [item for item in plan.get('actions', ())
                            if item.get('enabled', True)]
         for action_index, action in enumerate(enabled_actions):
@@ -4555,15 +4652,15 @@ class GeometryArtifactStore:
             params = action.get('params') or {}
             diagnostics_before = assess(polydata, budget=budget).to_dict()
             started = time.perf_counter()
-            try:
-                budget.check_in(progress=f'{action_index} of '
-                                         f'{len(enabled_actions)} actions')
-            except BudgetExceeded as error:
-                # Report what was repaired and stop, rather than run on. The
-                # alternative is what this replaced: a repair with no upper
-                # bound and nothing on screen.
+            if budget.cancelled:
+                raise ValueError('operation_cancelled')
+            if _repair_time_spent(budget):
+                # Report it as stopped rather than run on. The alternative is
+                # what this replaced: a repair with no upper bound and nothing
+                # on screen.
                 reports.append({'action': action_id, 'status': 'skipped',
-                                'detail': str(error)})
+                                'detail': REPAIR_STOPPED})
+                stopped = True
                 break
             output, changes = execute_action(polydata, action_id, params)
             elapsed = time.perf_counter() - started
@@ -4626,6 +4723,9 @@ class GeometryArtifactStore:
             '_polydata': polydata,
         }
         result['effect'] = self._repair_effect(entry, reports)
+        if stopped:
+            # DP-9346. A stopped repair is not offered as one that did little.
+            result['effect']['outcome'] = 'stopped'
         # DP-7010. Said before it happens: the part stops being a solid.
         result['becomes_surface'] = is_cad_entry(entry)
         result['preview_digest'] = self._preview_digest(result, polydata)
@@ -4666,6 +4766,7 @@ class GeometryArtifactStore:
 
     def apply_repair_plan(self, plan: dict, *, progress=None, cancelled=None,
                           wanted=()) -> dict:
+        self._tolerance_must_fit(plan)
         if plan.get('route') == 'cad':
             return self._apply_cad_repair_plan(
                 plan, progress=progress, cancelled=cancelled, wanted=wanted)
@@ -4677,6 +4778,8 @@ class GeometryArtifactStore:
         entries = self.entries()
         index, entry = self._entry(entries, preview['geometry_id'])
         solid = is_cad_entry(entry)
+        if (preview.get('effect') or {}).get('outcome') == 'stopped':
+            raise ValueError(REPAIR_STOPPED)
         if (preview.get('effect') or {}).get('outcome') in (
                 ('none', 'normalized') if solid else ('none',)):
             # DP-487. Every selected action left the surface as it was and

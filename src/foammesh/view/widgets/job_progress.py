@@ -216,6 +216,7 @@ class JobProgressWidget(QWidget):
         super().__init__(parent)
         self._tracker = JobProgressTracker()
         self._jobManager = job_manager
+        self._cancelElsewhere = False                             # DP-9245
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(FORM_MARGIN, 0, FORM_MARGIN, 0)
@@ -297,6 +298,12 @@ class JobProgressWidget(QWidget):
         return (dialog if dialog is not None and dialog.stopsJobs
                 and dialog.isCancelable() else None)
 
+    def setCancelElsewhere(self, elsewhere: bool) -> None:
+        """DP-9245. The footer's Cancel is shown: it is the only one."""
+        self._cancelElsewhere = bool(elsewhere)
+        if self._tracker.active:
+            self._refresh()
+
     def _otherTaskChanged(self):
         if self._tracker.active:
             self._refresh()
@@ -342,5 +349,7 @@ class JobProgressWidget(QWidget):
         self._keepWaiting.setVisible(idle)
         self._cancel.setText(self.tr('Stop') if idle else self.tr('Cancel'))
         # DP-8458. One Cancel for one thing; Stop answers "no output".
-        self._cancel.setVisible(idle or self._taskOfTheJob() is None)
+        self._cancel.setVisible(
+            not self._cancelElsewhere
+            and (idle or self._taskOfTheJob() is None))
         self.show()

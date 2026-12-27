@@ -20,7 +20,7 @@ __all__ = [
     'MeshZone', 'MeshRecoveryPoint', 'MeshRecoveryService', 'MeshRestoreOutcome',
     'MeshTransformRequest', 'MeshTransformRun', 'MeshTransformService',
     'TransformPointsProfile', 'parse_vector',
-    'RepairOperation', 'RepairPreview', 'RepairRequest', 'RepairRun', 'MeshRepairService',
+    'RepairOperation', 'RepairPreview', 'RepairRequest', 'RepairRun', 'MeshRepairService', 'named_cell_sets',
     'BoundaryBlock', 'CanonicalMesh', 'CanonicalMeshError', 'CanonicalMeshStore',
     'CellBlock', 'CellType', 'MeshIssue', 'MeshValidationReport', 'validate_mesh',
     'MeshArtifactRef', 'MeshLayout', 'MeshStateError', 'MeshStateStore',
@@ -29,7 +29,7 @@ __all__ = [
 
 def __getattr__(name):
     """Load quality-dependent repair services lazily to avoid jobs/mesh cycles."""
-    if name in {'MeshRepairService', 'RepairOperation', 'RepairPreview',
+    if name in {'MeshRepairService', 'named_cell_sets', 'RepairOperation', 'RepairPreview',
                 'RepairRequest', 'RepairRun'}:
         from . import repair
         return getattr(repair, name)

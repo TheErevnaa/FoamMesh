@@ -50,7 +50,9 @@ _MESH_FOLDER = 'polyMesh'
 #: in the folder or was a step in making it.
 _OWN_FILES = re.compile(
     r'case\.foam|constant/(foammesh_handoff\.json|regionProperties'
-    r'|cellToRegion)')
+    r'|cellToRegion)'
+    # DP-9412. The log of the run that wrote the mesh before.
+    r'|foammesh/logs/(jobs\.jsonl|[^/]+\.log)')
 #: The dictionaries of the steps an export runs. A person may keep their own
 #: under the same names.
 _OWN_DICTIONARIES = re.compile(
@@ -75,6 +77,27 @@ def in_use(target) -> PermissionError:
         f'{target} cannot be replaced: it, or a file in it, is open in '
         'another program or may not be changed. Close it there and export '
         'again. Nothing was exported or changed.')
+
+
+def write_protected(target) -> Path | None:
+    """DP-9220. The file at *target*, or of the mesh in the case there, that
+    is marked read-only; None when there is none."""
+    target = Path(target)
+    if target.is_file():
+        return None if os.access(target, os.W_OK) else target
+    if not target.is_dir():
+        return None
+    for pattern in ('constant/polyMesh/*', 'constant/*/polyMesh/*'):
+        for path in target.glob(pattern):
+            if path.is_file() and not os.access(path, os.W_OK):
+                return path
+    return None
+
+
+def protected_sentence(path) -> str:
+    return (f'{path} is write-protected, so it is not replaced. Remove the '
+            'protection or choose another name. Nothing was exported or '
+            'changed.')
 
 
 def is_free(target, kind: str = FOLDER) -> bool:
@@ -135,6 +158,9 @@ def _require_replaceable(target: Path, kind: str, protected) -> None:
         raise OverwriteRefused(
             f'{target} exists and is not {what}; it is not replaced. '
             f'Choose a new name; nothing has been exported.')
+    held = write_protected(target)                           # DP-9220
+    if held is not None:
+        raise OverwriteRefused(protected_sentence(held))
 
 
 #: The refusal alone, for a caller that makes the new case first and calls

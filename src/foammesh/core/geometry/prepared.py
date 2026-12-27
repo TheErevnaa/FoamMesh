@@ -1177,6 +1177,26 @@ def written_names_note(names: Iterable[tuple[str, str]]) -> str:
             'only.')
 
 
+def written_names(names) -> dict[str, str]:
+    """``{name typed: name written}`` for the boundaries of one background mesh.
+
+    DP-7810. The names went into blockMeshDict as typed: a space, a slash or a
+    leading digit stopped blockMesh, and a letter with a mark on it made a
+    mesh the export could not read. They are written as the names of surfaces
+    are. Of two names that make one word the second is numbered; one name
+    typed twice stays one, for the check of the topology to refuse.
+    """
+    names = list(dict.fromkeys(name for name in names if name))
+    words: dict[str, str] = {}
+    for name in sorted(names, key=lambda name: solver_stem(name) != name):
+        word = stem = solver_stem(name)
+        number = 2
+        while word in words.values():
+            word, number = f'{stem}_{number}', number + 1
+        words[name] = word
+    return words
+
+
 def _solver_name(display_name: str, patch_uuid: str) -> str:
     """The disambiguated form: the safe name plus the UUID's fingerprint.
 

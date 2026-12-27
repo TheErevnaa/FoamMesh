@@ -330,6 +330,18 @@ CONTROLS = _register(
                   native_kind=API,
                   note='direction only, normalised; zero is refused')
       for axis in 'xyz'),
+    # DP-9111, DP-9379. The six sides of a box one by one.
+    GmshControl('gmsh/farfield/eachSide', RUNNER, 'occ.addBox',
+                native_kind=API,
+                note='box only; the sides below in place of the padding'),
+    *(GmshControl(f'gmsh/farfield/sides/{side}/{leaf}', RUNNER, native,
+                  native_kind=API, note=note)
+      for side in ('xMin', 'xMax', 'yMin', 'yMax', 'zMin', 'zMax')
+      for leaf, native, note in (
+          ('distance', 'occ.addBox',
+           'multiples of the bounding-box diagonal; blank is the padding'),
+          ('name', 'addPhysicalGroup', 'the patch or marker of the side'),
+          ('type', 'polyMesh/boundary', 'the type of the published patch'))),
 
     # -- parallel -------------------------------------------------------- #
     GmshControl('gmsh/parallel/threads', RUNNER,
@@ -372,7 +384,8 @@ CONTROLS = _register(
                 note='measured: enabling this drops the solid to a face set'),
     GmshControl('gmsh/healing/fixDegenerated', RUNNER,
                 'Geometry.OCCFixDegenerated',
-                note='measured: enabling this makes a sphere unmeshable'),
+                note='measured: takes the poles off a sphere; the run '
+                     'puts them back'),
     # Not an option: Gmsh exposes this only as a call, which is why the
     # runner invokes it after meshing instead of setting a number.
     GmshControl('gmsh/healing/makeSolids', RUNNER, 'Geometry.OCCMakeSolids',

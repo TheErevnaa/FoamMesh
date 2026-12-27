@@ -110,6 +110,14 @@ class MeshImportDialog(QDialog):
         self._details.setWordWrap(True)
         self._details.setProperty('foammeshTone', 'secondary')
         layout.addWidget(self._details)
+        # DP-9115, DP-9137: said before the mesh is loaded, not found after
+        limits = QLabel(self.tr(
+            'SU2 (.su2) files cannot be imported. A mesh loaded here cannot '
+            'be exported again.'))
+        limits.setObjectName('meshImportLimits')
+        limits.setWordWrap(True)
+        limits.setProperty('foammeshTone', 'secondary')
+        layout.addWidget(limits)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self._ok = buttons.button(QDialogButtonBox.StandardButton.Ok)

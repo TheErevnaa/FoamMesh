@@ -97,6 +97,9 @@ class QualityItems:
         """Which report the findings panel reads ('' = the preset's own)."""
         return ''
 
+    def offer_su2_check(self, su2: bool) -> None:
+        """Show or hide this engine's SU2 items (it has none)."""
+
     def mount_check(self, layout, group) -> None:
         """Put the checkMesh report thresholds panel on the page.
 
@@ -174,7 +177,7 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
         self._qaNote = QLabel()
         self._qaNote.setObjectName('qualityTargetNote')
         self._qaNote.setWordWrap(True)
-        self._qaNote.setAccessibleName('Result of the last check you ran here')
+        self._qaNote.setAccessibleDescription('Result of the last check you ran here.')
         # W-O1. Said only when a check pressed here was refused.
         self._qaNote.setVisible(False)
         column.addWidget(self._qaNote)
@@ -245,6 +248,7 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
                 panel.refresh()
         self._items.refresh()
         self._sayAvailability()
+        self._offerTargetCheck()
 
     def meshIsMissing(self) -> bool:
         """DP-7719. Whether the case has no polyMesh, which is what checkMesh
@@ -283,8 +287,8 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
     def _runCheck(self, operation: str) -> None:
         """Run one check on the user's request and show what it said.
 
-        The operation is the user's choice, not the target's: ``mesh.check``
-        for checkMesh, ``quality.su2_readiness`` for the readiness check.
+        *operation* is the button pressed: ``mesh.check`` for checkMesh,
+        ``quality.su2_readiness`` for the readiness check.
         """
         if self._checkRunning:
             return
@@ -365,6 +369,26 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
         self._sayAvailability()
         self._findings.refresh()
         self._items.refresh()
+        self._offerTargetCheck()
+
+    def _offerTargetCheck(self) -> None:
+        """DP-9197. Show only the target solver's check: checkMesh and its
+        findings for OpenFOAM, the SU2 check and its findings for SU2."""
+        if getattr(self, '_runCheckMesh', None) is None:
+            return
+        from foammesh.view.mesh_check_action import check_operation
+
+        su2 = check_operation(self._client) == 'quality.su2_readiness'
+        self._runCheckMesh.setVisible(not su2)
+        for name in ('_findings', '_highlights'):
+            panel = getattr(self, name, None)
+            if panel is not None and su2:
+                panel.setVisible(False)
+        fold = getattr(self, '_foldCheckThresholds', None)
+        if fold is not None:
+            fold.setVisible(not su2)
+            self._check.setVisible(not su2 and fold.isChecked())
+        self._items.offer_su2_check(su2)
 
     def _sayAvailability(self) -> None:
         checkmesh = getattr(self, '_runCheckMesh', None)

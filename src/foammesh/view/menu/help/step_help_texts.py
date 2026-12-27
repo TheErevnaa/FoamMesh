@@ -162,7 +162,55 @@ TASK_HELP = {
         'into one verdict on the mesh.'),
     'common.export': StepHelp(
         'Export',
-        'Write the finished mesh out in the format your solver reads.'),
+        'Write the finished mesh out in the format your solver reads.',
+        ('Choose the Format and the Destination, then press Export.',
+         'Read the warnings under the result: they name boundaries a solver '
+         'may take otherwise than you meant.',
+         'Export again after the mesh is made again.')),
+    # DP-9360. The snappyHexMesh steps that had no How to.
+    'snappy.base_grid': StepHelp(
+        'Base grid',
+        'Make the grid of blocks that snappyHexMesh cuts the geometry out of. '
+        'Its cell is the size the refinement levels are counted from.',
+        ('Choose the Sizing mode: a target cell size, or cell counts along '
+         'X, Y and Z.',
+         'Raise Standoff to put room between the geometry and the box.',
+         'Name the Background faces that are inlets, outlets or walls of the '
+         'flow.',
+         'Choose My own blocks to type vertices and blocks yourself.',
+         'Run the step to see the grid.')),
+    'snappy.surface_features': StepHelp(
+        'Refinement',
+        'Extract feature edges at the included angle, refine the background '
+        'grid at the surfaces and regions (castellation), then snap it onto '
+        'the surfaces.',
+        ('Add a surface refinement group and select its surfaces to give '
+         'them finer levels; each level halves the cell size.',
+         'Add a volume refinement group to refine inside, outside or near a '
+         'shape.',
+         'Feature edges keep sharp edges sharp; set their included angle and '
+         'level.',
+         'Run the step, then look at the mesh in the view before going on to '
+         'Layers.')),
+    'snappy.castellation': StepHelp(
+        'Refinement',
+        'Refine the background cells near the surfaces and features, then '
+        'keep only the cells in the fluid region.',
+        ('Add a surface refinement group and select its surfaces to give '
+         'them finer levels; each level halves the cell size.',
+         'Add a volume refinement group to refine inside, outside or near a '
+         'shape.',
+         'Feature edges keep sharp edges sharp; set their included angle and '
+         'level.',
+         'Run the step, then look at the mesh in the view before going on to '
+         'Layers.')),
+    'snappy.layers': StepHelp(
+        'Layers',
+        'Grow thin cells along walls to resolve the flow next to them.',
+        ('Add a layer group and select the surfaces receiving layers.',
+         'Set the number of layers, the expansion ratio and the thickness.',
+         'Run the step and read how many layers each surface got; where too '
+         'few grew, use thinner layers or a finer surface level.')),
 }
 
 

@@ -133,6 +133,46 @@ class ElidedLabel(QLabel):
             QLabel.setText(self, shown)
 
 
+class AskLabel(QLabel):
+    """The unlock question, whole: one line when it fits, more when not.
+
+    DP-9225, the user's decision of 2026-12-27: an exception to the mockup's
+    one-line ``.frow .ask``.
+    """
+
+    #: The height the question needs at its width changed.
+    heightChanged = Signal(int)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored,
+                           QSizePolicy.Policy.Fixed)
+        self.setWordWrap(True)
+        self.setFixedHeight(CHIP_HEIGHT)
+
+    def setFullText(self, text: str, tooltip: str = '') -> None:
+        self.setText(str(text or ''))
+        self.setToolTip(str(tooltip or text or ''))
+        self.setAccessibleName(str(tooltip or text or ''))
+        self.fit()
+
+    def fullText(self) -> str:
+        return self.text()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.fit()
+
+    def fit(self) -> None:
+        width = self.width()
+        one_line = self.fontMetrics().horizontalAdvance(self.text()) <= width
+        height = CHIP_HEIGHT if one_line or width <= 0 else max(
+            CHIP_HEIGHT, self.heightForWidth(width))
+        if height != self.maximumHeight():
+            self.setFixedHeight(height)
+        self.heightChanged.emit(height)
+
+
 class LockChip(QWidget):
     """The completion lock as one chip in the filter row.
 
@@ -165,10 +205,10 @@ class LockChip(QWidget):
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(GAP)
-        self.ask = ElidedLabel(self)
+        self.ask = AskLabel(self)
         self.ask.setObjectName(chip_name + 'Ask')
         self.ask.setProperty(LOCK_PROPERTY, 'ask')
-        self.ask.setFixedHeight(CHIP_HEIGHT)
+        self.ask.heightChanged.connect(self._fit_height)
         self.ask.setVisible(False)
         self.chip = QPushButton(self)
         self.chip.setObjectName(chip_name)
@@ -209,6 +249,7 @@ class LockChip(QWidget):
         was_confirming = self._state == CONFIRM
         self._state = state
         self._paint_state()
+        self._fit_height()
         if was_confirming != (state == CONFIRM):
             self.confirmingChanged.emit(state == CONFIRM)
 
@@ -220,6 +261,13 @@ class LockChip(QWidget):
         self._descriptions[state] = str(text or '')
         if self._state == state:
             self._paint_state()
+
+    def _fit_height(self, *_args) -> None:
+        """As tall as the question while it is asked, else one chip."""
+        height = (self.ask.maximumHeight() if self._state == CONFIRM
+                  else CHIP_HEIGHT)
+        if height != self.maximumHeight():
+            self.setFixedHeight(height)
 
     def setAskProvider(self, provider) -> None:
         self._ask_provider = provider
@@ -539,8 +587,10 @@ def _is_a(widget: QWidget, types) -> bool:
     """
     if isinstance(widget, types):
         return True
-    return any(widget.inherits(kind.staticMetaObject.className())
-               for kind in types)
+    # DP-9453. By the name of the class: PySide can delete the C++ object
+    # behind ``staticMetaObject`` while the window runs, and from then on no
+    # page could show its lock.
+    return any(widget.inherits(kind.__name__) for kind in types)
 
 
 def is_editor(widget: QWidget) -> bool:

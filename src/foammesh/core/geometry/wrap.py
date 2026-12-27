@@ -178,12 +178,7 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
     radius = max(0, int(math.ceil(
         gap / (2 * sizing.voxel_size))))
     kernel = 2 * radius + 1
-    dilate = vtkImageDilateErode3D()
-    dilate.SetInputData(occupancy)
-    dilate.SetKernelSize(kernel, kernel, kernel)
-    dilate.SetDilateValue(1)
-    dilate.SetErodeValue(0)
-    dilate.Update()
+    dilated = _dilated(occupancy, radius)
     checkpoint('morphological_closing')
     stages.append({'stage': 'morphological_closing', 'status': 'done',
                    'metrics': {'maximum_gap': gap,
@@ -210,7 +205,7 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
     # fluid back by the same kernel then gives the closing's surface
     # everywhere the two agree, which is everywhere except such a bridge.
     classify = vtkImageThresholdConnectivity()
-    classify.SetInputConnection(dilate.GetOutputPort())
+    classify.SetInputData(dilated)
     classify.SetSeedPoints(seeds)
     classify.ThresholdBetween(0, 0)
     classify.SetInValue(1)
@@ -233,15 +228,10 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
         breach_locations = _boundary_samples(polydata) or breach_locations
         raise WrapError('leak_detected', 'internal fluid region reaches wrap padding',
                         details={'breach_locations': breach_locations})
-    regrow = vtkImageDilateErode3D()
-    regrow.SetInputConnection(classify.GetOutputPort())
-    regrow.SetKernelSize(kernel, kernel, kernel)
-    regrow.SetDilateValue(1)
-    regrow.SetErodeValue(0)
-    regrow.Update()
+    regrown = _dilated(classify.GetOutput(), radius)
     checkpoint('fluid_regrowth')
     contour = vtkFlyingEdges3D()
-    contour.SetInputConnection(regrow.GetOutputPort())
+    contour.SetInputData(regrown)
     contour.SetValue(0, .5)
     contour.Update()
     triangles = vtkTriangleFilter()
@@ -329,6 +319,8 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
     stages.append({'stage': 'deviation_measurement', 'status': 'done',
                    'metrics': deviation})
     diagnostics = with_finding(assess(output), leak, output).to_dict()
+    grown = (None if leak or left_open
+             else _volume_change(polydata, output))
     stages.append({'stage': 'rediagnosis', 'status': 'done',
                    'metrics': {'readiness': diagnostics['readiness']}})
     report = {
@@ -342,18 +334,91 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
         'new_skin_fraction': new_skin_fraction,
         'diagnostics_after': diagnostics, 'stages': stages,
         'patch_transfer': repaint,
-        'open_opening': left_open, 'leak': leak,
+        'open_opening': left_open, 'leak': leak, 'volume_change': grown,
         'warnings': [
             *([_open_sentence(left_open)] if left_open
               else [sentence(leak)] if leak else []),
             *([_specks_sentence(specks, int(minimum_component_size))]
-              if specks else [])],
+              if specks else []),
+            *([_volume_sentence(grown)]
+              if grown is not None and abs(grown) > VOLUME_CHANGE_SAID
+              else [])],
         'limitations': [
             'Uniform resolution; memory grows with resolution cubed.',
             'No sharp-feature preservation; edges round at voxel resolution.',
         ],
     }
     return output, report
+
+
+#: DP-9252. Past this radius the grid is dilated by a distance map, whose
+#: time does not grow with the radius: VTK's kernel took 11 minutes of ten
+#: cores for a maximum gap of 1.5 m on a 1 m box.
+_KERNEL_RADIUS = 3
+
+
+def _dilated(image, radius: int):
+    """*image* with its 1 voxels grown by *radius* voxels over its 0 voxels:
+    the ellipsoid of VTK's kernel, whose half axis is ``radius + 0.5``."""
+    if radius <= _KERNEL_RADIUS:
+        from vtkmodules.vtkImagingMorphological import vtkImageDilateErode3D
+        dilate = vtkImageDilateErode3D()
+        dilate.SetInputData(image)
+        dilate.SetKernelSize(*(2 * radius + 1,) * 3)
+        dilate.SetDilateValue(1)
+        dilate.SetErodeValue(0)
+        dilate.Update()
+        return dilate.GetOutput()
+    import numpy as np
+    from scipy import ndimage
+    from vtkmodules.util.numpy_support import numpy_to_vtk, vtk_to_numpy
+    from vtkmodules.vtkCommonDataModel import vtkImageData
+
+    scalars = vtk_to_numpy(image.GetPointData().GetScalars())
+    values = scalars.reshape(image.GetDimensions()[::-1])
+    ones = values == 1
+    if ones.any():
+        near = ndimage.distance_transform_edt(~ones) <= radius + .5
+        values = np.where(near & (values == 0), 1, values)
+    result = vtkImageData()
+    result.CopyStructure(image)
+    result.GetPointData().SetScalars(numpy_to_vtk(
+        values.astype(scalars.dtype).ravel(), deep=True))
+    return result
+
+
+#: DP-9387. A wrap that changes the volume by more than this says so: the
+#: deviation budget, a multiple of the voxel, can be a fifth of a thin body.
+VOLUME_CHANGE_SAID = .15
+THIN = .2
+
+
+def _volume_change(source, wrapped) -> float | None:
+    """How much of the volume of a closed *source* *wrapped* adds (negative:
+    takes away), or ``None`` where *source* holds none."""
+    from vtkmodules.vtkFiltersCore import vtkMassProperties
+
+    if not is_watertight(source):
+        return None
+    measured = []
+    for surface in (source, wrapped):
+        mass = vtkMassProperties()
+        mass.SetInputData(surface)
+        mass.Update()
+        measured.append((mass.GetVolume(), mass.GetSurfaceArea()))
+    (before, area), (after, _) = measured
+    # Thin: the mean thickness is small beside the size of a cube of the
+    # same volume. A compact body grows by the offset of the grid too, and
+    # keeps its shape.
+    if before <= 0 or area <= 0 or 2 * before / area > THIN * before ** (1 / 3):
+        return None
+    return (after - before) / before
+
+
+def _volume_sentence(change: float) -> str:
+    return (f'The wrap changes the volume by {change:+.0%}: it does not keep '
+            'the shape of thin parts. Use a finer base resolution, or keep '
+            'the surface without a wrap.')
 
 
 def _regions(output):

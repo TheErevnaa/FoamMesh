@@ -24,6 +24,7 @@ from typing import Optional
 from PySide6.QtWidgets import (QApplication, QDialog, QLabel, QMainWindow, QMenu, QFileDialog,
                                QMessageBox, QInputDialog, QVBoxLayout,
                                QTabWidget, QPlainTextEdit, QSizePolicy,
+                               QWidget,
                                QWidget, QPushButton)
 from PySide6.QtCore import QObject, QPoint, QRect, Signal, QEvent, Qt, QTimer, QUrl
 from PySide6.QtGui import (
@@ -65,7 +66,7 @@ from foammesh.core.shell import (
 from foammesh.core.shell.action_policy import SAVE_WHILE_RUNNING
 from foammesh.core.mesh import (
     MeshInfoService, MeshRecoveryService, MeshRepairService,
-    RepairOperation, RepairRequest,
+    RepairOperation, RepairRequest, named_cell_sets,
 )
 from foammesh.core.quality import MeshCheckService
 from foammesh.core.quality import (
@@ -76,12 +77,19 @@ from foammesh.core.gmsh.manifest import metres_per_file_unit
 
 #: The legend of the volume's exterior colouring in the viewport's stack.
 VOLUME_LEGEND_KEY = 'meshColour'
+
+
+def _listedParts(items) -> list:
+    """DP-9207. ``(id, row)`` of the parts the Parts panel lists: those in
+    the scene. The eye of a part a view took out of it did nothing."""
+    return [(key, item) for key, item in items.items()
+            if not getattr(item, 'isHidden', lambda: False)()]
 from foammesh.core.quality import (QualityReport, apply_layer_coverage,
                                    apply_waivers, verdict_of_payload,
                                    verdict_with_gate)
 from foammesh.core.quality.check_stopped import is_cannot_open
 from foammesh.core.quality.level import (
-    FAIR, GOOD, judge_result, level_word, metric_level, with_level)
+    FAIR, GOOD, for_mesher, judge_result, level_word, metric_level, with_level)
 from foammesh.core.project import Event
 from foammesh.core.import_export import (
     ConverterFormat, ConverterImportService, extract_converter_warnings,
@@ -136,7 +144,7 @@ from .dock_layout import OUTLINE_DOCK, dock_the_regions
 from .settings_sheet import NOTE as SETTINGS_SHEET_NOTE, SettingsSheet
 from .three_region_shell import (
     REGION_A_MINIMUM, install_three_region_shell, layout_worth_recording,
-    reveal_output_band,
+    reveal_output_band, details_height, readable_band_height,
 )
 from .output_tabs import OutputTabRegistry
 from .capture_manager import CaptureManager
@@ -765,6 +773,11 @@ class MainWindow(QMainWindow):
         self._runStatusStrip.cancelRequested.connect(self._cancelRunningJobs)
         self._runStatusStrip.offerAccepted.connect(self._drawOfferedResult)
         self._runStatusStrip.logRequested.connect(self._openRunLog)
+        # DP-9245. One Cancel by a run: the footer's, while it is on screen.
+        self._stepManager.footerCancelShown.connect(
+            self._runStatusStrip.setCancelElsewhere)
+        self._stepManager.footerCancelShown.connect(
+            self._jobProgress.setCancelElsewhere)
         # VI12 (F6c). The strip's Cancel used to be reachable only through
         # Help > Run details. While a run is going, a copy of the strip is
         # docked under the page footer, where the Cancel of the run is looked
@@ -2327,7 +2340,20 @@ class MainWindow(QMainWindow):
         tool = self._displayControl.cutTool()
         self._renderingTool.setInspectionActive(
             'section', tool.isSectionActive())
+        MainWindow._showCutCells(self, tool)                    # DP-9290
         MainWindow._syncViewModeBox(self)                       # DP-8745
+
+    def _showCutCells(self, tool) -> None:
+        """DP-9290. *Cut cells* asked for in the Boundary mesh view, which
+        hides the volume: only the ring where the patches meet the plane was
+        drawn. The cells are shown in the Slice view."""
+        if (getattr(self, '_viewMode', '') != view_modes.BOUNDARY
+                or getattr(self, '_enteringViewMode', False)
+                or not tool.isSectionActive()
+                or tool.panel().mode() is not SectionMode.CUT_CELLS
+                or not self.viewScene().volume):
+            return
+        self.applyViewMode(view_modes.SLICE)
 
     def sectionPopover(self):
         """Plan 45 L. The popover under the top bar's Section button, made
@@ -2420,6 +2446,10 @@ class MainWindow(QMainWindow):
                 self._displayControl.selectedActorIds()))
         self._displayControl.visibilityChanged.connect(
             lambda *_args: self._syncRegionPicker())
+        # DP-9260. And the View mode box: with every part hidden it names
+        # nothing, and it has to name the view again when one comes back.
+        self._displayControl.visibilityChanged.connect(
+            lambda *_args: self._syncViewModeBox())
 
         tool.explodeChanged.connect(self._setExplode)
         tool.orbitRequested.connect(self._recordOrbit)
@@ -2670,6 +2700,18 @@ class MainWindow(QMainWindow):
             self._meshManager.setExplode(factor)
         if self._geometryManager is not None:
             self._geometryManager.setExplode(factor)
+        MainWindow._keepPartsInView(self, factor)
+
+    def _keepPartsInView(self, factor: float) -> None:
+        """DP-9206. Parts the slider pushed out of the picture are brought
+        back by a fit that Back undoes."""
+        view = getattr(getattr(self, '_ui', None), 'renderingView', None)
+        visible = getattr(view, '_visibleBounds', None)
+        if not factor or visible is None:
+            return
+        bounds = visible()
+        if bounds and bounds[0] <= bounds[1] and not view._boundsInView(bounds):
+            view.fitCameraFromUser()
 
     def refreshNamedViews(self):
         root = self._captureManager.caseRoot()
@@ -3105,9 +3147,14 @@ class MainWindow(QMainWindow):
                 panel.setMode(SectionMode.SLICE)
             self._quickSection(toggle=False)
             return
+        cutting = False
         for index, plane in enumerate(panel.planes()):
             if plane.enabled:
                 panel._planeToggled(index, False)
+                cutting = True
+        if cutting:
+            # DP-9039. Its panel goes with the plane the view made.
+            MainWindow.closeSectionPanel(self)
         before, self._modeBeforeSlice = self._modeBeforeSlice, None
         if before is not None and panel.mode() is SectionMode.SLICE:
             panel.setMode(before)
@@ -3184,9 +3231,14 @@ class MainWindow(QMainWindow):
     def _refreshOverlayParts(self):
         """Keep the overlay a view of the actor state, never a second copy."""
         parts = []
-        for key, item in self._displayControl._items.items():
+        for key, item in _listedParts(self._displayControl._items):
             info = item.actorInfo()
             parts.append((key, info.name(), info.color(), info.isVisible()))
+        shown = getattr(self, '_overlayPartsShown', None)
+        if shown is not None and [part[0] for part in parts] \
+                != [part[0] for part in shown[0]]:
+            self.rebuildOverlayParts()                          # DP-9207
+            return
         self._viewportOverlay.updateParts(
             [(key, color, visible) for key, _name, color, visible in parts])
 
@@ -3199,7 +3251,7 @@ class MainWindow(QMainWindow):
         groups = {}
         roles = {}
         groupPath = getattr(self._displayControl, '_groupPath', None)
-        for key, item in self._displayControl._items.items():
+        for key, item in _listedParts(self._displayControl._items):
             info = item.actorInfo()
             parts.append((key, info.name(), info.color(), info.isVisible()))
             # DP-712. The rows file under the tree's own headings.
@@ -3302,6 +3354,11 @@ class MainWindow(QMainWindow):
                           'meshPartIds', None)
         ids = list(partIds()) if partIds is not None else []
         if ids:
+            # DP-9258. Seeded regions the picker offers are parts too: with
+            # one unticked its patches are hidden and the other is drawn.
+            seeded = getattr(self._meshManager, 'regionPartIds', None)
+            regions = list(seeded()) if seeded is not None else []
+            ids += regions if len(regions) > 1 else []
             return ids, self.tr('mesh parts')
         # DP-679. Not every row: a region seed marker is not a part.
         return countedPartIds(self._displayControl._items), self.tr('parts')
@@ -4885,6 +4942,11 @@ class MainWindow(QMainWindow):
             before = named()
             mode, entered = MainWindow._viewOnScreen(self)
             show(mode, entered=entered)
+            # DP-9083. A mesh drawn without a view being chosen shows its
+            # boundary too: the Surface opacity tool sets what is on screen.
+            from foammesh.rendering import actor_info
+            actor_info.setSurfaceTarget(
+                'mesh' if mode == view_modes.BOUNDARY else 'model')
             if named() != before:
                 MainWindow._refreshWorstValues(self)    # the caption too
 
@@ -5442,7 +5504,7 @@ class MainWindow(QMainWindow):
     def _caseLengthUnit(self) -> float:
         """Metres in one unit of the mesh on screen (Plan 39 VI5, F4c).
 
-        The geometry and a generated mesh are in metres; Mesh > Scale makes
+        The geometry and a generated mesh are in metres; Mesh\u00a0\u2192\u00a0Scale makes
         one unit ``1 / factor`` metres, and the case records that scale.
         """
         from foammesh.core.mesh import transform_record
@@ -5835,9 +5897,20 @@ class MainWindow(QMainWindow):
         info = self._displayControl.meshQualityInfo()
         info.clearHighlight()
         self._displayControl.cutTool().clearSection()
+        # DP-9068. The deviation's legend and panel go with its colouring.
+        cancel = getattr(self, '_cancelLiveDeviation', None)
+        if callable(cancel):
+            cancel()
+        hide = getattr(self, '_hideDeviationReadout', None)
         if self._meshManager is not None:
             self._meshManager.clearFailedCells()
             self._meshManager.clearFidelityColouring()
+        if callable(hide):
+            hide()
+        # DP-9097. Nor do the labels and marks of the cells stay.
+        views = getattr(self, '_qualityViews', None)
+        if views is not None:
+            views.reset()
         self._hideLayersGrownLegend()
         self._dropVolumeColour()
         pick = getattr(tool, 'setColourMeshChoice', None)
@@ -6071,12 +6144,13 @@ class MainWindow(QMainWindow):
         requested = tool.requestedFailedCellSet()
         sets = MainWindow._failedSets(self)
         names = list(sets or ())
-        stepped = getattr(self, '_failedCellSetIndex', -1) + 1
         # Off: asked for by name from the menu, or reached by stepping past
         # the last set. Wrapping to the first set again meant the only exit
         # from the overlay was reloading the mesh.
-        if requested == '' or (requested not in names and names
-                               and stepped >= len(names)):
+        # DP-9067. A second press takes the overlay off, as on the other
+        # switches; another set is picked from the button's menu.
+        shown = getattr(self, '_failedCellSetIndex', -1) >= 0
+        if requested == '' or (requested is None and shown):
             if self._meshManager is not None:
                 self._meshManager.clearFailedCells()
             self._failedCellSetIndex = -1
@@ -6099,23 +6173,16 @@ class MainWindow(QMainWindow):
             tool.setInspectionActive('failedCells', False)
             self.statusBar().showMessage(refusal, 12000)
             return
-        index = names.index(requested) if requested in names else stepped
+        index = names.index(requested) if requested in names else 0
         self._failedCellSetIndex = index
         name = names[index]
         ids = list(sets[name])
         self._meshManager.showFailedCells(ids, name)
         tool.setInspectionActive('failedCells', True)
         tool.setFailedCellSetShown(name)
-        if len(names) <= 1:
-            position = ''
-        elif index + 1 < len(names):
-            position = self.tr('  ({0} of {1} sets — press again for the next)'
-                               ).format(index + 1, len(names))
-        else:
-            # The last set. Saying "press again for the next" here promised a
-            # set that does not exist, which is how the wrap-round read.
-            position = self.tr('  ({0} of {1} sets — press again to clear)'
-                               ).format(index + 1, len(names))
+        position = '' if len(names) <= 1 else self.tr(
+            '  ({0} of {1} sets — the button\'s menu lists the others)'
+        ).format(index + 1, len(names))
         self.statusBar().showMessage(
             self.tr('{0}: {1:,} cells.').format(name, len(ids)) + position,
             10000)
@@ -6147,6 +6214,9 @@ class MainWindow(QMainWindow):
         button = getattr(self._renderingTool, '_captureButton', None)
         if button is not None and button.isVisible():
             popover.showBelow(button, within=self)
+            name = getattr(popover, 'nameEdit', None)        # DP-9367
+            if name is not None:
+                name.setFocus()
             return popover
         clear = self.clearRectOfView()
         if clear is not None and view.isVisible():
@@ -6702,6 +6772,57 @@ class MainWindow(QMainWindow):
         self._ui.regionAHost.setProperty(
             'compactMode', event.size().width() < 1000)
         super().resizeEvent(event)
+
+    def focusNextPrevChild(self, next_):                  # noqa: N802
+        """DP-9361. Tab walks the page's fields, Back and the main button,
+        then the other panels, the 3D view last: from it Tab goes to the
+        page's first field."""
+        held = self.focusWidget()
+        # A widget that is going away leaves the focus to Qt.
+        if held is not None and held.isVisible():
+            stops = self._tabStops()
+            if held in stops:
+                step = 1 if next_ else -1
+                stops[(stops.index(held) + step) % len(stops)].setFocus(
+                    Qt.FocusReason.TabFocusReason if next_
+                    else Qt.FocusReason.BacktabFocusReason)
+                return True
+        return super().focusNextPrevChild(next_)
+
+    def _tabStops(self) -> list:
+        """What Tab stops at, in order. Read off where the widgets stand, not
+        Qt's chain: a page builds its fields after the panels around it."""
+        column = getattr(self._ui, 'regionBPageColumn', None)
+        if column is None:
+            return []
+        buttons = [self._ui.wizardBackButton, self._ui.wizardProceedButton]
+        view = getattr(self._ui.renderingView, '_widget', None)
+        fields, rest = [], []
+        for widget in self.findChildren(QWidget):
+            if (not widget.focusPolicy() & Qt.FocusPolicy.TabFocus
+                    or widget.focusProxy() is not None
+                    or widget.window() is not self
+                    or not widget.isVisible() or not widget.isEnabled()
+                    or widget in buttons or widget == view):
+                continue
+            # The sheet's own head and Help buttons are not fields.
+            if (column.isAncestorOf(widget) and not widget.objectName()
+                    .startswith(('sheet', 'taskMoreMenu', 'helpPaneToggle'))):
+                fields.append(widget)
+            else:
+                rest.append(widget)
+
+        def place(widget):
+            point = widget.mapTo(self, QPoint(0, 0))
+            return point.y(), point.x()
+
+        stops = [*sorted(fields, key=place),
+                 *(button for button in buttons
+                   if button.isVisible() and button.isEnabled()),
+                 *sorted(rest, key=place)]
+        if isinstance(view, QWidget) and view.isVisible():
+            stops.append(view)
+        return stops
 
     def changeEvent(self, event):
         if event.type() == QEvent.Type.LanguageChange:
@@ -8323,7 +8444,7 @@ class MainWindow(QMainWindow):
         """DP-8050. The Quality step says what the check that accepted the
         mesh said of it, a warning included."""
         verdict = verdict if verdict.get('level') else with_level(verdict)
-        said = (str(verdict.get('levelLine') or '')
+        said = (for_mesher(verdict.get('levelLine'), MeshQualityTab._engine())
                 if verdict.get('level') in (GOOD, FAIR)
                 and not verdict.get('stale')
                 and not verdict.get('settingsMovedOn') else '')
@@ -8447,7 +8568,9 @@ class MainWindow(QMainWindow):
         self._outputTabs.show('quality')
         splitter = getattr(self._ui, 'regionCSplitter', None)
         if splitter is not None:
-            reveal_output_band(splitter)
+            reveal_output_band(splitter, minimum=details_height(
+                sum(splitter.sizes()[:2]),
+                readable_band_height(splitter.widget(1))))
 
     def refreshMeshVerdictSoon(self) -> None:
         """Schedule :meth:`refreshMeshVerdict` from synchronous code.
@@ -8853,6 +8976,9 @@ class MainWindow(QMainWindow):
         self._ui.actionUndo.setText(
             self.tr('&Undo {0}').format(snapshot.undo_label)
             if snapshot.undo_label else self.tr('&Undo'))
+        if MainWindow._typedPage(self) is not None:       # DP-9389
+            self._ui.actionUndo.setText(self.tr('&Undo typed values'))
+            self._ui.actionUndo.setEnabled(True)
         self._ui.actionRedo.setText(
             self.tr('&Redo {0}').format(snapshot.redo_label)
             if snapshot.redo_label else self.tr('&Redo'))
@@ -8954,12 +9080,26 @@ class MainWindow(QMainWindow):
         messages.warning(self, self.tr('Settings not saved') if typed
                          else self.tr('Step not taken'), str(result.message))
 
+    def _typedPage(self):
+        ask = getattr(getattr(self, '_stepManager', None),
+                      'shownTypedPage', None)
+        return ask() if callable(ask) else None
+
     def _undo(self):
         # C31-12. Undo used to call `undo_sync`, which reached
         # `facade.execute_sync` directly -- it neither queued behind whatever
         # write was in flight nor gave the window back. It is a scheduled
         # write like every other one now, and the status line is written when
         # the facade says what it undid.
+        # DP-9389: values typed and not applied are the last thing done
+        typed = MainWindow._typedPage(self)
+        if typed is not None:
+            typed.revert()
+            self.statusBar().showMessage(
+                self.tr('Took back the typed values, which were not applied '
+                        'yet.'), 3000)
+            self._updateMenuStates()
+            return
         label = app.facadeClient.history_status()['undo_label']
 
         def undone(result):
@@ -9020,6 +9160,16 @@ class MainWindow(QMainWindow):
         lines = []
         for item in history[-50:]:
             lines.append(MainWindow.historyLine(self, item))
+        # DP-9224. A case made with another's settings carries its history.
+        from foammesh.core.case import CaseMetadataError, load_case_metadata
+        try:
+            source = (load_case_metadata(app.project.path).provenance
+                      or {}).get('state_saved_from_name')
+        except (CaseMetadataError, AttributeError, OSError):
+            source = None
+        if source and lines:
+            lines.insert(0, self.tr('This case was made from {0}; its older '
+                                    'entries are from there.').format(source))
         return ('\n'.join(lines)
                 or self.tr('Nothing has been recorded in this case yet: no '
                            'settings changes, runs or exports.'))
@@ -9185,7 +9335,7 @@ class MainWindow(QMainWindow):
         # tab show: how good the mesh is, the one thing that matters most and
         # what to do about it.
         verdict = with_layer_coverage(verdict_of_payload(report_result.payload))
-        line = str(verdict.get('levelLine') or '')
+        line = for_mesher(verdict.get('levelLine'), MeshQualityTab._engine())
         self.statusBar().showMessage(line, 15000)
         MainWindow._appendConsole(self, '')
         MainWindow._sayInConsole(self, line)
@@ -9374,7 +9524,11 @@ class MainWindow(QMainWindow):
                     operation, detail), 8000)
         else:
             app.refreshWorkflowResolution()
-            self.statusBar().showMessage(self.tr('Mesh {0} completed.').format(operation), 5000)
+            # DP-9230. An outcome: the packing of the file does not write
+            # over the way back.
+            say_outcome(self.statusBar(), self.tr(
+                'Mesh {0} completed. Mesh\u00a0\u2192\u00a0Restore previous mesh brings the '
+                'old one back.').format(operation), 10000)
             if self._meshManager is not None:
                 await self._meshManager.load(0)
         self._updateMenuStates()
@@ -9401,13 +9555,26 @@ class MainWindow(QMainWindow):
         chosen a folder. And the folder a user actually had was refused by New
         for not being empty and by Open for not being a case.
         """
-        if app.project is None and not await self._startScratchCase():
+        made = app.project is None
+        if made and not await self._startScratchCase():
             return
         try:
-            await self._stepManager.openGeometryImport()
+            dialog = await self._stepManager.openGeometryImport()
+            if made and hasattr(dialog, 'rejected'):
+                # DP-9340: cancelled, the case made for it goes with it
+                dialog.rejected.connect(
+                    lambda: asyncio.ensure_future(
+                        MainWindow._closeUnused(self)))
         except (OSError, RuntimeError, ValueError) as error:
             await AsyncMessageBox().warning(
                 self, self.tr('Geometry import error'), str(error))
+
+    async def _closeUnused(self):
+        """DP-9340. Close the untitled case in which nothing was done."""
+        if app.project is None or app.db.getElements('geometry') \
+                or app.facadeClient.history_status().get('can_undo'):
+            return
+        await self._closeProject(saveChanges=False)
 
     def _creationRoute(self, engine_id=None, target_solver=None):
         """Plan 54 R1. The target and mesher a case is made with here.
@@ -9501,8 +9668,16 @@ class MainWindow(QMainWindow):
         cell_set = None
         subset_destination = None
         if operation is RepairOperation.SUBSET_CELLS:
-            cell_set, accepted = await dialogs.getTextAsync(
-                self, self.tr('Subset mesh'), self.tr('Existing cell-set name'))
+            # DP-9088. Offered from the case, not typed blind.
+            sets = await asyncio.to_thread(named_cell_sets, app.project.path)
+            if sets:
+                cell_set, accepted = await dialogs.getItemAsync(
+                    self, self.tr('Subset mesh'), self.tr('Cell set'), sets,
+                    0, False)
+            else:
+                cell_set, accepted = await dialogs.getTextAsync(
+                    self, self.tr('Subset mesh'),
+                    self.tr('Existing cell-set name'))
             if not accepted:
                 return
             parent = await dialogs.getExistingDirectoryAsync(
@@ -10035,6 +10210,16 @@ class MainWindow(QMainWindow):
                 self.tr('FoamMesh hand-off (*.foammesh)'))
         if not source:
             return False
+        if Path(source).is_file():
+            # DP-9138: a file that is no hand-off is said before the question
+            from foammesh.core.import_export import foammesh_import
+            try:
+                foammesh_import.describe_handoff(source)
+            except (foammesh_import.FoamMeshExportError, OSError,
+                    ValueError) as error:
+                await AsyncMessageBox().warning(
+                    self, self.tr('Mesh import error'), str(error))
+                return False
         confirmation = await messages.questionAsync(
             self, self.tr('Load FoamMesh hand-off'),
             self.tr('Replace the mesh of this case with the mesh in {0}? '
@@ -10413,6 +10598,8 @@ class MainWindow(QMainWindow):
                 f'{destination.name} is already there, so it was not '
                 f'written over.')
         root = MainWindow._workRoot(self)
+        # DP-9429. The window said nothing until the folder was ready.
+        copy.say(self.tr('Copying this case to {0}…').format(destination.name))
         try:
             staging = await asyncio.to_thread(
                 project_files.staging_folder, destination, work_root=root)
@@ -10424,7 +10611,6 @@ class MainWindow(QMainWindow):
             parameters['carry_history'] = True
         parameters['on_progress'] = copy.went
         try:
-            copy.say(self.tr('Copying this case…'))
             result = await app.facadeClient.run(operation, parameters)
             self._copyHolds = getattr(result, 'revisions', None)
             written = Path(result.payload[written_key])
@@ -10735,12 +10921,32 @@ class MainWindow(QMainWindow):
         back = self.__dict__.get('_copiedLeft') == str(path)
         if back:
             leftover = pf.LEFTOVER_ADOPT
+        # DP-9139. The answers to a file somebody else has open.
+        asked = asked_open.current()
+        how = {'read_only': bool(asked and asked.read_only),
+               'take_over': bool(asked and asked.take_over)}
+        # A case that was open for reading only comes back the same way.
+        if not ask and self.__dict__.get('_readOnlyFile') == str(path):
+            how['read_only'] = True
         while True:
             try:
                 session = await asyncio.to_thread(
                     project_files.open_file, path, work_root=root,
-                    leftover=leftover)
+                    leftover=leftover, **how)
             except pf.ProjectFileError as error:
+                if ask and error.code == 'open_elsewhere':
+                    if asked is not None and asked.by_program:
+                        # A connected program gives its answer in the call.
+                        reason = left_work._with_way_in(error)
+                        MainWindow._sayCaseNotOpened(self, reason)
+                        asked_open.refused(reason, error.code)
+                        case_coming.let_go(self)
+                        return None
+                    how = await MainWindow._askOpenElsewhere(self, error)
+                    if how is not None:
+                        continue
+                    case_coming.let_go(self)
+                    return None
                 if (ask and error.code == 'leftover_working_folder'
                         and leftover == pf.LEFTOVER_REFUSE):
                     newer = bool(error.details.get('file_is_newer'))
@@ -10786,6 +10992,10 @@ class MainWindow(QMainWindow):
                 await AsyncMessageBox().warning(
                     self, self.tr('Project open error'), error.message)
                 return None
+            if how['read_only']:
+                self._readOnlyFile = str(path)
+            elif self.__dict__.get('_readOnlyFile') == str(path):
+                del self._readOnlyFile
             if leftover == pf.LEFTOVER_ADOPT:
                 await asyncio.to_thread(session.work_recovered)
                 self._typedComesBack = str(session.working)     # DP-7949
@@ -10796,6 +11006,41 @@ class MainWindow(QMainWindow):
                 asked_open.left_work(state='discarded',
                                      project_file=str(session.path))
             return session.working
+
+    async def _askOpenElsewhere(self, error):
+        """DP-9139. What to do with a project file somebody else has open:
+        how to open it, or None to leave it closed."""
+        details = error.details
+        other = details['can_take_over']
+        text = self.tr(
+            '{0}\n\nYes: Open it for reading only; Save case as keeps your '
+            'changes in a file of their own\n').format(error.message)
+        buttons = (QMessageBox.StandardButton.Yes
+                   | QMessageBox.StandardButton.Cancel)
+        if other:
+            text += self.tr(
+                'No: Take it over, when FoamMesh on {0} is no longer '
+                'running\n').format(details['computer'])
+            buttons |= QMessageBox.StandardButton.No
+        text += self.tr('Cancel: Do not open the file')
+        while True:
+            choice = await AsyncMessageBox().question(
+                self, self.tr('Project is open elsewhere'), text, buttons,
+                QMessageBox.StandardButton.Cancel)
+            if choice == QMessageBox.StandardButton.Yes:
+                return {'read_only': True, 'take_over': False}
+            if choice != QMessageBox.StandardButton.No:
+                return None
+            sure = await AsyncMessageBox().question(
+                self, self.tr('Take the project over?'), self.tr(
+                    'Is FoamMesh on {0} really closed? If it still has the '
+                    'project open, one of you will lose work.').format(
+                        details['computer']),
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if sure == QMessageBox.StandardButton.Yes:
+                return {'read_only': False, 'take_over': True}
 
     async def _recoverInto(self, session, newer: bool):
         """The folder with the work of a stopped session, all of it, to be
@@ -12286,7 +12531,7 @@ class MainWindow(QMainWindow):
             dialog = StepHelpDialog(self.tr(written.title),
                                     self.tr(written.purpose),
                                     self.tr(written.prerequisites), self,
-                                    how_to=[self.tr(step)
+                                    task_id=setup, how_to=[self.tr(step)
                                             for step in written.how_to])
             self._dialog = dialog
             dialog.open()
@@ -13021,7 +13266,8 @@ class MainWindow(QMainWindow):
             progressDialog.open()
 
             progressDialog.setLabelText(self.tr(
-                'Saving FoamMesh state only; native geometry and mesh files are not copied'))
+                'Copying the settings and the geometry; the mesh is not '
+                'copied.'))
         # Plan 54 Addendum A (AA2). A new project's version is a .foammesh
         # file: the state is written into the file's working folder and
         # packed into the file.
@@ -13111,8 +13357,10 @@ class MainWindow(QMainWindow):
                 return {'saved': False, 'path': str(path), 'opened': False}
         if not answered:
             open_copy = await messages.questionAsync(
-                self, self.tr('State copy complete'),
-                self.tr('FoamMesh state was saved without native artifacts. Open it now?'),
+                self, self.tr('Settings copied'),
+                # DP-9120. In plain words.
+                self.tr('The settings and the geometry were copied to the new '
+                        'case, without a mesh. Open it now?'),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No)
             open_copy = open_copy == QMessageBox.StandardButton.Yes
@@ -13282,8 +13530,9 @@ class MainWindow(QMainWindow):
                 # DP-7798. Answered with the change it is reopened for.
                 confirm = QMessageBox.StandardButton.Ok
             elif saveChanges is None:
-                confirm = await AsyncMessageBox().question(
-                    self, self.tr('Save changed'),
+                box = AsyncMessageBox()
+                asked = box.question(
+                    self, self.tr('Save changes'),
                     MainWindow._saveQuestion(self, lost) + (self.tr(
                         '\n\nThis case was changed while the new version '
                         'was written. That change is not in the new '
@@ -13293,6 +13542,11 @@ class MainWindow(QMainWindow):
                     QMessageBox.StandardButton.Ok
                     | QMessageBox.StandardButton.Cancel
                     | QMessageBox.StandardButton.Discard)
+                # DP-9122. The button says what it does.
+                if (shown := getattr(box, '_mbox', None)) is not None:
+                    shown.button(QMessageBox.StandardButton.Ok).setText(
+                        self.tr('Save'))
+                confirm = await asked
             else:
                 confirm = (QMessageBox.StandardButton.Ok if saveChanges
                            else QMessageBox.StandardButton.Discard)
@@ -13790,6 +14044,8 @@ class MainWindow(QMainWindow):
         # ("the work is kept in its working folder") is for the person.
         closeNotices(self)
         drop_outcome(self.statusBar())                          # DP-8352
+        # DP-9193. An ended job's window stayed over the next project.
+        closeProgressWindowsOf(self, ended_only=True)
         from foammesh.view.gmsh_tools import mount
         mount.project_closed(self)
         from foammesh.view.main_window import window_api
@@ -13833,6 +14089,7 @@ class MainWindow(QMainWindow):
         self._overlayRebuildPending = False
         MainWindow._dropCaseDeviation(self)
         MainWindow._forgetViewMode(self)
+        MainWindow.closeSectionPanel(self)      # DP-9192
         # DP-7869. Nor is the list under the bell: its Go to would open a
         # step of the next case.
         bar = getattr(getattr(self, '_ui', None), 'statusbar', None)

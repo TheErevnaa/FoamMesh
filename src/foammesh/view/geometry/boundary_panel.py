@@ -68,7 +68,6 @@ SPLIT_ANGLE_RANGE = (1.0, 179.0)
 SPLIT_ANGLE_DIALOG_WIDTH = 360
 SPLIT_ANGLE_BOX_WIDTH = 110
 #: `_renameTarget`'s answer for a volume row, which this Rename refuses.
-VOLUME_ROW = object()
 
 
 def built_model_reason(tr, built) -> str:
@@ -333,10 +332,19 @@ class BoundaryOperations:
             text=chosen[0].get('name') or '', then=answered)
         return result[0] if result else None
 
+    def _splitRefusal(self, chosen) -> str:
+        """Why Split merged cannot act on *chosen*, or ``''`` if it can."""
+        if len(chosen) != 1:
+            return self.tr('Select one merged boundary to split.')
+        if int(chosen[0].get('member_count') or 1) < 2:
+            return self.tr('The selected boundary was not merged.')
+        return ''
+
     def _splitSelectedPatch(self):
         chosen = self._selectedPatches()
-        if len(chosen) != 1:
-            self._say(self.tr('Select one merged boundary to split.'))
+        why = self._splitRefusal(chosen)
+        if why:
+            self._say(why)
             return None
         return self._runPatchEdit('geometry.patches.split',
                                   {'patch_uuid': chosen[0].get('patch_uuid')})
@@ -577,6 +585,10 @@ class BoundaryActions(QWidget, BoundaryOperations):
             self._angleAction.setEnabled(why is None)
             if why:
                 self._angleAction.setToolTip(display_unit.in_text(why))
+            why = self._splitRefusal(self._selectedPatches())
+            self._splitAction.setEnabled(not why)        # DP-9169
+            if why:
+                self._splitAction.setToolTip(why)
 
     def _say(self, text, detail=None):
         text = display_unit.in_text(text)
@@ -721,9 +733,10 @@ class BoundaryActions(QWidget, BoundaryOperations):
                 'there is nothing to rename. Another edit may have removed '
                 'or replaced it.').format(key)
         if row.get('gType') == GeometryType.VOLUME.value:
-            # Intended (DP-820 audit): this Rename names boundaries. A volume
-            # is renamed in View/edit, where its dialog owns the name.
-            return None, VOLUME_ROW
+            # DP-9239. The body itself: geometry.rename takes its region and
+            # what is named after it along.
+            return {'name': str(row.get('name') or ''), 'tree_id': key,
+                    'body': True}, None
         chosen = self._selectedPatches()
         if len(chosen) == 1:
             # Plan 37 UF20 (F1). The rename is of this row, so the name it
@@ -737,14 +750,6 @@ class BoundaryActions(QWidget, BoundaryOperations):
 
     def _renameSelected(self):
         patch, why = self._renameTarget()
-        if why is VOLUME_ROW:
-            # Kept as the note the DP-820 audit pins: the row is a volume,
-            # and the note says where a volume is renamed.
-            self._say(self.tr('Select one boundary to rename.'),
-                      self.tr('The selected row is a volume. Rename a '
-                              'volume in View/edit; Rename here names '
-                              'boundaries.'))
-            return None
         if patch is None:
             messages.information(self, self.tr('Rename'), why)
             return None
@@ -754,9 +759,15 @@ class BoundaryActions(QWidget, BoundaryOperations):
             if accepted and name.strip():
                 result.append(self._renameTo(patch, name.strip()))
 
-        dialogs.getText(
-            self, self.tr('Rename boundary'), self.tr('Boundary name'),
-            text=str(patch.get('name') or ''), then=answered)
+        shown = str(patch.get('name') or '')
+        # DP-9239. Two calls, so that each prompt is a literal at its call.
+        if patch.get('body'):
+            dialogs.getText(self, self.tr('Rename body'), self.tr('Body name'),
+                            text=shown, then=answered)
+        else:
+            dialogs.getText(self, self.tr('Rename boundary'),
+                            self.tr('Boundary name'),
+                            text=shown, then=answered)
         return result[0] if result else None
 
 
@@ -801,6 +812,7 @@ class BoundaryPanel(QWidget, BoundaryOperations):
             QAbstractItemView.SelectionMode.ExtendedSelection)
         self._patchTable.itemChanged.connect(self._renamePatch)
         self._patchTable.itemSelectionChanged.connect(self._highlightPatches)
+        self._patchTable.itemSelectionChanged.connect(self._offerSplit)
         layout.addWidget(self._patchTable, 1)
         self.fitPatchTable()
 
@@ -926,6 +938,7 @@ class BoundaryPanel(QWidget, BoundaryOperations):
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                     self._patchTable.setItem(row, column, item)
         self.fitPatchTable()
+        self._offerSplit()
         if payload.get('single_boundary'):
             self._patchNote.setText(self.tr(
                 'The whole surface is one boundary, so no inlet or outlet can '
@@ -984,6 +997,12 @@ class BoundaryPanel(QWidget, BoundaryOperations):
                     self._patchTable.setItem(row, column, item)
         self.fitPatchTable()
         self._patchNote.setText(built_model_reason(self.tr, built))
+
+    def _offerSplit(self):
+        """DP-9169. Grey until a merged boundary is the one selected."""
+        why = self._splitRefusal(self._selectedPatches())
+        self._splitPatch.setEnabled(not why and self._splitByAngle.isEnabled())
+        self._splitPatch.setToolTip(why)
 
     def _highlightPatches(self):
         """Say in the viewport which face the selected row is.

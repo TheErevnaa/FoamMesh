@@ -10,8 +10,10 @@ and the making of a case (DP-7645) both ask ``plan_for_case``.
 """
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 from foammesh.core.quantities import count_text
 
@@ -103,27 +105,30 @@ class PresetPlan:
         return replace(self, left=left, fill={
             fid: value for fid, value in self.fill.items() if fid not in left})
 
-    def summary(self) -> str:
+    def summary(self, label=None) -> str:
         """The list shown after applying: what was filled, what was kept, and
         what a locked step kept the preset from setting."""
         title, fill, kept = PRESETS[self.key].title, self.fill, self.kept
+        name, said = _said(label)
         lines = [f'{title}: filled {count_text(len(fill), "field")}.']
-        lines += [f'  set {fid} = {value}' for fid, value in fill.items()]
+        lines += [f'  set {name(fid)} = {said(value)}'
+                  for fid, value in fill.items()]
         if kept:
             lines.append(f'Kept {len(kept)} you changed:')
-            lines += [f'  {fid} = {have} (preset: {want})'
+            lines += [f'  {name(fid)} = {said(have)} (preset: {said(want)})'
                       for fid, (have, want) in kept.items()]
-        lines += self._left_out()
+        lines += self._left_out(label)
         if self.other == SNAPPY_LEAVES_OUT:
             lines += self._unset_on_snappy()
         return '\n'.join(lines)
 
-    def _left_out(self) -> list[str]:
+    def _left_out(self, label=None) -> list[str]:
         """What was not set because its step is locked, one line per step."""
         values, lines = dict(PRESETS[self.key].values), []
+        name, said = _said(label)
         for step in dict.fromkeys(self.left.values()):
             held = [fid for fid, name in self.left.items() if name == step]
-            others = [f'{fid} = {values[fid]}' for fid in held
+            others = [f'{name(fid)} = {said(values[fid])}' for fid in held
                       if not fid.startswith(_FF)]
             if len(others) < len(held):
                 lines.append(
@@ -146,6 +151,41 @@ class PresetPlan:
                 'set them on the Layers step.'] if layers else []
 
 
+def _said(label):
+    """How a setting and its value are written. DP-9435: with *label*, by
+    their names on the pages and On or Off; without, by id."""
+    if label is None:
+        return str, str
+    return label, lambda value: (('On' if value else 'Off')
+                                 if isinstance(value, bool) else str(value))
+
+
+#: DP-9351. What the presets of a case have filled in, kept with the case: a
+#: value still at it was set by a preset, not by the person.
+FILLED_RECORD = ('foammesh', 'preset-filled.json')
+
+
+def read_filled(case_path) -> dict:
+    try:
+        record = json.loads(Path(case_path, *FILLED_RECORD).read_text(
+            encoding='utf-8'))
+    except (OSError, TypeError, ValueError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def remember_filled(case_path, fill: dict) -> None:
+    if not case_path or not fill:
+        return
+    path = Path(case_path, *FILLED_RECORD)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({**read_filled(case_path), **fill}),
+                        encoding='utf-8')
+    except (OSError, TypeError, ValueError):
+        pass                    # the next preset then keeps these values
+
+
 def preset_titles() -> dict[str, str]:
     return {key: preset.title for key, preset in PRESETS.items()}
 
@@ -165,7 +205,8 @@ def same_as_default(value, default) -> bool:
         return str(value) == str(default)
 
 
-def plan_preset(key: str, current: dict, defaults: dict) -> PresetPlan:
+def plan_preset(key: str, current: dict, defaults: dict,
+                filled: dict | None = None) -> PresetPlan:
     """Decide what ``key`` writes. ``current`` and ``defaults`` map field ids.
 
     A field is untouched when its current value equals its default. A field
@@ -179,14 +220,17 @@ def plan_preset(key: str, current: dict, defaults: dict) -> PresetPlan:
         have = current.get(field_id)
         if same_as_default(have, want):
             already.append(field_id)
-        elif same_as_default(have, defaults.get(field_id)):
+        elif (same_as_default(have, defaults.get(field_id))
+              or field_id in (filled or {})
+              and same_as_default(have, filled[field_id])):
             fill[field_id] = want
         else:
             kept[field_id] = (have, want)
     return PresetPlan(key, fill, kept, tuple(already))
 
 
-def plan_for_case(key: str, read, default) -> PresetPlan:
+def plan_for_case(key: str, read, default,
+                  filled: dict | None = None) -> PresetPlan:
     """:func:`plan_preset` for the case that *read* answers for.
 
     *read* takes the field ids and answers ``{field id: value}``; *default*
@@ -194,4 +238,5 @@ def plan_for_case(key: str, read, default) -> PresetPlan:
     """
     ids = tuple(field_id for field_id, _ in PRESETS[key].values)
     return plan_preset(key, read(ids),
-                       {field_id: default(field_id) for field_id in ids})
+                       {field_id: default(field_id) for field_id in ids},
+                       filled)

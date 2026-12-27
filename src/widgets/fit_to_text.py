@@ -11,8 +11,11 @@ label by label, which is what these helpers are for.
 """
 from __future__ import annotations
 
+import re
+import weakref
+
 from PySide6.QtCore import QRect, QSize, Qt
-from PySide6.QtWidgets import QHeaderView, QLayout, QSizePolicy
+from PySide6.QtWidgets import QHeaderView, QLabel, QLayout, QSizePolicy
 
 
 #: Room for a button's own frame and padding on top of its text.
@@ -56,6 +59,54 @@ def fit_headers(view, stretch_column: int | None = None,
             else QHeaderView.ResizeMode.ResizeToContents)
     header.setMinimumSectionSize(widest + padding)
     return view
+
+
+def keep_paths_narrow(label: QLabel) -> None:
+    """DP-9452. Let a label that is already made hold a long path the way
+    :class:`PathLabel` does; ``text()`` is what was set."""
+    ref = weakref.ref(label)        # no cycle that would keep the label
+
+    def say(text):
+        QLabel.setText(ref(), _breakable(text))
+
+    def said():
+        return QLabel.text(ref()).replace(_BREAK, '')
+
+    label.setText, label.text = say, said
+    say(said())
+
+
+_BREAK = '\u200b'
+
+
+def _breakable(text) -> str:
+    """*text* with a place to break after each separator of a path, but not
+    inside a tag of rich text, where "</a>" is read by Qt and not shown."""
+    parts = re.split(r'(<[^<>]*>)', str(text))
+    for index in range(0, len(parts), 2):
+        for mark in ('\\', '/', '_'):
+            parts[index] = parts[index].replace(mark, mark + _BREAK)
+    return ''.join(parts)
+
+
+class PathLabel(QLabel):
+    """DP-9238. A wrapping line that may hold a long path.
+
+    A path is one word to Qt, so it set the label's least width and pushed
+    the whole column sideways. It may break after each separator; ``text()``
+    is what was set.
+    """
+
+    def __init__(self, text: str = '', parent=None):
+        super().__init__(parent)
+        self.setWordWrap(True)
+        self.setText(text)
+
+    def setText(self, text) -> None:                         # noqa: N802
+        super().setText(_breakable(text))
+
+    def text(self) -> str:                                   # noqa: D102
+        return super().text().replace(_BREAK, '')
 
 
 class FlowLayout(QLayout):

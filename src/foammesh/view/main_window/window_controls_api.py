@@ -305,7 +305,7 @@ class WindowControlsMixin:
 
     # -- the help strip ----------------------------------------------------- #
 
-    def help(self, open=None) -> dict:                          # noqa: A002
+    def help(self, open=None, manual=None) -> dict:             # noqa: A002
         pane = getattr(getattr(self.window, '_ui', None), 'regionBHelpPane',
                        None)
         if pane is None:
@@ -313,8 +313,30 @@ class WindowControlsMixin:
             pane = self._find(HelpPane, 'the help strip')
         if open is not None:
             pane.setOpen(bool(open))
-        return {'open': pane.is_open(),
-                'name': pane.name_text(),
-                'explanation': pane.explanation_text(),
-                'keyword': pane.keyword_text(),
-                'link': pane.link_text()}
+        step, url = self._step_manual()
+        answer = {'open': pane.is_open(),
+                  'name': pane.name_text(),
+                  'explanation': pane.explanation_text(),
+                  'keyword': pane.keyword_text(),
+                  'link': pane.link_text(),
+                  'step': step, 'step_manual': url.toString() if step else ''}
+        if manual:
+            # DP-9360. The How to's "Open manual" link.
+            if not step:
+                raise LookupError('no step is on screen')
+            from PySide6.QtGui import QDesktopServices
+            answer['manual_opened'] = bool(QDesktopServices.openUrl(url))
+        return answer
+
+    def _step_manual(self):
+        """``(step id, its manual chapter)`` of the step on screen."""
+        from foammesh.core import documentation
+
+        page = getattr(self.window, '_currentStepPage', lambda: None)()
+        step = str(getattr(page, 'task_id', '') or '')
+        if not step:
+            step = str(getattr(self.window, '_currentSetupStep',
+                               lambda: None)() or '')
+        if step not in documentation.STEP_MANUAL_PAGES:
+            return '', None
+        return step, documentation.manual_step_url(step)

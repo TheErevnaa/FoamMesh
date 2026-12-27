@@ -44,6 +44,7 @@ from typing import Iterable, Mapping
 from foammesh.core.import_export import placement
 from foammesh.core.mesh import mesh_stage, moved_pairs, transform_record
 from foammesh.core.quality import asked_for, patch_identity as pid
+from foammesh.core.naming import humanise_option
 from foammesh.core.quantities import names_text
 from foammesh.db.surface_intent import REGION_EACH_SIDE
 from foammesh.support.foam_word import (
@@ -1336,6 +1337,10 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
                           == 'snappy'))
         if not imported and not extrusion:
             _check_lost(surfaces, source_case, fail, warnings)
+            _say_wall_sides(surfaces, relations, warnings)
+            if identity is not None and \
+                    (route or _route(source_case, identity)) == 'snappy':
+                _say_empty_openings(identity.entries, patches, warnings)
         if differs:
             warnings.append(
                 f'{_IMPORTED} It differs from the surfaces set in this '
@@ -1916,6 +1921,8 @@ _LEFT_OUT = ('its space is left out by an exclude point',
              'their space is left out by an exclude point')
 _ON_ZONE_FACES = ('the mesh goes through it into a cell zone',
                   'the mesh goes through them into a cell zone')
+_ON_A_SIDE = ('it lies on a side of the outer domain',
+              'they lie on a side of the outer domain')
 _ACCEPTED = ('the mesh was accepted without it',
              'the mesh was accepted without them')
 
@@ -1926,7 +1933,8 @@ def spoken_notes(summary) -> list[str]:
     not the one the project describes (DP-7508), which steps have not run on
     the mesh (DP-7807), and which surfaces have no patch in it (DP-8090)."""
     return [line for line in (summary or {}).get('warnings') or ()
-            if '2D mesh' in line or line.endswith((*_NO_PATCH, *_NO_FACES))
+            if '2D mesh' in line
+            or line.endswith((*_NO_PATCH, *_NO_FACES, _WALL_SIDE))
             or line.startswith((_IMPORTED, mesh_stage.NOT_FINISHED))]
 
 
@@ -1961,6 +1969,45 @@ def _kept_empty(patches) -> set[str]:
     faces = {patch['name'] for patch in patches if patch['nFaces']}
     return {patch['name'] for patch in patches
             if not patch['type'].startswith('nonConformal')} - coupled - faces
+
+
+def _say_empty_openings(entries, patches, warnings) -> None:
+    """DP-9250. A base grid face given as an inlet or an outlet that no
+    cell of the mesh reaches was handed on as if the flow could use it."""
+    held = {patch['name'] for patch in patches if patch.get('nFaces')}
+    there = {patch['name'] for patch in patches}
+    for item in entries:
+        purpose = getattr(item, 'category', None)
+        if getattr(item, 'origin', None) != 'background' \
+                or purpose not in ('inlet', 'outlet') \
+                or item.solver_name in held:
+            continue
+        warnings.append(
+            f'{humanise_option(purpose)} {item.display_name or item.solver_name}: '
+            'no cell of the mesh reaches this base grid face, '
+            f'{(_NO_FACES if item.solver_name in there else _NO_PATCH)[0]}')
+
+
+#: DP-9347. How the sentence about a periodic side of the type wall ends.
+_WALL_SIDE = 'set the type to patch in the surface settings and mesh again.'
+
+
+def _say_wall_sides(surfaces, relations, warnings) -> None:
+    """DP-9347. A side of a periodic pair that is still of the type wall
+    may be taken for a wall by a solver. The type is the person's, so it is
+    said and not changed."""
+    sides = {relation[side]['patchUuid'] for relation in relations
+             if relation['kind'] == PERIODIC
+             for side in ('owner', 'neighbour')}
+    walls = [item['displayName'] or item['solverName'] for item in surfaces
+             if item.get('patchUuid') in sides
+             and any(patch['type'] == 'wall'
+                     for patch in item.get('exportedPatches') or ())]
+    if walls:
+        warnings.append(
+            f'Periodic {"sides" if len(walls) > 1 else "side"} '
+            f'{names_text(walls)}: the type is wall, so a solver may take '
+            f'{"them" if len(walls) > 1 else "it"} for a wall; {_WALL_SIDE}')
 
 
 def _say_absent(absent, warnings) -> None:
@@ -2002,6 +2049,11 @@ def _absent_as_judged(surfaces, patches, intent, document, region_table,
     told = {item['solverName']: _ON_ZONE_FACES for item in asked
             if item['patchUuid'] in through
             and item['solverName'] not in there}
+    grounded = left_out.on_an_outer_side(source_case)           # DP-9111
+    told.update({
+        item['solverName']: _ON_A_SIDE for item in asked
+        if item['patchUuid'] in grounded and item['solverName'] not in there
+        and (item.get('purpose') or 'wall') in ('wall', 'unassigned')})
     asked = [item for item in asked if item['solverName'] not in told]
     if all(item['solverName'] in there for item in asked):
         return told
@@ -2578,6 +2630,18 @@ def run_surface_intent(run: Mapping | None) -> dict:
     return block if isinstance(block, dict) else {}
 
 
+def _run_statistics(run: Mapping | None) -> dict:
+    """What a kept Gmsh run measured, from its own manifest."""
+    from foammesh.core.gmsh.manifest import MANIFEST_NAME
+
+    try:
+        return json.loads((Path(str(run['run_path'])) / MANIFEST_NAME)
+                          .read_text(encoding='utf-8')).get(
+                              'statistics') or {}
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return {}
+
+
 def su2_mesh_refusal(run: Mapping | None, own_file: bool) -> str:
     """Why the mesh of the run is none for SU2, or ``''``.
 
@@ -2586,17 +2650,12 @@ def su2_mesh_refusal(run: Mapping | None, own_file: bool) -> str:
     is whether the run's own ``mesh.su2`` is copied: a section goes into any
     other file as a slab, in its own plane.
     """
-    from foammesh.core.gmsh.manifest import MANIFEST_NAME, su2_rules
+    from foammesh.core.gmsh.manifest import su2_rules
 
     job = _run_job(run)
     if not job:
         return ''
-    try:
-        statistics = json.loads((Path(str(run['run_path'])) / MANIFEST_NAME)
-                                .read_text(encoding='utf-8')).get(
-                                    'statistics') or {}
-    except (OSError, ValueError, AttributeError):
-        statistics = {}
+    statistics = _run_statistics(run)
     groups = statistics.get('groups') or {}
     solid = [str(name) for name in job.get('solidVolumes') or ()]
     meshed = groups.get('volumeGroupNames')
@@ -2674,15 +2733,21 @@ def su2_jumps(run: Mapping | None) -> list[dict]:
     One ``{'name', 'scope', 'kind', 'sides': [first, second]}`` per
     surface of the run's job that carries ``jump`` (an SU2 job only:
     ``core/gmsh/surface_roles.lowered_surface_intent``).
+
+    DP-9106. The wall two solids share, set on both of them, is one pair:
+    the run records the surface it was made of, and the other is left out.
     """
     found = []
+    made = [list(row.get('sides') or ()) for row in (_run_statistics(run).get(
+        'surfaceRoles') or {}).get('jumps') or ()]
     for surface in run_surface_intent(run).get('surfaces') or ():
         if not isinstance(surface, dict) or surface.get('state', VALID) \
                 != VALID:
             continue
         jump = surface.get('jump')
         sides = jump.get('sides') if isinstance(jump, dict) else None
-        if not isinstance(sides, list) or len(sides) != 2:
+        if not isinstance(sides, list) or len(sides) != 2 \
+                or (made and sides not in made):
             continue
         found.append({'name': str(surface.get('name') or ''),
                       'scope': str(surface.get('scope') or '') or None,

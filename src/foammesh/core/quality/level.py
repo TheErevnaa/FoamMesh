@@ -70,6 +70,10 @@ _LEAD = {
 }
 #: DP-8424. A good mesh of which a part was not looked at.
 GOOD_SO_FAR = 'Good, as far as it was checked.'
+#: DP-9170. A second-order mesh on the OpenFOAM target: no polyMesh is made.
+NO_POLYMESH = 'OpenFOAM cannot use this mesh.'
+#: DP-9427. The cells are fine, and a body has none.
+PART_WITHOUT_CELLS = 'Fair. Part of the model has no cells.'
 NOT_CHECKED = ('Not checked. Run Mesh → Mesh check to see how good this '
                'mesh is.')
 NOT_FINISHED = 'Not checked. The mesh check did not finish; run it again.'
@@ -78,6 +82,13 @@ NOT_FINISHED = 'Not checked. The mesh check did not finish; run it again.'
 _FINER = ('Smaller cells where the surface bends improve it: a smaller base '
           'cell size or a higher surface refinement level on snappyHexMesh, a '
           'smaller target size on Gmsh.')
+#: DP-9064. The same advice where the mesher is known.
+_FINER_FOR = {
+    'gmsh': 'Smaller cells where the surface bends improve it: a smaller '
+            'target size.',
+    'snappy': 'Smaller cells where the surface bends improve it: a smaller '
+              'base cell size or a higher surface refinement level.',
+}
 _LAYERS_NOTE = 'Boundary layers make thin cells on purpose.'
 
 #: One row per checkMesh metric: the words in the headline, the value it is
@@ -294,6 +305,14 @@ def _finding_point(finding: str, blocking: bool, counts: dict,
     text = str(finding or '').strip().rstrip('.')
     lowered = text.lower()
     count = _count_in(text)
+    from foammesh.core.quality.retained_regions import FINDING_PREFIX
+    if lowered.startswith(FINDING_PREFIX):
+        # DP-9363. It said to mesh again and no more; the same settings give
+        # the same pieces.
+        return _point(
+            UNUSABLE, text,
+            'On 5. Refinement raise the surface level of the walls, or mesh '
+            'around the body in a domain box.', order=1, key='blocking')
     if is_cannot_open(text):
         return _point(UNUSABLE, text, 'Correct what it names, then mesh '
                       'again.', order=0, key='blocking')         # DP-8911
@@ -442,7 +461,7 @@ def judge(verdict: dict | None) -> dict:
         from foammesh.core.quality.layer_report import NOT_GROWN_REMEDY
 
         line = str(verdict['layerLine'])
-        missing = 'not grown' in line
+        missing = 'not grown' in line or 'under half' in line
         points.append(_point(
             POOR if missing else FAIR, line[0].upper() + line[1:],
             verdict.get('layerAdvice') or (
@@ -479,6 +498,11 @@ def judge(verdict: dict | None) -> dict:
     if level == GOOD and verdict.get('notInMesh'):
         level = FAIR                    # DP-8968. A named boundary is missing.
     line = _sentence(level, points)
+    if verdict.get('withoutCells') and line.startswith(_LEAD[FAIR]):
+        line = PART_WITHOUT_CELLS + line[len(_LEAD[FAIR]):]     # DP-9427
+    if verdict.get('noPolyMesh') and level in (FAIR, POOR):
+        # DP-9170. Never "fine to use" or "the mesh runs" above no polyMesh.
+        line = f'{LEVEL_WORDS[level]}. {NO_POLYMESH}' + line[len(_LEAD[level]):]
     if verdict.get('notChecked') and line == _LEAD[GOOD]:
         line = GOOD_SO_FAR                                      # DP-8424
     short = points[0]['short'] if points else ''
@@ -590,6 +614,13 @@ def with_level(verdict: dict) -> dict:
                           or out.get('reason'))))
     out['reason'] = out['levelLine']
     return out
+
+
+def for_mesher(line: str, engine_id: str) -> str:
+    """*line* advising only the settings of the mesher *engine_id*."""
+    words = _FINER_FOR.get(str(engine_id or '').split('.')[0].split('_')[0]
+                           .replace('snappyhexmesh', 'snappy'))
+    return str(line or '').replace(_FINER, words) if words else str(line or '')
 
 
 def level_of(verdict: dict | None) -> str:

@@ -66,6 +66,13 @@ OPERATIONS = (
             'properties': {'x': {'type': 'number'}, 'y': {'type': 'number'},
                            'z': {'type': 'number'}}}),
     OperationDescriptor(
+        'gmsh.tools.undo_point', 'Undo the last point', 'case',
+        ImpactClass.FILE_PRODUCING,
+        summary='Take back the point built last, as Undo last point under '
+                'Place points does; refused when another step came after it. '
+                'Returns the points left.',
+        parameters_schema=_schema()),
+    OperationDescriptor(
         'gmsh.tools.partition', 'Partition colour and ghost cells', 'case',
         ImpactClass.FILE_PRODUCING,
         summary='Colour the mesh by partition and set '
@@ -153,6 +160,9 @@ def handlers():
         return _done(session, command, _call(
             session, 'place_point', p['x'], p['y'], p['z']))
 
+    async def undo_point(session, command):
+        return _done(session, command, _call(session, 'undo_point'))
+
     async def partition(session, command):
         p = dict(command.parameters or {})
         return _done(session, command, _call(session, 'partition', **{
@@ -183,6 +193,7 @@ def handlers():
         'gmsh.tools.bounding_boxes': boxes,
         'gmsh.tools.placement': placement,
         'gmsh.tools.place_point': place_point,
+        'gmsh.tools.undo_point': undo_point,
         'gmsh.tools.partition': partition,
         'gmsh.tools.previews': previews,
         'gmsh.tools.console': console,

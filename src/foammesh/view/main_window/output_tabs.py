@@ -317,6 +317,9 @@ class ConsoleHeader(QObject):
         row.addWidget(verdict, 0)
         row.addWidget(self._rule_verdict)
         row.addWidget(self.size_readout)
+        # DP-9161. A size in pixels that always stood beside Details says
+        # nothing about the mesh; it is not drawn.
+        self.size_readout.hide()
         row.addWidget(self.minimise_button)
         self._tools_row = row
         tabs.setCornerWidget(self.tools, Qt.Corner.TopRightCorner)

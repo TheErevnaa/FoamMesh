@@ -62,8 +62,10 @@ def install(window, menu) -> QMenu:
     menu.addMenu(sub)
 
     def enable():
+        from foammesh.app import app
         has_case = _client() is not None and _hasCase(_client())
-        effective.setEnabled(has_case)
+        # DP-9339. The empty window has no project to show the setup of.
+        effective.setEnabled(has_case and app.project is not None)
     sub.aboutToShow.connect(enable)
     return sub
 

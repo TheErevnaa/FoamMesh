@@ -7,9 +7,14 @@ from __future__ import annotations
 from dataclasses import dataclass, asdict
 import math
 
+from .derive import normalise_preset
+
 #: Plan 41 section 12.2 S2 defaults, as divisors of the model length L.
 HBULK_DIVISOR = 20.0
 HMIN_DIVISOR = 1000.0
+#: DP-9046. The mesh size Coarse starts with a larger minimum: on a 2 cm
+#: model L/1000 gave the run 18 million points for a grid of 13,000 cells.
+COARSE_HMIN_DIVISOR = 250.0
 DEFAULT_GRADATION = 1.1
 DEFAULT_NODES_PER_TWO_PI = 20
 DEFAULT_NODES_PER_GAP = 4
@@ -73,15 +78,18 @@ class SizeFieldInputs:
         return cls(**{k: v for k, v in dict(document).items() if k in names})
 
 
-def default_inputs(bounds=None, *, diagonal=None, typed=None,
+def default_inputs(bounds=None, *, diagonal=None, typed=None, preset=None,
                    **overrides) -> SizeFieldInputs:
     """Defaults from the extent: hbulk = L/20, hmin = L/1000, hmax = hbulk.
+    With the mesh size *preset* Coarse, hmin = L/250 (DP-9046).
 
     ``typed`` (name -> value) wins over a default and is never replaced; a
     size nobody typed moves to fit between those that are (DP-7549).
     """
     length = model_length(bounds, diagonal)
-    values = {'hbulk': length / HBULK_DIVISOR, 'hmin': length / HMIN_DIVISOR}
+    smallest = (COARSE_HMIN_DIVISOR
+                if normalise_preset(preset) == 'coarse' else HMIN_DIVISOR)
+    values = {'hbulk': length / HBULK_DIVISOR, 'hmin': length / smallest}
     values['hmax'] = values['hbulk']
     typed = {k: v for k, v in dict(typed or {}).items() if v not in (None, '')}
     for source in (overrides, typed):

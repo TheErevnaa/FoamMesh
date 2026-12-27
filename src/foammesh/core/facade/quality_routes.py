@@ -96,6 +96,22 @@ def terminal_check(target_solver) -> str:
             else NATIVE_CHECK)
 
 
+def other_check_refusal(target_solver, check) -> str:
+    """Why *check* is not offered for this solver, or '' when it is.
+
+    DP-9197, the user's decision of 27 December 2026: the SU2 check only for
+    SU2, checkMesh (the OpenFOAM check) only for OpenFOAM, which is also what
+    a project that chose no solver is.
+    """
+    if check == terminal_check(target_solver):
+        return ''
+    if check == SU2_READINESS_CHECK:
+        return ('The SU2 check is only for a mesh made for SU2, and this '
+                'project is meshed for OpenFOAM. Run checkMesh instead.')
+    return ('checkMesh is the OpenFOAM check, and this project is meshed for '
+            'SU2. Run the SU2 check instead.')
+
+
 def quality_checks_for(target_solver, engine_id=None) -> tuple[str, ...]:
     """The ordered checks this saved selection requires before progression.
 

@@ -262,6 +262,7 @@ async def launch(session, operations, *, allow_region_clash=False):
     """
     from foammesh.core.geometry import GeometryArtifactStore
     from foammesh.core.jobs import pipeline_cancel
+    from foammesh.core.mesh import spaces_left_out
     from foammesh.core.quality import retained_regions
 
     from . import errors, region_places
@@ -290,6 +291,8 @@ async def launch(session, operations, *, allow_region_clash=False):
         region_places._keep(session)
     if 'estimate' in told:
         retained_regions.write_estimate(session.case_path, told['estimate'])
+    if 'left_out' in told:
+        spaces_left_out.keep(session.case_path, told['left_out'])
     if 'refused' in told:
         kind, message, details = told['refused']
         raise getattr(errors, kind, PreconditionFailedError)(
@@ -328,6 +331,55 @@ def shared_walls(store, bodies) -> list[str]:
         logger.warning('the shared walls are looked for in the window: %s',
                        outcome.message)
     return _walls(store, bodies)
+
+
+def shared_surfaces(store) -> dict:
+    """``{patch uuid: name}`` of the surfaces that lie on a wall another
+    surface lies on too: the faces of the list that a shared wall is made of
+    (DP-9282). Empty for a large geometry, which is not read in the window."""
+    import numpy as np
+
+    from foammesh.core.geometry.patches.manifest import rows
+    from foammesh.core.quality.left_out import _Shells
+
+    if _large(store) is not None:
+        return {}
+    entries = [entry for entry in store.entries()
+               if not entry.get('interface_of')]
+    shells = _Shells(entries, store._polydata)
+    if not shells.size:
+        return {}
+    corners = np.round(shells.corners / (1e-6 * shells.size)).astype(np.int64)
+    ids = np.unique(corners.reshape(-1, 3), axis=0, return_inverse=True)[1]
+    triangles = np.sort(ids.reshape(-1, 3), axis=1)
+    _, where, count = np.unique(
+        triangles, axis=0, return_inverse=True, return_counts=True)
+    shared = count[where.reshape(-1)] > 1
+    names = {str(row.get('patch_uuid')): str(row.get('name'))
+             for row in rows(entries) if row.get('patch_uuid')}
+    found = {uuid: names[uuid] for uuid, held in shells.of_patch.items()
+             if uuid in names and shared[held].any()}
+    start = 0
+    for entry in entries:           # a file with no named surfaces is one
+        polydata = store._polydata(entry)
+        cells = 0 if polydata is None else polydata.GetNumberOfCells()
+        held = slice(start, start + cells)
+        start += cells
+        if (not any(str(one) in names for one, at in shells.of_patch.items()
+                    if len(at) and held.start <= at[0] < held.stop)
+                and shared[held].any()):
+            found[str(entry.get('geometry_id'))] = str(entry.get('name'))
+    return found
+
+
+def uncoupled_surfaces(geometry, surfaces: dict) -> dict:
+    """*surfaces* of :func:`shared_surfaces` without those given a role that
+    already says what the flow does there (DP-9093)."""
+    roled = {str(row.get('patchUuid')) for row in (geometry or {}).values()
+             if hasattr(row, 'get') and str(getattr(
+                 row.get('surfaceRole'), 'value', row.get('surfaceRole'))
+                 or '') not in ('', 'externalBoundary')}
+    return {uuid: name for uuid, name in surfaces.items() if uuid not in roled}
 
 
 def bodies_round(case_path, staged, points) -> dict | None:
@@ -491,6 +543,7 @@ def run(args: dict) -> dict:
 def _gone_through(operations, session, allow_region_clash) -> dict:
     """The questions of a run, and what the case's own process is to change
     in the case for them."""
+    from foammesh.core.mesh import spaces_left_out
     from foammesh.core.quality import retained_regions
 
     from . import region_places
@@ -506,6 +559,7 @@ def _gone_through(operations, session, allow_region_clash) -> dict:
     operations._place_default_region = placed
     retained_regions.write_estimate = (
         lambda _path, estimate: told.update(estimate=estimate))
+    spaces_left_out.keep = lambda _path, rows: told.update(left_out=rows)
     session._region_places_new = False
     try:
         told['warnings'] = asyncio.run(operations._snappy_seed_gate(

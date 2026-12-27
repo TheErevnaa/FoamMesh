@@ -259,7 +259,7 @@ class Project(QObject):
                                           self.state().dump_proposals())
 
     def saveStateAsCase(self, case_path, cancelled=None):
-        """Atomically create a state-only case; native artifacts are not copied.
+        """Atomically create a case of settings and geometry; no mesh is copied.
 
         ``cancelled`` is polled between the writes, from the worker thread
         this runs in (Plan 39 VI1, F6b). When it answers true the staging copy
@@ -286,8 +286,10 @@ class Project(QObject):
             self._writeHistory(sidecar, *history)
             self._copySizingProposals(staging)
             checkpoint()
+            self._copyGeometry(staging, checkpoint)
             save_case_metadata(staging, CaseMetadata(provenance={
                 'state_saved_from': str(self._path),
+                'state_saved_from_name': self.name(),        # DP-9224
                 'copy_policy': 'foammesh-state-only-no-native-artifacts',
             }))
             checkpoint()
@@ -296,6 +298,23 @@ class Project(QObject):
             shutil.rmtree(staging, ignore_errors=True)
             raise
         return destination
+
+    def _copyGeometry(self, case_path, checkpoint):
+        """DP-9426. Carry the imported geometry into the copy.
+
+        The settings name it, and the copy showed it in the tree with its
+        step locked while Preparation found none to prepare.
+        """
+        held = Path(self._path) / 'foammesh' / 'geometry'
+        if not held.is_dir():
+            return
+
+        def copy(source, target):
+            checkpoint()
+            return shutil.copy2(source, target)
+
+        shutil.copytree(held, Path(case_path) / 'foammesh' / 'geometry',
+                        copy_function=copy, dirs_exist_ok=True)
 
     def _copySizingProposals(self, case_path):
         """DP-6705. Carry ``foammesh/sizing/proposals.json`` into the copy.

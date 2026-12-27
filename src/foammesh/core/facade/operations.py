@@ -318,9 +318,11 @@ def _geometry_operations() -> list[OperationDescriptor]:
                                         'type': 'string',
                                         'description': 'length unit of a '
                                         'file that does not state its own. '
-                                        'Without it an STL or OBJ is read '
-                                        'in m and a BREP in mm; STEP and '
-                                        'IGES state theirs'},
+                                        'Required from a connected program '
+                                        'or the command line for STL, OBJ, '
+                                        'BREP and other unit-less files; the '
+                                        'refusal names a suggested unit. '
+                                        'STEP and IGES state theirs'},
                                     'tessellation': {},
                                     'engine_id': {'type': 'string',
                                                   'enum': ['snappy', 'gmsh']},

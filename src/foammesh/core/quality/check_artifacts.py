@@ -225,9 +225,10 @@ def requested_outputs(argv, wanted=None) -> dict:
                       "Write failed sets is off, so checkMesh wrote no point "
                       "sets; turn it on and check again", 'point sets'),
         SURFACE: entry('-writeSurfaces', 'write_surfaces',
-                       "Write problem-face surfaces is off, so checkMesh "
-                       "wrote the face and cell sets as label lists only; "
-                       "turn it on and check again to draw them",
+                       "Write the problem faces as a surface (under checkMesh "
+                       "report thresholds, Advanced) is off, so checkMesh wrote the face and "
+                       "cell sets as label lists only; turn it on and check "
+                       "again to draw them",
                        'surfaces'),
     }
 

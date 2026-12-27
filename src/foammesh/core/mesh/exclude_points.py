@@ -358,8 +358,9 @@ def preflight(points, *, seeds=(), domain=None, surfaces=None, field=None,
             report.findings.append(Finding(
                 SAME_SPACE_AS_SEED, ERROR if confirmed else WARNING,
                 f'exclude point {name} {_fmt(point)} is in the same space as '
-                f'region {", ".join(others)}; the seed wins, so the '
-                f'space is meshed, and the run fails'
+                f'region {", ".join(others)}; the seed wins, so that space '
+                f'cannot be left out and the run would fail. Move the point, or delete that '
+                f'region'
                 + ('' if confirmed else
                    ' (from the voxel labelling, which may miss a thin wall)'),
                 name, group['confidence']))

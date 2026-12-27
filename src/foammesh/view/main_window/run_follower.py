@@ -34,8 +34,8 @@ from foammesh.core.mesh.mesh_stage import step_name
 
 from .notification_centre import say_outcome
 from .run_narration import (
-    describe_result, layer_warning_lines, missing_lines, newest_log,
-    warning_lines)
+    describe_result, layer_warning_lines, missing_lines, moved_seed_lines,
+    newest_log, warning_lines)
 
 logger = logging.getLogger(__name__)
 
@@ -296,6 +296,7 @@ class RunFollower(QObject):
             payload = getattr(result, 'payload', None)
             for line in (warning_lines(payload)
                          + layer_warning_lines(payload)
+                         + moved_seed_lines(payload)         # DP-9187
                          + missing_lines(payload)):
                 _console_append(window, display_unit.in_text(line))
         window.showRunStatus(sentence, failed=failed, log=log)

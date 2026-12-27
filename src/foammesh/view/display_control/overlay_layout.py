@@ -156,11 +156,17 @@ class OverlayLayout:
                                     y1, left=True))
         out.update(self._stack_down(Slot.TOP_RIGHT, x1 - inset, top, x0, x1,
                                     y1, left=False))
+        # DP-9332. A stack from the bottom ends under the one from the top: a
+        # tall legend ran up behind the cell count in a short view.
+        def under(slot):
+            return max((out[item.key].bottom for item in self._in(slot)),
+                       default=y0)
+
         out.update(self._stack_up(Slot.BOTTOM_LEFT, x0 + inset,
-                                  y1 - inset - self.corner, x0, x1, y0,
-                                  left=True))
+                                  y1 - inset - self.corner, x0, x1,
+                                  under(Slot.TOP_LEFT), left=True))
         out.update(self._stack_up(Slot.BOTTOM_RIGHT, x1 - inset, y1 - inset,
-                                  x0, x1, y0, left=False))
+                                  x0, x1, under(Slot.TOP_RIGHT), left=False))
         return out
 
     def arrange(self, width: int, height: int) -> dict:

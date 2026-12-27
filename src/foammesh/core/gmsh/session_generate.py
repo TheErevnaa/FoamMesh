@@ -25,6 +25,7 @@ from . import export_writers
 from . import generate_actions as actions
 from . import option_catalogue as catalogue
 from . import session_surface as surface
+from .plan_derivation import CELL_SHAPE
 from .session import GmshSession, GmshSessionError, claim_idle_session
 
 
@@ -2120,10 +2121,16 @@ class GenerateController:
             if action_id in self.PASSES:
                 self._refuse_unreadable_rows()
                 self.ensure_geometry()
-            elif self._session is None or not self._session.alive:
+            else:
+                # DP-9298. After a Generate the mesh is on screen but not in
+                # the session: read it, as Plugins and Export do (DP-7169).
+                self.load_accepted_mesh_if_empty()
+            if action_id not in self.PASSES and (
+                    self._session is None or not self._session.alive):
                 stage = actions.Stage(action_id, actions.action(
                     action_id).title, ok=False,
-                    error='there is no mesh yet; generate one first')
+                    error='there is no mesh yet; generate one first, or run '
+                          'the 1D, 2D and 3D steps')
                 self.timeline.add(stage)
                 self._notify(stage)
                 return stage
@@ -2186,6 +2193,7 @@ class GenerateController:
                 self._notify(stage)
                 return stage
             held = self._hold_netgen_off() if volume else None
+            centres = False
 
             def once(again, accept):
                 fresh, self._unmeshed = self._unmeshed, False
@@ -2241,6 +2249,7 @@ class GenerateController:
 
             try:
                 while True:
+                    centres = volume and self._hold_centre_split()
                     stage = play_all()
                     if stage.ok and action_id in ('generate2d', 'generate3d',
                                                   'generate_all'):
@@ -2250,10 +2259,15 @@ class GenerateController:
                     if not (stage.ok and volume):
                         break
                     before = len(getattr(self.timeline, 'stages', ()) or ())
-                    if self._explicit_netgen_passes(timeout):
+                    passes = self._explicit_netgen_passes(timeout)
+                    if centres:
+                        self._split_about_centres(timeout)
+                        centres = False
+                    if passes:
                         self._after_netgen_passes(stage, before)
                     if self._refuse_layers_as_grown(
                             stage, before - 1, not refitted) is None:
+                        self._mend_poor_cells(stage)
                         break
                     refitted = True
                     if held is not None:
@@ -2265,6 +2279,8 @@ class GenerateController:
                 raise RuntimeError(explained) from error
             finally:
                 self._give_netgen_back(held)
+                if centres:
+                    self._centre_split_option(BARYCENTRIC)
             if self._surface_faults.get('stopped'):
                 self._meshed_with = settings
             if stage.ok and action_id in self.PASSES:
@@ -2626,6 +2642,68 @@ class GenerateController:
                 break
             done += 1
         return done
+
+    def _mend_poor_cells(self, stage) -> None:
+        """DP-9210. A few flat cells must not make the whole mesh Poor: as a
+        run does, the step repairs them and says what it did. A mesh that is
+        not Poor is left alone."""
+        if not self._stage_on:
+            return
+        done = self._session.call('session.mend_poor_cells')
+        if not done:
+            return
+        was_said = actions.inverted_notes(stage.after)
+        quality = self._session.call('session.measure')
+        stage.after = dict(actions._summary(self._session.state()),
+                           quality=quality)
+        stage.notes = (*(note for note in stage.notes
+                         if note not in was_said), done['note'],
+                       *actions.inverted_notes(stage.after))
+
+    def _centre_split_option(self, value) -> None:
+        try:
+            self._session.call('option.setNumber',
+                               'Mesh.SubdivisionAlgorithm', float(value))
+        except Exception:                                # noqa: BLE001
+            pass                # a session that died is rebuilt with its ops
+
+    def _hold_centre_split(self) -> bool:
+        """DP-9105. The barycentric split is made after the explicit Netgen
+        passes, which make the cells anew and so undid it, here as in a run
+        (``runner_v1.generate``). True when it was held back."""
+        quality = self.page_intent().get('quality') or {}
+        if (self._session is None
+                or int(quality.get('netgenPasses', 0) or 0) < 1
+                or not bool(quality.get('optimize', True))
+                or self.embeds_role_sheets()):
+            return False
+        try:
+            if float(self._session.call(
+                    'option.getNumber',
+                    'Mesh.SubdivisionAlgorithm')) != BARYCENTRIC:
+                return False
+        except Exception:                                # noqa: BLE001
+            return False
+        self._centre_split_option(0)
+        return True
+
+    def _split_about_centres(self, timeout) -> None:
+        """DP-9105. What :meth:`_hold_centre_split` held back."""
+        order = int((self.page_intent().get('export') or {}).get(
+            'elementOrder', 1) or 1)
+        self._centre_split_option(BARYCENTRIC)
+        if order > 1:
+            self._session.call('model.mesh.setOrder', 1)
+        split = actions.run(
+            self._session, 'subdivide',
+            {'Mesh.SubdivisionAlgorithm': BARYCENTRIC},
+            timeline=self.timeline, measure=True, timeout=timeout)
+        if split.ok and order > 1:
+            split = actions.run(
+                self._session, 'set_order', {'order': order},
+                timeline=self.timeline, measure=True, timeout=timeout)
+        if not split.ok:
+            raise RuntimeError(split.error)
 
     def _after_netgen_passes(self, stage, before: int) -> None:
         """DP-7223. The volume stage reports the mesh its Netgen passes left.
@@ -3707,6 +3785,8 @@ def _startup_key() -> tuple:
 
 
 #: DP-6545. The roles ``stages/roles.py`` embeds in a volume.
+#: ``Mesh.SubdivisionAlgorithm`` of "Split every cell about its centre".
+BARYCENTRIC = CELL_SHAPE['barycentric']
 EMBEDDED_ROLES = ('internalFace', 'blockingBaffle')
 
 

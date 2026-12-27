@@ -227,6 +227,32 @@ class RefinementMembership(QWidget):
             entries.append((gId, label, group is not None and owner == group))
         return entries
 
+    def _heldElsewhere(self, configuration, group) -> str:
+        """DP-9042. The rows left off the list because another group has
+        them, each with that group's name, or ''."""
+        rows = geometry_rows(configuration)
+        groups = ((configuration or {}).get('castellation') or {}).get(
+            'refinementSurfaces' if self._kind == SURFACE
+            else 'refinementVolumes') or {}
+        named = {_key(key): str((value or {}).get('groupName') or key)
+                 for key, value in groups.items()}
+        found = []
+        for gId, row in sorted(rows.items(), key=_order):
+            owner = _key(row.get('castellationGroup'))
+            if (row.get('gType') != self._kind or owner not in named
+                    or owner == group
+                    or (self._kind == SURFACE
+                        and self._merged.isFollower(gId))):
+                continue
+            label = readable_geometry_name(
+                row.get('name'), path=row.get('path'),
+                parent=rows.get(_key(row.get('volume')) or '', {}).get('name'))
+            found.append(self.tr('{0} (in "{1}")').format(
+                self._merged.nameFor(gId, label), named[owner]))
+        if not found:
+            return ''
+        return self.tr('In other groups: {0}.').format(', '.join(found))
+
     def load(self, group=None) -> None:
         """Show the rows open to *group*, checking the ones bound to it."""
         group = _key(group)
@@ -247,10 +273,13 @@ class RefinementMembership(QWidget):
             if checked:
                 self._initial.add(gId)
         empty = self.list.count() == 0
+        held = '' if empty else self._heldElsewhere(configuration, group)
         if empty:
             self._empty.setText(
                 self._emptyText(self._holders(configuration)))
-        self._empty.setVisible(empty)
+        else:
+            self._empty.setText(held)
+        self._empty.setVisible(empty or bool(held))
         self.list.setVisible(self.list.count() > 0)
         self.pick.setVisible(self.list.count() > 0)
         self.pick.refresh()

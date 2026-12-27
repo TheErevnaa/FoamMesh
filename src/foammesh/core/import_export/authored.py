@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, replace
+import json
 import logging
 import re
 import shutil
@@ -21,6 +22,7 @@ from resources import resource
 
 from foammesh.core.engine.interface_intent import joined_bodies
 from foammesh.core.import_export import path_bytes, record_export_event
+from foammesh.core.import_export.service import mesh_content_mark
 from foammesh.core.import_export import couplings as couplings_module
 from foammesh.core.import_export import zone_split
 from foammesh.core.import_export.split_leftovers import SplitLeftovers
@@ -117,6 +119,11 @@ class _ExportLayout:
 
     def isParallelOn(self) -> bool:
         return int(self.cores) > 1
+
+
+#: DP-9296. Source meshes (content fingerprints) whose cells were all found
+#: to have a volume: the second export of one press does not read it again.
+_CELLS_HAVE_VOLUME: set[str] = set()
 
 
 #: The time directory every export step moves the mesh through.
@@ -765,6 +772,38 @@ def _exportLayout(session) -> _ExportLayout:
     return declared
 
 
+def _rootHoldsTheWholeMesh(case_path) -> bool:
+    """DP-9296. Whether the case's own ``constant/polyMesh`` is the mesh its
+    processor cases hold, so it is exported as it stands.
+
+    The record written when the pieces were joined (or split off) names the
+    case mesh they stand for. It is not believed for another case mesh, for
+    pieces written after it, or for a join that has still to be made."""
+    from foammesh.core.jobs.run_records import (DECOMPOSITION_RECORD,
+                                                PENDING_GATHER)
+    from foammesh.core.workflow.task_state_store import mesh_identity
+    case_path = Path(case_path)
+    case_root = _case_root(case_path)
+    record = case_path.joinpath(*DECOMPOSITION_RECORD)
+    try:
+        identity = json.loads(
+            record.read_text(encoding='utf-8'))['root_identity']
+        recorded_at = record.stat().st_mtime
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if (not identity or case_path.joinpath(*PENDING_GATHER).exists()
+            or identity != mesh_identity(case_root)
+            or _mesh_at(case_root)
+            != case_root / Directory.CONSTANT_DIRECTORY_NAME):
+        return False
+    pieces = 0
+    while (mesh := _mesh_at(case_root / f'processor{pieces}')) is not None:
+        if _mesh_written_at(mesh) > recorded_at:
+            return False
+        pieces += 1
+    return True
+
+
 def _mesh_written_at(directory) -> float:
     """When the mesh under *directory* (``constant`` or a time) was written."""
     mesh = Path(directory) / Directory.POLY_MESH_DIRECTORY_NAME
@@ -916,6 +955,7 @@ def export_record(entries, *, project_file: bool = False) -> dict:
     details = dict(latest.get('details') or {})
     return {
         'entry_id': str(latest.get('operation'))[len(EXPORT_EVENT_PREFIX):],
+        'mesh_mark': str(details.get('mesh_mark') or ''),
         'destination': str(details.get('destination') or ''),
         'run_id': str(details.get('mesh_layout_run_id')
                       or details.get('run_id') or ''),
@@ -924,12 +964,23 @@ def export_record(entries, *, project_file: bool = False) -> dict:
         'decomposed': bool(details.get('decomposed')),
         'cores': int(details.get('cores') or 1),
         'total_bytes': int(details.get('total_bytes') or 0),
+        'case': str(details.get('case') or ''),
         'timestamp': str(latest.get('timestamp') or ''),
         'history_entry_id': str(latest.get('entry_id') or ''),
         # DP-6678. What that export said of its non-conformal couples: a
         # sentence for each that joined with low coverage.
         'notes': [str(note) for note in details.get('notes') or ()],
     }
+
+
+def export_of_an_earlier_mesh(record, case_path) -> bool:
+    """DP-9410. Whether the case's mesh is another one than the one the
+    record's export wrote. ``False`` when either cannot be told."""
+    written = str((record or {}).get('mesh_mark') or '')
+    if not written or case_path is None:
+        return False
+    now = mesh_content_mark(case_path)
+    return bool(now) and now != written
 
 
 def export_destination_missing(record) -> bool:
@@ -1947,13 +1998,21 @@ class AuthoredExportService:
         db = session.state.db
         case_root = _case_root(session.case_path)
         file_system = FileSystem(session.case_path, case_root=case_root)
-        parallel = _exportLayout(session)
+        #: The layout the run meshed in, which the records name.
+        meshed = _exportLayout(session)
+        # DP-9296. Pieces that were joined already are not joined again: it
+        # took minutes, once for the folder and once more for the project.
+        parallel = (
+            _ExportLayout(1, meshed.run_id, meshed.source)
+            if meshed.isParallelOn() and await asyncio.to_thread(
+                _rootHoldsTheWholeMesh, session.case_path)
+            else meshed)
 
         def progress(message):
             _checkCancelled(session)
             if on_progress is not None:
                 on_progress(message)
-        mesh_layout = _meshLayout(parallel, db)
+        mesh_layout = _meshLayout(meshed, db)
 
         # DP-6058. On Gmsh the regions are the typed solids.
         regions = export_regions(db)
@@ -2320,8 +2379,13 @@ class AuthoredExportService:
                         session, 'collapseEdges', (),
                         cwd=exported.caseRoot(), on_line=on_line)
 
-            await asyncio.to_thread(_refuseCellsWithoutVolume, exported,
-                                    regions)
+            if not kept_from or kept_from not in _CELLS_HAVE_VOLUME:
+                # DP-9296. Seconds to minutes on a large mesh: it is named.
+                progress('Checking cell volumes')
+                await asyncio.to_thread(_refuseCellsWithoutVolume, exported,
+                                        regions)
+                if kept_from:
+                    _CELLS_HAVE_VOLUME.add(kept_from)
             # Only the staged time directory is ours to delete; when
             # splitMeshRegions wrote into `constant` that is the source case's own
             # directory, and the region meshes have already been moved out of it.
@@ -2376,4 +2440,4 @@ class AuthoredExportService:
             extrusion=extrusion,
             kept_from=kept_from if not coverage else '',
             layout=export_layout_details(
-                parallel.source, parallel.run_id, parallel.np(), False))
+                meshed.source, meshed.run_id, meshed.np(), False))

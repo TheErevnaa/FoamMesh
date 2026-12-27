@@ -13,6 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 
+from foammesh.core.geometry import nested_zones
 from foammesh.core.meshing import walls_default
 from foammesh.core.project import Event, Source
 
@@ -319,30 +320,76 @@ _PERIODIC_PAGE_SOURCE = 'gmsh/periodicPairs/'
 _PERIODIC_PAGE_TASKS = ('gmsh.periodic', 'gmsh.compute')
 
 
-def _periodic_page_relation(descriptor, changed: str, data) -> bool:
-    """Whether *changed* is in a relation that mirrors a Periodic page pair
-    (on both sides of the edit, where the relation is on both).
+#: DP-9054. A periodic pair of the Geometry page: the row and the relation
+#: that mirrors it. It joins two prepared surfaces, so on Gmsh it can only be
+#: made after Geometry is finished, and Proceed had locked the step by then.
+#: Only a mesh made from the pairs locks one.
+_GEOMETRY_PAIR_ROOT = 'interfacePairs'
+#: The steps whose published result holds such a pair.
+_GEOMETRY_PAIR_MESHED = ('gmsh.periodic', 'gmsh.describe_geometry',
+                         'gmsh.compute')
 
-    Asked of the workflow, not of the engine's name: only a workflow that has
-    the Periodic page's step locks a pair with it."""
+
+def periodic_pairs_open(session) -> bool:
+    """DP-9054. Whether the periodic pairs of a locked Geometry page can
+    still be changed: the workflow is one that locks them with the mesh only,
+    and no run has made one. The page asks this before it shuts them."""
+    found = _locked_tasks_of(session)
+    if found is None:
+        return False
+    _engine_id, descriptor, locked = found
+    steps = {getattr(task, 'task_id', None) for task in descriptor.tasks}
+    if not steps.intersection(_PERIODIC_PAGE_TASKS):
+        return False
+    meshed = getattr(locked, 'published', locked)
+    return not any(task in meshed for task in _GEOMETRY_PAIR_MESHED)
+
+
+def _periodic_pair_lock(descriptor, changed: str, data, locked):
+    """The locked task that holds *changed*, where it is in a periodic pair;
+    ``None`` when none does, ``_UNMATCHED`` when it is in no periodic pair.
+
+    The pair is one on both sides of the edit, where it is on both. Asked of
+    the workflow, not of the engine's name: only a workflow that has the
+    Periodic page's step locks a pair with it."""
     parts = str(changed).strip('/').split('/')
     steps = {getattr(task, 'task_id', None)
              for task in (getattr(descriptor, 'tasks', None) or ())}
     if (not steps.intersection(_PERIODIC_PAGE_TASKS) or len(parts) < 2
-            or parts[0] != 'surfaceRelations'
+            or parts[0] not in ('surfaceRelations', _GEOMETRY_PAIR_ROOT)
             or str(getattr(data, '_base', '') or '').strip('/')):
-        return False
-    sources = []
+        return _UNMATCHED
+    pairs = []
     for held in (getattr(data, '_baseline', None),
                  getattr(data, '_content', None)):
-        rows = held.get('surfaceRelations') if isinstance(held, dict) else None
+        rows = held.get(parts[0]) if isinstance(held, dict) else None
         if not isinstance(rows, dict):
             continue
         for key, row in rows.items():
             if str(key) == parts[1] and isinstance(row, dict):
-                sources.append(str(row.get('legacySource') or ''))
-    return bool(sources) and all(
-        source.startswith(_PERIODIC_PAGE_SOURCE) for source in sources)
+                pairs.append(row)
+
+    def text(row, key):
+        value = row.get(key)
+        return str(getattr(value, 'value', value) or '')
+
+    if not pairs:
+        return _UNMATCHED
+    if parts[0] == 'surfaceRelations':
+        sources = [text(row, 'legacySource') for row in pairs]
+        if all(item.startswith(_PERIODIC_PAGE_SOURCE) for item in sources):
+            return next((task for task in _PERIODIC_PAGE_TASKS
+                         if task in locked), None)
+        mine = all(item.startswith(_GEOMETRY_PAIR_ROOT + '/')
+                   for item in sources) and all(
+            text(row, 'kind') == 'periodic' for row in pairs)
+    else:
+        mine = all(text(row, 'coupling') == 'cyclic' for row in pairs)
+    if not mine:
+        return _UNMATCHED
+    meshed = getattr(locked, 'published', locked)
+    return next((task for task in _GEOMETRY_PAIR_MESHED if task in meshed),
+                None)
 
 
 def _changed_geometry_files(session, data) -> list:
@@ -899,10 +946,10 @@ def _locked_hits(session, data, engine_id, descriptor, locked) -> dict:
     hits: dict = {}
     for changed in _changed_paths(data):
         item_task = _item_lock_task(engine_id, changed, locked)
-        if (item_task not in (None, _UNMATCHED)
-                and _periodic_page_relation(descriptor, changed, data)):
-            item_task = next((task for task in _PERIODIC_PAGE_TASKS
-                              if task in locked), None)
+        if item_task not in (None, _UNMATCHED):
+            pair_task = _periodic_pair_lock(descriptor, changed, data, locked)
+            if pair_task is not _UNMATCHED:
+                item_task = pair_task
         if item_task is not _UNMATCHED:
             if item_task is not None:
                 hits.setdefault(item_task, []).append(changed)
@@ -1116,6 +1163,25 @@ def _locked_tasks_of(session):
         locked.published = frozenset(locked)
     locked.store = store
     return engine_id, descriptor, locked
+
+
+#: The fields that make a shape a cell zone, or move it.
+_ZONE_FIELDS = ('cfdType', 'shape', 'point1', 'point2', 'radius')
+
+
+def _refuse_zone_in_zone(session, data, key, changed) -> None:
+    """DP-9411: snappy gives a zone inside a zone no cells."""
+    from foammesh.core.engine.registry import ENGINE_REGISTRY
+    engine_id = _session_engine(session)
+    # A project that has not chosen its mesher yet has 'unselected' here.
+    empties = engine_id not in (None, '', 'unselected') and getattr(
+        ENGINE_REGISTRY.get(engine_id), 'empties_nested_zones', False)
+    if not empties or not any(
+            str(path).split('/')[0] in _ZONE_FIELDS for path in changed):
+        return
+    why = nested_zones.refusal(data.getElements('geometry'), str(key))
+    if why:
+        raise ValidationFailedError(why, details={'error': 'zone_in_zone'})
 
 
 class _LockedTasks(set):
@@ -1981,7 +2047,8 @@ class FoamMeshFacade:
 
     def open_case(self, path, *, read_only_on_lock: bool = True,
                   attach_presentation: bool = False,
-                  leftover: str | None = None) -> CaseSession:
+                  leftover: str | None = None, read_only: bool = False,
+                  take_over: bool = False) -> CaseSession:
         """Open an existing case and attach a persistent session (open_project).
 
         Plan 54 Addendum A (AA4). *path* may be a ``.foammesh`` version
@@ -1993,6 +2060,10 @@ class FoamMeshFacade:
         DP-7759. *leftover* answers for unsaved work a stopped session left:
         ``recover`` or ``discard``. ``session.left_work`` says what became
         of it, or that it still waits.
+
+        DP-9139. A file that somebody else has open is refused
+        (``open_elsewhere``); *read_only* opens it so that nothing is saved
+        into it, and *take_over* opens a file another PC left open.
         """
         from foammesh.core.case import project_files
 
@@ -2021,7 +2092,8 @@ class FoamMeshFacade:
             if target.kind == 'other':
                 raise PreconditionFailedError(target.refusal, details={
                     'path': str(path), 'code': 'not_a_project_file'})
-            held, note = left_work.open_file(path, leftover)
+            held, note = left_work.open_file(
+                path, leftover, read_only=read_only, take_over=take_over)
             try:
                 session = self.open_case(
                     held.working, read_only_on_lock=read_only_on_lock,
@@ -2961,6 +3033,8 @@ class FoamMeshFacade:
                                  None, normalized, created=True)
             self._validate_collection_scope(
                 session, collection_id, normalized)
+            self._refuse_unknown_surface_reference(
+                session, collection_id, normalized)
             self._stamp_surface_reference(session, collection_id, normalized)
             data = session.state.checkout()
             if collection_id == 'geometry.items':
@@ -3003,6 +3077,8 @@ class FoamMeshFacade:
                 from foammesh.core.geometry.rows import add_primitive_surfaces
                 surfaces = add_primitive_surfaces(
                     data, key, normalized['name'], normalized['shape'])
+            if collection_id == 'geometry.items':
+                _refuse_zone_in_zone(session, data, key, normalized)
             _ask_again(session, data)
             skipped = _skipped_steps_set(session, command, data)
             transaction = session.state.commit(
@@ -3080,6 +3156,11 @@ class FoamMeshFacade:
                         f'{adapter.storage_path}/{key}/form'))
             self._validate_collection_scope(
                 session, collection_id, normalized)
+            self._refuse_unknown_surface_reference(
+                session, collection_id, normalized,
+                stored=data.getValue(
+                    f'{adapter.storage_path}/{key}/surfaceRef')
+                if collection_id == 'gmsh.surface_sizes.controls' else '')
             self._stamp_surface_reference(session, collection_id, normalized)
             surface_issues = None
             if collection_id == 'geometry.items':
@@ -3100,6 +3181,8 @@ class FoamMeshFacade:
                 imported_surfaces.give_surface(session, data, key)  # DP-7758
             if intent_edit is not None:
                 surface_issues = write_surface_edit(data, [key], intent_edit)
+            if collection_id == 'geometry.items':
+                _refuse_zone_in_zone(session, data, key, normalized)
             self._validate_collection_row(
                 collection_id, data, f'{adapter.storage_path}/{key}',
                 normalized)
@@ -3392,6 +3475,10 @@ class FoamMeshFacade:
                         'remedy': conflict['remedy']})
             FoamMeshFacade._validate_shape_numbers(data, row_path, normalized)
             return
+        if collection_id.startswith('base_grid.'):
+            FoamMeshFacade._validate_base_grid_row(
+                collection_id, data, row_path, normalized or {})
+            return
         # LY13-D1 (DP-2370..): what the legacy dialogs refused at entry.
         FoamMeshFacade._validate_group_name(collection_id, data, row_path,
                                             normalized)
@@ -3418,13 +3505,74 @@ class FoamMeshFacade:
                 f'Minimum level ({int(minimum)}) cannot be above Maximum level '
                 f'({int(maximum)}): snappyHexMesh refines a surface between the '
                 'two, so the minimum must be 0 to the maximum. Raise the '
-                'Maximum level first, then the Minimum level, or send both '
-                'in one edit',
+                'Maximum level first, then the Minimum level.',
                 details={'collection': collection_id,
                          'field': 'surface_refinement.minimum_level',
                          'error': 'minimum_above_maximum',
                          'minimum_level': int(minimum),
                          'maximum_level': int(maximum)})
+
+    @staticmethod
+    def _validate_base_grid_row(collection_id: str, data, row_path: str,
+                                normalized) -> None:
+        """What a hand-written block, patch or merge pair may not say.
+
+        DP-9086, DP-9071, DP-9073. Each was stored and only the run refused
+        it, one with OpenFOAM's own words and none naming the row. Judged
+        only when this edit sets the value, so an older row can be edited.
+        """
+        def text(key):
+            try:
+                value = data.getValue(f'{row_path}/{key}')
+            except Exception:  # noqa: BLE001 - absent: nothing to judge
+                return ''
+            return '' if value is None else str(value).strip()
+
+        def refuse(message, field):
+            raise ValidationFailedError(message, details={
+                'collection': collection_id, 'field': field,
+                'error': 'base_grid_row'})
+
+        count = 0
+        if {'vertices', 'faces'} & set(normalized):
+            count = len(data.getKeys('baseGrid/vertices'))
+
+        def corners(words, size, who, field):
+            said = words.replace(',', ' ').split()
+            if not all(word.isdigit() for word in said):
+                refuse(f'{who}: vertex numbers are whole numbers from 0, '
+                       f'such as {"0 1 2 3 4 5 6 7" if size == 8 else "0 4 7 3"}.',
+                       field)
+            if len(said) != size:
+                refuse(f'{who}: "{words.strip()}" has {len(said)} vertex '
+                       f'numbers; {size} are needed.', field)
+            for word in said:
+                if count and int(word) >= count:
+                    refuse(f'{who}: there is no vertex {int(word)}; the '
+                           f'vertices are numbered 0 to {count - 1}.', field)
+            if len(set(said)) != size:
+                refuse(f'{who}: "{words.strip()}" uses a vertex twice.',
+                       field)
+
+        name = text('name') if collection_id != 'base_grid.merge_pairs' else ''
+        if collection_id == 'base_grid.blocks' and 'vertices' in normalized:
+            who = f'Block "{name}"' if name else 'This block'
+            corners(text('vertices').replace('(', ' ').replace(')', ' '), 8,
+                    who, 'vertices')
+        elif collection_id == 'base_grid.patches' and 'faces' in normalized:
+            who = f'Patch "{name}"' if name else 'This patch'
+            faces = text('faces')
+            chunks = ([part for part in
+                       faces.replace('(', ' ').split(')') if part.strip()]
+                      if '(' in faces else [faces] if faces else [])
+            for chunk in chunks:
+                corners(chunk, 4, who, 'faces')
+        elif (collection_id == 'base_grid.merge_pairs'
+              and {'master', 'slave'} & set(normalized)):
+            first, second = text('master'), text('slave')
+            if first and first == second:
+                refuse(f'"{first}" cannot be merged with itself. Choose two '
+                       'different patches.', 'slave')
 
     #: The stored keys whose edit asks for the shape's numbers to be judged.
     _SHAPE_KEYS = ('shape', 'radius', 'innerRadius')
@@ -3813,6 +3961,34 @@ class FoamMeshFacade:
             prepared, normalized.get('surfaceId'))
         if reference:
             normalized['surfaceRef'] = reference
+
+    @staticmethod
+    def _refuse_unknown_surface_reference(
+            session: CaseSession, collection_id: str, normalized: dict,
+            stored: str = '') -> None:
+        """DP-9136. A *Surface ref* typed by hand names a boundary of the
+        prepared geometry. Any text was taken and the run refused it later.
+        A reference the row already holds is left to the run to judge."""
+        if collection_id != 'gmsh.surface_sizes.controls':
+            return
+        reference = str(normalized.get('surfaceRef') or '').strip()
+        if not reference or reference == str(stored or '').strip():
+            return
+        from foammesh.core.geometry import PreparedGeometryStore
+        from foammesh.core.gmsh.size_fields import surface_tags_for_reference
+
+        try:
+            prepared = PreparedGeometryStore(session.case_path).current()
+        except (OSError, ValueError):
+            return
+        if prepared is None or surface_tags_for_reference(prepared,
+                                                          reference):
+            return
+        raise ValidationFailedError(
+            f'Surface ref {reference!r} is no boundary of this geometry. '
+            'Leave the box empty and pick the surface.', details={
+                'collection': collection_id, 'field': 'surface_ref',
+                'error': 'unknown_surface_reference'})
 
     @staticmethod
     def _validate_collection_scope(

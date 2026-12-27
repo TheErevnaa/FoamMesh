@@ -35,17 +35,32 @@ def _reason(error) -> str:
             or (to_message() if callable(to_message) else str(error)))
 
 
-def open_file(path, choice: str | None = None):
+def _with_way_in(error) -> str:
+    """DP-9139. The refusal of a file another has open, with the fields that
+    open it all the same."""
+    if error.code != 'open_elsewhere':
+        return error.message
+    take = (', or take_over set to true when FoamMesh there is no longer '
+            'running' if error.details.get('can_take_over') else '')
+    return (f'{error.message} Open it with read_only set to true to read it '
+            f'and save it as another file{take}.')
+
+
+def open_file(path, choice: str | None = None, *, read_only: bool = False,
+              take_over: bool = False):
     """Open the project file *path*: its ``FileSession``, and what became of
     the work left from an earlier session (None when there was none)."""
     from foammesh.core.case import project_file as pf
     from foammesh.core.case import project_files
+    how = {'read_only': read_only, 'take_over': take_over}
     try:
-        return project_files.open_file(path), None
+        return project_files.open_file(path, **how), None
     except pf.ProjectFileError as error:
         if error.code != 'leftover_working_folder':
-            raise PreconditionFailedError(error.message, details={
-                'path': str(path), 'code': error.code}) from error
+            raise PreconditionFailedError(
+                _with_way_in(error), details={
+                    **error.details, 'path': str(path),
+                    'code': error.code}) from error
         newer = bool(error.details.get('file_is_newer'))
         if choice is None:
             raise PreconditionFailedError(
@@ -57,15 +72,17 @@ def open_file(path, choice: str | None = None):
                         error.details.get('folder_has_no_mesh'))}) from error
     try:
         if choice == DISCARD:
-            return (project_files.open_file(path, leftover=pf.LEFTOVER_DISCARD),
+            return (project_files.open_file(path, leftover=pf.LEFTOVER_DISCARD,
+                                            **how),
                     {'state': 'discarded', 'project_file': str(path)})
-        return _recover(path, newer)
+        return _recover(path, newer, how)
     except pf.ProjectFileError as error:
-        raise PreconditionFailedError(error.message, details={
-            'path': str(path), 'code': error.code}) from error
+        raise PreconditionFailedError(_with_way_in(error), details={
+            **error.details, 'path': str(path),
+            'code': error.code}) from error
 
 
-def _recover(path, newer: bool):
+def _recover(path, newer: bool, how=None):
     """The folder left from before becomes the case, with every change of the
     stopped session in it. Its file stays the last save until somebody saves
     (DP-8170). With *newer* (the file was changed since) the work goes into
@@ -74,7 +91,8 @@ def _recover(path, newer: bool):
     from foammesh.core.case import project_file as pf
     from foammesh.core.case import project_files
     from foammesh.core.case.open_check import check_case_opens
-    held = project_files.open_file(path, leftover=pf.LEFTOVER_ADOPT)
+    held = project_files.open_file(path, leftover=pf.LEFTOVER_ADOPT,
+                                   **(how or {}))
     held.work_recovered()
     note = {'state': 'recovered', 'project_file': str(held.path)}
     try:

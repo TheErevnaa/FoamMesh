@@ -41,7 +41,9 @@ from foammesh.core.jobs import (
     ExpectedArtifact, JobStatus, OperationContext, OperationSpec)
 from foammesh.openfoam.decomposition import DecompositionSettings
 from foammesh.core.project import Event
-from foammesh.core.mesh import mesh_preview
+from foammesh.core.naming import humanise_option
+from foammesh.core.mesh import mesh_preview, spaces_left_out
+from foammesh.core.mesh import points_held
 from foammesh.core.mesh import (
     detection_record, mesh_stage, parked_mesh)  # RP13 #3
 from foammesh.core.naming import humanise_option
@@ -136,7 +138,13 @@ def _runner_log_tail(layout, limit: int = 400) -> str:
         text = layout.log.read_text(encoding='utf-8', errors='replace')
     except OSError:
         return ''
-    return ' '.join(text.replace('\x00', '').split())[-limit:]
+    # DP-9384. The launcher's own measurement lines are not the runtime's.
+    text = _LAUNCHER_LINES.sub(' ', text.replace('\x00', ''))
+    return ' '.join(text.split())[-limit:]
+
+
+#: DP-9384. ``FOAMMESH_PEAK <id> kb=...`` and ``FOAMMESH_EXIT <id> rc=1``.
+_LAUNCHER_LINES = re.compile(r'(?m)^FOAMMESH_(?:PEAK|EXIT)\b.*$')
 
 
 def _runner_log_finding(layout) -> str:
@@ -167,6 +175,17 @@ def _time_limit_reason(layout, job) -> str:
     limit = str(job.get('error') or 'the run was stopped at its time limit')
     said = _runner_log_finding(layout)
     return f"{limit.rstrip('. ')}." + (f' {said}' if said else '')
+
+
+def _no_seed_words(entries) -> str:
+    """DP-9184. Why no fluid region could be taken, and what to do."""
+    open_ones = [str(entry.get('name')) for entry in entries
+                 if (entry.get('diagnostics') or {}).get('watertight') is False]
+    why = (f' {names_text(open_ones)} '
+           f'{"is" if len(open_ones) == 1 else "are"} open, so no space '
+           'inside can be found from it.' if open_ones else '')
+    return (f'a fluid region seed is required.{why} On 3. Regions, add a '
+            'region and put its point where the mesh is wanted.')
 
 
 def high_order_crash_reason(log_text) -> str:
@@ -445,6 +464,22 @@ def retry_at_one_thread(layout, job, payload, *, attempt: int = 0) -> str:
             'This mesh, if there is one, was built single-threaded.')
 
 
+def named_import_repair(reason: str, job: dict) -> str:
+    """DP-9188. *reason* with the import repair that causes it named.
+
+    Make solids leaves a periodic face Gmsh cannot mesh on some solids, and
+    Gmsh's words named no setting; the same model meshes without it.
+    """
+    intent = job.get('intent') if isinstance(job, dict) else None
+    healing = (intent or {}).get('healing') or {}
+    if ('impossible to mesh periodic surface' not in str(reason).lower()
+            or not healing.get('makeSolids')):
+        return reason
+    return (f'{str(reason).rstrip(". ")}. The repair "Make solids" causes '
+            'this on this model: turn it off under Import and healing on '
+            'Preparation, and run again.')
+
+
 def _read_runner_result(layout) -> dict:
     """The runner's own result, or a typed stand-in when it wrote none.
 
@@ -465,6 +500,12 @@ def _read_runner_result(layout) -> dict:
         if thin:
             return {'status': 'failed', 'error': (
                 f'Gmsh ended without a mesh. {thin}')}
+        # DP-9384. MEASURED (Gmsh 4.15.2, an elbow with layers): the Rtree
+        # pass ends the program on its own search library, with no result.
+        if 'ANN: ERROR' in _runner_log_text(layout):
+            return {'status': 'failed', 'error': (
+                'The Rtree volume algorithm could not mesh this model. Choose '
+                'Delaunay or HXT as the Volume algorithm on the Sizing page.')}
         said = _runner_log_tail(layout)
         return {'status': 'failed',
                 'error': (f'the Gmsh runner produced no result file. The '
@@ -577,6 +618,8 @@ def _job_surface_roles(record) -> dict:
         roles['baffles'] = list(recorded['baffles'])
     if recorded.get('internalFaces'):
         roles['internalFaces'] = list(recorded['internalFaces'])
+    if recorded.get('internalFaceNames'):
+        roles['internalFaceNames'] = dict(recorded['internalFaceNames'])
     if non_conformal:
         roles['nonConformal'] = non_conformal
     # DP-6678. The periodic pairs this job meshed with no periodic
@@ -832,6 +875,20 @@ def _job_built_categories(record) -> dict:
     built = job.get('builtCategories') if isinstance(job, dict) else None
     return {str(name): str(category)
             for name, category in (built or {}).items() if category != 'wall'}
+
+
+def _job_outer_sides(record) -> dict:
+    """DP-9111. Patch name -> type of the sides of the outer domain, when each
+    was set on its own: the prepared geometry has none of them."""
+    from foammesh.core.mesh.farfield_spec import primitives
+
+    try:
+        job = json.loads(record.layout.job.read_text(encoding='utf-8'))
+        farfield = (job.get('intent') or {}).get('farfield') or {}
+        return (primitives().side_categories(farfield)
+                if farfield.get('enabled') else {})
+    except (OSError, ValueError, AttributeError):
+        return {}
 
 
 def _gmsh_patch_categories(prepared) -> dict:
@@ -1169,15 +1226,11 @@ def _category_for_name(name: str, known: set, default: str) -> str:
     several patches of one kind, so the leading word decides, and a two-word
     category such as ``far_field`` still matches as a whole.
     """
-    if name in known:
-        return name
-    tokens = [token for token in re.split(r'[^a-z0-9]+', name) if token]
-    for size in (2, 1):
-        # Two words first: ``far_field_west`` is a far field, not a ``far``.
-        head = '_'.join(tokens[:size])
-        if head and head in known:
-            return head
-    return default
+    from foammesh.core.geometry.patches.ops import boundary_category_for_name
+
+    # DP-9123. A wedge is a shape as well: the type is never read from a name.
+    category = boundary_category_for_name(name, default)
+    return category if category in set(known) - {'wedge'} else default
 
 
 def _merge_surfaces(surfaces: list) -> tuple:
@@ -1794,6 +1847,37 @@ def _place_named(around) -> str:
             else 'outside every body')
 
 
+def _parts_said(label: str, count: int, body: str) -> str:
+    """DP-7993: *count* parts inside *body* have no region."""
+    return (f'The space round the point of region {label} is one of '
+            f'{count + 1} separate parts inside {body}; '
+            f'{"the other has" if count == 1 else "the others have"} '
+            'no region and '
+            f'{"is" if count == 1 else "are"} not meshed. Add a '
+            'region there on Regions if '
+            f'{"it is" if count == 1 else "they are"} wanted too.')
+
+
+def _write_split(engine, session: CaseSession, ranks: int) -> None:
+    """The split of a parallel run; a refused one is said (DP-9418)."""
+    from foammesh.openfoam.decomposition import DecompositionError
+    try:
+        engine.write_parallel_config(
+            session.state.db, session.case_path, ranks)
+    except DecompositionError as error:
+        raise PreconditionFailedError(str(error), details={
+            'error': 'decomposition_settings', 'ranks': ranks}) from error
+
+
+def _split_failure(session: CaseSession, failure: dict) -> dict:
+    """*failure* of decomposePar, with the setting that caused it."""
+    from foammesh.openfoam import decomposition
+    reason = decomposition.failure_sentence(
+        decomposition.DecompositionSettings.read(session.state.db),
+        session.case_path, failure.get('cause'))
+    return dict(failure, reason=reason)
+
+
 class DomainOperations:
     """Registrar + handlers for the full domain operation surface."""
 
@@ -2075,9 +2159,15 @@ class DomainOperations:
             details = getattr(error, 'details', None) or {}
             logger.info('the FoamMesh file was not written after %s: %s',
                         operation, error)
-            return {'written': False,
-                    'error': str(details.get('error') or 'refused'),
-                    'reason': str(error)}
+            code = str(details.get('error') or 'refused')
+            reason = str(error)
+            if code == 'no_mesh_to_export':
+                # DP-9171. The file asked for is written: what is missing is
+                # the polyMesh the FoamMesh file holds.
+                reason = ('It holds an OpenFOAM mesh (polyMesh), and this '
+                          'case has none; a second-order Gmsh mesh is one '
+                          'such. The file you exported is complete.')
+            return {'written': False, 'error': code, 'reason': reason}
         payload = dict(getattr(answer, 'payload', None) or {})
         path = str(payload.get('destination') or payload.get('path')
                    or held.path)
@@ -3838,6 +3928,15 @@ class DomainOperations:
             return {}
         return {'common.export': notes} if notes else {}
 
+    def _unexportable_zones(self, session: CaseSession) -> list[str]:
+        """DP-9279: what the export of the mesh just made would refuse for
+        its cell zones, said before the mesh is taken as usable."""
+        refused = 'nothing was exported'
+        return [note.replace(refused, 'the mesh cannot be exported')
+                for note in self._zone_export_notes(session).get(
+                    'common.export', ())
+                if refused in note]
+
     @staticmethod
     def _missing_boundary_notes(session: CaseSession) -> dict:
         """DP-8190. The boundaries asked for that a Gmsh mesh has no face
@@ -3922,6 +4021,15 @@ class DomainOperations:
                                   project_file=True).get('notes')
                     or ()))
             notes = _COVERAGE_NOTES_READ.get('notes') or []
+            # DP-9390. That markers are not coupling warns of nothing in a
+            # case with no coupling; the export's result still says it.
+            from foammesh.core.import_export.couplings import (
+                couplings_left_for_export)
+            from foammesh.core.import_export.handoff import (
+                MARKERS_ARE_NOT_COUPLING)
+            if (notes == [MARKERS_ARE_NOT_COUPLING]
+                    and not couplings_left_for_export(session.case_path)):
+                notes = []
         except Exception:                                    # noqa: BLE001
             # No history, or one that cannot be read: nothing to say here.
             return {}
@@ -5636,8 +5744,9 @@ class DomainOperations:
             payload.update(failure_payload(
                 task='gmsh.compute',
                 reason=('the run was cancelled before it finished' if cancelled
-                        else outside or crashed
-                        or result.get('error') or 'the Gmsh run failed'),
+                        else named_import_repair(
+                            outside or crashed or result.get('error')
+                            or 'the Gmsh run failed', written['job'])),
                 log=str(layout.log)))
             payload['cancelled'] = cancelled
             if not cancelled:
@@ -5917,6 +6026,9 @@ class DomainOperations:
                                'published none'}
             payload['check_mesh'] = check
             await self._say_what_the_gmsh_run_lacks(session, record, check)
+            if target == 'openfoam':
+                self._say_openfoam_cannot_take_the_order(
+                    session, record, export_settings)
             # DP-7455. A mesh all the same, and no publication announces it:
             # it is packed into the project file when the command ends.
             from foammesh.core.case import project_files
@@ -6617,6 +6729,7 @@ class DomainOperations:
         the gate that made the decision, and the disagreement would surface as
         an argument about which number was right.
         """
+        from foammesh.core.quality.level import for_mesher
         import datetime
 
         from foammesh.core.quality.mesh_report import (
@@ -6671,12 +6784,13 @@ class DomainOperations:
             warnings=list(manifest.get('warnings') or ())
                      + list(mesh_quality.get('warnings') or ()),
             verdict=verdict, level=str(judged.get('level') or 'unchecked'),
-            reason=str(judged.get('levelLine') or ''),
+            reason=for_mesher(judged.get('levelLine'), engine_id),
             notes=judged.get('levelNotes') or ())
         path = report.write(destination)
         return self._artifact_result(session, command, {
             'path': str(path), 'verdict': verdict,
-            'level': judged.get('level'), 'level_line': judged.get('levelLine'),
+            'level': judged.get('level'),
+            'level_line': for_mesher(judged.get('levelLine'), engine_id),
             'bytes': path.stat().st_size})
 
     @staticmethod
@@ -6869,6 +6983,25 @@ class DomainOperations:
         # evidence -- or the decision somebody recorded against it -- with it.
         RunBuilder.record_quality_report(record, document)
         return document
+
+    def _say_openfoam_cannot_take_the_order(self, session: CaseSession,
+                                            record, export_settings) -> None:
+        """DP-9133. A second-order mesh on the OpenFOAM target read Good,
+        ready to use, with no polyMesh made: the gate's report says why."""
+        from foammesh.core.gmsh.manifest import RunBuilder
+        from foammesh.core.gmsh.plan_derivation import export_refusals
+        from foammesh.core.gmsh.quality import REPORT_PATH
+
+        order = int((export_settings or {}).get('elementOrder') or 1)
+        reasons = export_refusals('openfoam', order) if order > 1 else ()
+        document = record.document.get('quality_report')
+        if not reasons or not isinstance(document, dict):
+            return
+        document = {**document, 'meshWarnings': [reasons[0]],
+                    'noPolyMesh': True}
+        self._write_json_whole(
+            Path(session.case_path) / REPORT_PATH, document)
+        RunBuilder.record_quality_report(record, document)
 
     async def _say_what_the_gmsh_run_lacks(self, session: CaseSession,
                                            record, check: dict) -> None:
@@ -8008,7 +8141,8 @@ class DomainOperations:
                 categories={**_job_built_categories(record),
                             **_gmsh_patch_categories(prepared),
                             **roles['categories'],
-                            **_job_edge_categories(record)},
+                            **_job_edge_categories(record),
+                            **_job_outer_sides(record)},
                 declared=roles['declared'] or None,
                 identities=_gmsh_patch_identities(prepared),
                 region_metadata=region_metadata,
@@ -9618,6 +9752,26 @@ runTimeModifiable true;
                 f'was written. {reasons[0]} Set the element order to 1 on the '
                 'Generate step and run again for an SU2 mesh')
 
+    @classmethod
+    def _su2_left_out_by_order(cls, session: CaseSession) -> str:
+        """DP-9216. Why there is no SU2 mesh to check, when the order left it
+        out of a run that did mesh; '' otherwise.
+
+        The check refused, so the Quality step never closed and no format
+        could be exported, not even those that hold the order.
+        """
+        from foammesh.core.quality.su2_readiness import native_mesh_path
+
+        why = cls._su2_order_refusal(session)
+        if (not why or native_mesh_path(session.case_path) is not None
+                or _holds_a_mesh(session.case_path / 'constant' / 'polyMesh')):
+            return ''
+        try:
+            cls._require_exportable_mesh(session, 'gmsh')
+        except PreconditionFailedError:
+            return ''
+        return why
+
     #: Which mesh each single-file export is written from, and the reader
     #: on ``ImportExportService`` that finds it. Plan 31 DP-15.
     #: DP-6473. ``vtk`` and ``gmsh`` are written from the accepted run's
@@ -10437,9 +10591,12 @@ runTimeModifiable true;
             # of geometry.import_foamcad takes it.
             return await self._load_foamcad(session, command, source)
         if source.suffix.lower() not in self._GEOMETRY_EXTENSIONS:
-            raise ValidationFailedError('unsupported geometry format', details={
-                'suffix': source.suffix,
-                'supported': sorted(self._GEOMETRY_EXTENSIONS)})
+            raise ValidationFailedError(
+                f'unsupported geometry format: the Geometry step cannot import '
+                f'a {source.suffix or "suffixless"} file; it takes STEP, IGES, '
+                'BREP, STL and OBJ files', details={
+                    'suffix': source.suffix,
+                    'supported': sorted(self._GEOMETRY_EXTENSIONS)})
         # Plan 54 R1. An import that makes the case says what it is meshed
         # for and with (optional engine_id, target_solver). Refused here,
         # before anything is read, when the pair cannot be written.
@@ -10449,6 +10606,18 @@ runTimeModifiable true;
         from foammesh.core.geometry import large_import
         from foammesh.core.geometry.diagnostics import budget as budget_module
 
+        # DP-9331. A connected program or the command line says what unit a
+        # file without one is in: a guess taken silently is a model a
+        # thousand times too small. The window asks its own person.
+        if (command.source in (CommandSource.REST, CommandSource.CLI)
+                and not command.parameters.get('unit')):
+            from foammesh.core.geometry.units import unit_needed
+            needed = await asyncio.to_thread(unit_needed, source)
+            if needed is not None:
+                message, suggested = needed
+                raise ValidationFailedError(message, details={
+                    'error': 'unit_required', 'field': 'unit',
+                    'suggested': suggested})
         # Import runs surface diagnostics in-process, and one of them used to
         # be unbounded: a 37,240-triangle propeller wedged the application for
         # over seven hours with nothing on screen. Publishing the same job
@@ -10770,6 +10939,13 @@ runTimeModifiable true;
             return float(session.state.db.getValue('baseGrid/targetCellSize'))
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
+
+    def _keeps_wrap_triangles(self, session: CaseSession) -> bool:
+        """Asked of the chosen engine, not of its name (F-14)."""
+        from foammesh.core.engine.registry import ENGINE_REGISTRY
+        engine_id = self._readiness_engine(session)
+        return bool(engine_id) and getattr(
+            ENGINE_REGISTRY.get(engine_id), 'keeps_wrap_triangles', False)
 
     @staticmethod
     def _readiness_engine(session: CaseSession) -> str | None:
@@ -12423,6 +12599,11 @@ runTimeModifiable true;
         refuse_locked_items(session, 'geometry/{0}/name'.format(geometry_id),
                             operation=command.operation)
 
+        kind = data.getElement('geometry', geometry_id).value('gType')
+        if getattr(kind, 'value', kind) == 'volume':
+            return self._rename_body(
+                session, command, data, geometry_id, previous, name)
+
         # The manifest goes first: it is the store that can still refuse, and
         # undoing a patch rename is a second write, while abandoning an
         # uncommitted working copy costs nothing.
@@ -12457,6 +12638,82 @@ runTimeModifiable true;
             payload={'geometry_id': geometry_id, 'name': name,
                      'previous_name': previous,
                      'patch_renamed': patch_uuid is not None,
+                     'transaction': transaction.to_dict(),
+                     'patches': self._patch_rows(editor)})
+
+    def _rename_body(self, session: CaseSession, command: Command, data,
+                     body: str, previous: str, name: str) -> OperationResult:
+        """DP-9239. Rename a body, and what is named after it: the region the
+        meshers call it, and the surfaces and boundaries that carry its name
+        (``ball_surface``, ``box_xMin``). A name a person gave stays."""
+        from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.geometry.patches.ops import PatchError
+        from foammesh.core.project import Source
+        from foammesh.db.configurations_schema import Shape
+
+        element = data.getElement('geometry', body)
+        ends = {'_surface', *(f'_{side}' for side in Shape.PLATES.value)}
+        derived = {}
+        for key in data.getKeys(
+                'geometry', lambda _key, row: str(row.get('volume')) == body):
+            old = str(data.getElement('geometry', key).value('name'))
+            if old[:len(previous)] == previous and old[len(previous):] in ends:
+                derived[str(key)] = (old, name + old[len(previous):])
+        for key, (_old, new) in derived.items():
+            self._judge_name(key, new, data)
+        records = stage_history.manifest_text(session.case_path)
+        editor = self._patch_editor(session)
+        patches = {str(row.get('patch_uuid')): str(row.get('name'))
+                   for row in self._patch_rows(editor)}
+        renamed = False
+        try:
+            for key in data.getKeys(
+                    'geometry',
+                    lambda _key, row: str(row.get('volume')) == body):
+                row = data.getElement('geometry', key)
+                old, new = derived.get(str(key), (str(row.value('name')),) * 2)
+                uuid = self._patch_uuid_for(editor, row, old, data)
+                held = patches.get(str(uuid))
+                wanted = (name if held == previous else
+                          new if held == old else held)
+                if uuid is not None and wanted != held:
+                    editor.rename(uuid, wanted)
+                    renamed = True
+            artifact = str(element.value('geometryId') or '')
+            if artifact:
+                bodies = data.getKeys(
+                    'geometry', lambda _key, row: (
+                        str(row.get('geometryId') or '') == artifact
+                        and str(row.get('gType')) == 'volume'))
+                renamed = GeometryArtifactStore(session.case_path).rename_body(
+                    artifact, previous, name,
+                    str(element.value('regionUuid') or ''),
+                    only_body=len(bodies) == 1) or renamed
+            data.setValue(f'geometry/{body}/name', name, 'name')
+            for key, (_old, new) in derived.items():
+                data.setValue(f'geometry/{key}/name', new, 'name')
+            transaction = session.state.commit(
+                data, action='rename geometry', source=Source.GUI,
+                target=f'geometry/{body}/name',
+                reason='{0} -> {1}'.format(previous, name))
+        except PatchError as error:
+            stage_history.restore_manifest(session.case_path, records)
+            raise ValidationFailedError(str(error)) from error
+        except Exception:
+            stage_history.restore_manifest(session.case_path, records)
+            raise
+        if renamed or derived:
+            self._invalidate_geometry_preparation(session)
+        session.state.bus.publish(
+            Event.ARTIFACT_GEOMETRY_CHANGED, operation=command.operation,
+            geometry_id=body, action=None, before=previous, after=name)
+        return OperationResult(
+            'accepted', command.operation, session.revisions,
+            invalidated_outputs=('mesh', 'quality'),
+            payload={'geometry_id': body, 'name': name,
+                     'previous_name': previous, 'patch_renamed': renamed,
+                     'surfaces': {key: new for key, (_old, new)
+                                  in derived.items()},
                      'transaction': transaction.to_dict(),
                      'patches': self._patch_rows(editor)})
 
@@ -13080,6 +13337,11 @@ runTimeModifiable true;
             preview['coarse_preview']['patch_names'] = store.face_names(
                 str(geometry_id), {uuid: shown for uuid, (shown, _written)
                                    in _names_in_the_mesh(session).items()})
+            if self._keeps_wrap_triangles(session):
+                coarse = preview['coarse_preview']
+                coarse['warnings'] = [
+                    *coarse.get('warnings', ()), _wrap_kept_by_gmsh(
+                        coarse.get('triangle_count', coarse.get('cells', 0)))]
         except KeyError as error:
             raise PreconditionFailedError('geometry artifact does not exist', details={
                 'geometry_id': str(error.args[0])}) from error
@@ -13157,6 +13419,8 @@ runTimeModifiable true;
             invalidated_outputs=('mesh', 'quality'),
             warnings=(*self._wrap_warnings(
                 wrapped, self._has_outer_domain(session)),
+                      *((_wrap_kept_by_gmsh(0),)
+                        if self._keeps_wrap_triangles(session) else ()),
                       *geometry_settle.sentences(settled)), payload=wrapped)
 
     @staticmethod
@@ -13516,6 +13780,8 @@ runTimeModifiable true;
         if definition.stage in {'layers', 'snappyHexMesh'}:
             self._default_layers_group(session)
         refinement_notes = {}
+        if definition.stage == 'blockMesh':
+            self._refuse_seeds_off_the_drawn_box(session)
         if definition.stage in {'castellation', 'snappyHexMesh'}:
             self._default_walls_group(session)
             # DP-8157. Before the feature edges and the mesh this starts from
@@ -13566,6 +13832,8 @@ runTimeModifiable true;
         if definition.stage in {'castellation', 'snappyHexMesh'}:
             seed_warnings = [*seed_warnings,
                              *self._overlapping_zone_notes(session)]
+            if execution.succeeded and not payload.get('left_decomposed'):
+                seed_warnings += self._unexportable_zones(session)  # DP-9279
         payload.update(self._region_warnings_payload(seed_warnings))
         payload.update(refinement_notes)
         if definition.stage in {'layers', 'snappyHexMesh'}:
@@ -13616,6 +13884,12 @@ runTimeModifiable true;
                         payload['stage_snapshot'] = gather['stage_snapshot']
                 else:
                     payload['stage_snapshot'] = gather.get('stage_snapshot')
+            if (definition.stage in {'castellation', 'snappyHexMesh'}
+                    and not payload.get('left_decomposed')):
+                seed_warnings = await self._judged_on_the_mesh(
+                    session, seed_warnings)                     # DP-9211
+                payload.pop('region_warnings', None)
+                payload.update(self._region_warnings_payload(seed_warnings))
             if (getattr(definition, 'mutation', True)
                     and not payload.get('left_decomposed')):
                 # The tree route runs snappy one stage at a time and used to
@@ -14269,6 +14543,7 @@ runTimeModifiable true;
         """
         from foammesh.core.run_result import (
             crash_sentence, outside_failure, read_failure_cause)
+        from foammesh.core.mesh.shape_reach import patch_not_found
 
         stage = mesh_stage.step_name(stage)                     # DP-8733
         log = str(job.get('log_path') or '')
@@ -14278,6 +14553,7 @@ runTimeModifiable true;
             return {'reason': f'{stage} failed: {cause}', 'cause': cause,
                     'details': cause, 'log': log}
         cause, details = read_failure_cause(log)
+        cause = patch_not_found(cause) or cause                 # DP-9128
         # Plan 35 CR5 step 3. How the process ended, decoded: a signal, a
         # lost WSL connection or an earlier run still unresolved says more
         # than `process exited with code 139`.
@@ -15344,6 +15620,12 @@ runTimeModifiable true;
             payload={'reconstructed': payload is not None,
                      'execution': payload})
 
+    def _node_failure(self, session: CaseSession, node, job) -> dict:
+        failure = self._stage_failure(node.node_id, job)
+        if 'decomposePar' not in node.argv or job.get('status') == 'cancelled':
+            return failure
+        return _split_failure(session, failure)
+
     async def _ensure_decomposed(self, session: CaseSession, command: Command,
                                  engine, ranks: int, *,
                                  stage: str | None = None) -> list:
@@ -15362,8 +15644,7 @@ runTimeModifiable true;
             # gather that followed read one processor case of twelve.
             from foammesh.openfoam import decomposition
             if decomposition.written_ranks(case_root) != int(ranks):
-                engine.write_parallel_config(
-                    session.state.db, case_root, int(ranks))
+                _write_split(engine, session, int(ranks))
             return []
         if existing:
             # Processor cases from an earlier run with a different rank count
@@ -15381,7 +15662,7 @@ runTimeModifiable true;
                     + '. Wait a moment and run again.',
                     details={'error': 'decomposition_held', 'held': held,
                              'actions': ['retry']})
-        engine.write_parallel_config(session.state.db, case_root, ranks)
+        _write_split(engine, session, ranks)
         execution = await self._run_openfoam_utility(
             session, command, 'decomposePar',
             ('-case', str(case_root), '-force'),
@@ -15395,9 +15676,12 @@ runTimeModifiable true;
                     'the run was cancelled before it finished',
                     details={'error': 'run_cancelled', 'cancelled': True,
                              'utility': 'decomposePar', 'ranks': ranks})
+            failure = _split_failure(
+                session, DomainOperations._stage_failure('decomposePar', job))
             raise PreconditionFailedError(
-                'the case could not be decomposed for parallel meshing',
-                details={'error': 'decompose_failed', 'ranks': ranks})
+                failure['reason'],
+                details={**failure, 'error': 'decompose_failed',
+                         'ranks': ranks})
         self._record_decomposition(case_root, ranks)
         return [execution.to_payload()]
 
@@ -15582,7 +15866,8 @@ runTimeModifiable true;
             result_check=excluded,
             **self._round_snapping(
                 session, (definition.utility,
-                          *(('-parallel',) if ranks > 1 else ())), of_walls),
+                          *(('-parallel',) if ranks > 1 else ())), of_walls,
+                definition.stage),
         ), on_line=command.parameters.get('on_line'))
         if of_walls:
             import dataclasses
@@ -16765,8 +17050,7 @@ runTimeModifiable true;
             allocation = replace(
                 allocation,
                 runtime_fingerprint=registry.runtime_fingerprint('blockMesh'))
-        engine.write_parallel_config(
-            session.state.db, session.case_path, allocation.effective_ranks)
+        _write_split(engine, session, allocation.effective_ranks)
         # Plan 31 CP-07 item 5. Every node below reads these files off disk
         # in turn; seal them now so "the mesh, the decomposition and the
         # check all came from one revision" is something the run verifies
@@ -17000,7 +17284,8 @@ runTimeModifiable true;
                                                 == 'blockMesh' else None),
                                 result_check=excluded,
                                 **self._round_snapping(
-                                    session, node.argv, of_walls),
+                                    session, node.argv, of_walls,
+                                    node.node_id),
                                 cleanup_argv=launch.cleanup_argv),
                             on_line=on_line)
                     except BaseException:
@@ -17081,7 +17366,7 @@ runTimeModifiable true;
                     self._with_memory_note(
                         session, self._with_zone_note(
                             session,
-                            self._stage_failure(node.node_id, job))), job,
+                            self._node_failure(session, node, job))), job,
                     ranks=allocation.effective_ranks,
                     attempt=attempt_of(command.parameters))
                 if gather_problem and not stopped:
@@ -17264,11 +17549,12 @@ runTimeModifiable true;
         qa_warning = (
             ('checkMesh: {0}'.format(quality_verdict.get('reason') or ''),)
             if not_clean else ())
+        unexportable = self._unexportable_zones(session)     # DP-9279
         # Plan 50 IP3 (DP-6231). A cell limit snappy reached is the
         # castellation task's warning, beside the checkMesh verdict's.
         castellation_notes = [*limit_warnings, *(
             [unchecked_spaces] if unchecked_spaces else []),     # DP-7983
-            *([few_cells] if few_cells else [])]
+            *([few_cells] if few_cells else []), *unexportable]
         warned_tasks = (('snappy.qa',) if not_clean else ()) + (
             ('snappy.castellation',) if castellation_notes else ())
         if not warned_tasks:
@@ -17314,6 +17600,8 @@ runTimeModifiable true;
             session.case_path, session.state.db)
         # DP-1236. A finished mesh leaves nothing to resume.
         self._clear_pipeline_resume(session.case_path)
+        seed_warnings = await self._judged_on_the_mesh(
+            session, seed_warnings)                             # DP-9211
         # Plan 50 IP17 (DP-6305). The final gather was read back against the
         # processor cell count (a failed or unverified one returned above),
         # and every stage of the run is kept apart from them, so the
@@ -18025,6 +18313,11 @@ runTimeModifiable true;
             from foammesh.support.vtk_threads import vtk_run_in_thread
             await vtk_run_in_thread(self._type_by_bodies, payload['spaces'],
                                     surfaces)
+            from foammesh.core.mesh import snappy_farfield
+            for row in payload['spaces']:
+                if row.get('outside'):
+                    row['volume'] = snappy_farfield.fluid_volume(
+                        farfield, box, row['volume'])
         # RP13 #3: the labelled answer is kept under an id an apply by ids
         # must name, fingerprinted by the surfaces' content and the box.
         payload.update(self._keep_detection(
@@ -18337,6 +18630,12 @@ runTimeModifiable true;
                 if space is not None:
                     row['volume'] = float(space.volume)
                     row['outside'] = bool(space.outside)
+                    from foammesh.core.mesh import snappy_farfield
+                    farfield = row['outside'] and self._resolved_farfield(
+                        session, _geometry_bounds)
+                    if farfield:
+                        row['volume'] = snappy_farfield.fluid_volume(
+                            farfield, box, row['volume'])
                 group = members.setdefault(space_id, [])
                 if group:
                     row['same_as'] = rows[group[0]]['name']
@@ -18926,7 +19225,7 @@ runTimeModifiable true;
             return []
         regions = session.state.db.getElements('region')
         if not regions:
-            raise PreconditionFailedError('a fluid region seed is required')
+            raise PreconditionFailedError(_no_seed_words(entries))
         assembled_surface = self._assembled_surface(session)
         # RP13 #5: a seed in the hull of a domain that is not a cuboid, off
         # every block, has no background cell for snappy to start from.
@@ -19283,6 +19582,52 @@ runTimeModifiable true;
                     'will not exist. Check the passage between the seeds.')
         return warnings
 
+    def _refuse_seeds_off_the_drawn_box(self, session: CaseSession) -> None:
+        """DP-9353. A seed Detect put outside the box drawn as the domain
+        passed the base grid and was refused by Refine, minutes later."""
+        from foammesh.core.mesh.domain_box import HEX6, domain_box
+
+        try:
+            box = domain_box(session.state.db, session.case_path)
+            regions = session.state.db.getElements('region')
+        except Exception:  # noqa: BLE001 - the later checks still judge it
+            return
+        if box is None or box.source != HEX6:
+            return
+        bounds = list(box.metres())
+        for key, region in (regions or {}).items():
+            point = [float(value) for value in region.vector('point')]
+            if self._point_inside_bounds(point, bounds):
+                continue
+            label = self._region_label(key, region)
+            raise PreconditionFailedError(
+                f'{label} seed is outside the box chosen as the domain '
+                f'{self._describe_bounds(bounds)}. On 3. Regions, press '
+                'Detect again, or move the seed inside the box.',
+                details={'error': 'invalid_fluid_seed',
+                         'reason': 'outside_domain', 'region': label,
+                         'point': point})
+
+    def _refuse_flat_background(self, session: CaseSession) -> None:
+        """DP-9107. snappyHexMesh stops on an Empty or Wedge face of the
+        base grid with a message that does not name it."""
+        try:
+            text = (Path(session.case_path) / 'system' / 'blockMeshDict'
+                    ).read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            return
+        found = re.search(
+            r'([\w.\-]+)\s*\{[^{}]*?\btype\s+(empty|wedge)\s*;', text)
+        if found is None:
+            return
+        name, kind = found.group(1), humanise_option(found.group(2))
+        raise PreconditionFailedError(
+            f'The background patch {name} is of type {kind}, and '
+            'snappyHexMesh builds a three-dimensional mesh. Give the patch '
+            'another type on 4. Base grid, or mesh a 2-D case on the Gmsh '
+            'route.',
+            details={'error': 'flat_background_patch', 'patch': name})
+
     async def _snappy_seed_gate(self, session: CaseSession, *,
                                 allow_region_clash=False) -> list[str]:
         """The seed checks every snappy launch passes, whichever route.
@@ -19304,6 +19649,7 @@ runTimeModifiable true;
 
         from . import region_answers, region_places
 
+        self._refuse_flat_background(session)
         told = await region_answers.launch(
             session, self, allow_region_clash=allow_region_clash)
         if told is not None:
@@ -19340,12 +19686,56 @@ runTimeModifiable true;
                 logger.warning('the places of the regions not judged: %s',
                                error)
             warnings.extend(await self._uncoupled_wall_gate(session))
+            warnings.extend(self._thin_region_warnings(session))  # DP-9407
+            warnings.extend(row['text'] for row in self._grid_rows(session))
+            warnings.extend(self._shape_reach_warnings(session))  # DP-9128
         finally:
             _GATE_SPACES_LABELLED.reset(labelled)
         self._record_retained_estimate(session, excludes)
         region_room.keep(session.case_path, self._room_asked(session))
+        await self._keep_spaces_left_out(session)
         region_places.note(session)
         return warnings
+
+    def _shape_reach_warnings(self, session: CaseSession) -> list[str]:
+        """DP-9128: the shapes whose surface the grid never meets."""
+        from foammesh.core.mesh import shape_reach
+        from foammesh.core.mesh.domain_box import _builder
+
+        try:
+            return shape_reach.warnings(
+                _builder(session.state.db, None),
+                self._background_domain_bounds(session.case_path))
+        except Exception as error:  # noqa: BLE001 - never stops a launch
+            logger.warning('the drawn shapes were not compared: %s', error)
+            return []
+
+    def _thin_region_warnings(self, session: CaseSession) -> list[str]:
+        """DP-9407: a region thinner than the smallest cell is said before
+        the run, with the size it needs."""
+        from foammesh.core.mesh import fluid_regions
+
+        rows = self._region_seed_rows(session)
+        found = self._suggestion_field(session) if rows else None
+        if found is None:
+            return []
+        field, _surfaces, _bounds, base_cell = found
+        finest = self._finest_cell(session, base_cell)
+        by_id = {space.id: space for space in field.spaces}
+        said = []
+        for label, _kind, point in rows:
+            at = field.space_at(point)
+            space = by_id.get(at.label) if at is not None else None
+            if (space is None or space.outside
+                    or not fluid_regions.too_thin(space, finest)):
+                continue
+            across = 2.0 * float(space.depth)
+            said.append(
+                f'The space of region {label} is about {across:.2g} m across, '
+                f'thinner than the smallest cell, {finest:.2g} m. It gets few '
+                'or no cells, and the export can fail. To mesh it, use cells '
+                f'of {across / 3:.2g} m or less there.')
+        return said
 
     async def _prime_bodies_round(self, session: CaseSession) -> None:
         """DP-7993: the bodies round the points the gate asks about, found
@@ -19399,17 +19789,33 @@ runTimeModifiable true;
         except Exception:  # noqa: BLE001 - what cannot be read is said by the
             return []      # checks that refuse it
         rows = document.get('geometry') or {}
+        surfaces = {}
+        from .region_answers import shared_surfaces, uncoupled_surfaces
+        if found:
+            try:
+                surfaces = await vtk_run_in_thread(
+                    shared_surfaces,
+                    GeometryArtifactStore(session.case_path))
+            except Exception:  # noqa: BLE001 - the walls are still said
+                logger.info('the shared surfaces were not named', exc_info=True)
+            if surfaces and not uncoupled_surfaces(rows, surfaces):
+                return []       # DP-9093: each has a role that couples it
+        named = list(dict.fromkeys(
+            uncoupled_surfaces(rows, surfaces).values()))
+        where = f', on {names_text(named)}' if named else ''
         coupled = []
         for relation in (document.get('surfaceRelations') or {}).values():
             coupled.append({str((rows.get(str(relation.get(side))) or {}).get(
                 'volume')) for side in ('ownerSurface', 'neighbourSurface')})
         return [
             f'{first[1]} and {second[1]} share a wall '
-            f'({count_text(faces, "face")}) that is not a region interface, '
-            'so their regions are meshed with a plain wall each and nothing '
-            'passes between them. To couple them, open the Geometry step, '
-            'double-click the shared wall and choose Region interface '
-            '(Pairing Automatic).'
+            f'({count_text(faces, "face")}){where}, that is not a region '
+            'interface, so their regions are meshed with a plain wall each '
+            'and nothing passes between them. To couple them, open the '
+            'Geometry step (press Unlock if it is locked; that deletes the '
+            'mesh), double-click the shared wall and choose Region interface '
+            '(Pairing Automatic). A wall that is one sheet cannot be paired: '
+            'import the two spaces as solids that touch.'
             for first, second, faces in found
             if {str(first[0]), str(second[0])} not in coupled]
 
@@ -19988,7 +20394,7 @@ runTimeModifiable true;
                 continue
         mine = (self._own_default_region(session, regions)
                 if len(seeds) == len(regions) else None)
-        said = []
+        said, named = [], set()
         for key, point in seeds.items():
             label = self._region_label(key, regions[key])
             place = region_places.judge(session, point)
@@ -20017,17 +20423,141 @@ runTimeModifiable true;
                                                           page=page)
                      if space.id not in taken]
             if parts:
-                count = len(parts)
-                said.append(
-                    f'The space round the point of region {label} is one of '
-                    f'{count + 1} separate parts inside '
-                    f'{_body_named(self._bodies_round(session, point))}; '
-                    f'{"the other has" if count == 1 else "the others have"} '
-                    'no region and '
-                    f'{"is" if count == 1 else "are"} not meshed. Add a '
-                    'region there on Regions if '
-                    f'{"it is" if count == 1 else "they are"} wanted too.')
-        return said
+                named.update(space.id for space in parts)
+                body = _body_named(self._bodies_round(session, point))
+                said.append(_parts_said(label, len(parts), body))
+                # DP-9211: asked again of the finished mesh.
+                kept = getattr(session, '_separate_parts', {})
+                kept[said[-1]] = (label, body, [
+                    [float(v) for v in space.seed] for space in parts])
+                session._separate_parts = kept
+        rows = [row for row in self._spaces_left_out(session, page=page)
+                if row['label'] not in named]
+        left = spaces_left_out.sentence(rows)
+        if left:
+            session._left_said = (left, rows)               # DP-9211
+        return said + ([left] if left else [])
+
+    def _spaces_left_out(self, session: CaseSession, *, page=False) -> list:
+        """DP-9186: the spaces without a region point, as
+        `core/mesh/spaces_left_out` names them."""
+        from foammesh.core.mesh import fluid_regions
+
+        from . import region_places
+
+        points = [point for _label, _kind, point
+                  in self._region_seed_rows(session)]
+        if not points or self._regions_are_solids(session):
+            return []
+        found = self._suggestion_field(session)
+        if found is None:
+            return []
+        field, _surfaces, _bounds, base_cell = found
+        meshed = self._labels_with_a_point(session, points)
+        meshed |= self._meshed_with(session, field, points)
+        meshed.discard(0)
+        largest = max((space.volume for space in field.spaces
+                       if space.id in meshed), default=0.0)
+        finest = self._finest_cell(session, base_cell)
+        rows = [(space, beside) for space, beside
+                in spaces_left_out.spaces(field, meshed)
+                if space.volume >= spaces_left_out.SMALLEST * largest
+                and not fluid_regions.too_thin(space, finest)]
+        for point in points if rows else ():
+            joined = {space.id for space in self._not_joined_by_a_zone(
+                session, point, [space for space, _beside in rows])}
+            rows = [row for row in rows if row[0].id in joined]
+        bodies = region_places.staged_bodies(session) if rows else None
+        # The page never waits for the bodies: it says the places alone.
+        known = bodies is not None and (not page or bodies.at_once(
+            [space.seed for space, _beside in rows]))
+        return [{'label': space.id, 'place': list(map(float, space.seed)),
+                 'beside': beside, 'where': _place_named(
+                     bodies.around(space.seed)) if known else 'of the model'}
+                for space, beside in rows]
+
+    def _grid_rows(self, session: CaseSession) -> list:
+        """DP-9345: what a base grid of a person's own leaves out."""
+        from foammesh.core.mesh import grid_cover
+        from foammesh.core.mesh.domain_box import (
+            BLOCKS, HEX6, _authored_topology, _builder, domain_box)
+
+        from . import region_places
+
+        try:
+            box = domain_box(session.state.db)
+            if box is None or box.source not in (BLOCKS, HEX6):
+                return []
+            topology = None
+            if box.source == BLOCKS:
+                topology, _scale = _authored_topology(
+                    _builder(session.state.db, None))
+            points = [point for _label, _kind, point
+                      in self._region_seed_rows(session)]
+            bodies = region_places.staged_bodies(session)
+            return grid_cover.left_out(
+                topology, box, self._staged_surfaces(session), points,
+                inside=any(bodies.around(point) for point in points))
+        except Exception as error:  # noqa: BLE001 - never stops a launch
+            logger.warning('the base grid was not compared: %s', error)
+            return []
+
+    async def _keep_spaces_left_out(self, session: CaseSession) -> None:
+        """DP-9417: what the check of the mesh says has no cells."""
+        rows = []
+        labelled = _GATE_SPACES_LABELLED.set(True)
+        try:
+            rows = (self._grid_rows(session)
+                    + self._spaces_left_out(session, page=True))
+        except Exception as error:  # noqa: BLE001 - never stops a launch
+            logger.warning('the spaces left out were not read: %s', error)
+        finally:
+            _GATE_SPACES_LABELLED.reset(labelled)
+        spaces_left_out.keep(session.case_path, rows)
+
+    async def _judged_on_the_mesh(self, session: CaseSession,
+                                  warnings) -> list:
+        """DP-9211: *warnings* with the separate parts judged on the mesh
+        that was made: a part it has cells in is not said to be missing."""
+        warnings = await self._left_judged(session, warnings)
+        kept = getattr(session, '_separate_parts', {})
+        asked = [said for said in warnings if said in kept]
+        if not asked:
+            return list(warnings)
+        points = [point for said in asked for point in kept[said][2]]
+        found = await asyncio.to_thread(
+            points_held.held, session.case_path, points)
+        if found is None:
+            return list(warnings)
+        found = iter(found)
+        now = {}
+        for said in asked:
+            label, body, seeds = kept[said]
+            missing = sum(not next(found) for _seed in seeds)
+            now[said] = (said if missing == len(seeds) else
+                         _parts_said(label, missing, body) if missing else '')
+        return [now.get(said, said) for said in warnings if now.get(said, said)]
+
+    async def _left_judged(self, session: CaseSession, warnings) -> list:
+        """DP-9211: the spaces left out, and what the check of the mesh says
+        of them, without those the finished mesh has cells in."""
+        said, rows = getattr(session, '_left_said', ('', []))
+        asked = [row for row in rows if not row.get('text')]
+        if not asked:
+            return list(warnings)
+        found = await asyncio.to_thread(
+            points_held.held, session.case_path,
+            [row['place'] for row in asked])
+        if found is None or not any(found):
+            return list(warnings)
+        gone = [row['place'] for row, held in zip(asked, found) if held]
+        now = spaces_left_out.sentence(
+            [row for row in rows if row.get('place') not in gone])
+        spaces_left_out.keep(session.case_path, [
+            row for row in spaces_left_out.of_run(session.case_path)
+            if row.get('place') not in gone])
+        return [now if text == said else text for text in warnings
+                if text != said or now]
 
     @staticmethod
     def _bodies_round(session: CaseSession, point) -> list:
@@ -20232,8 +20762,8 @@ runTimeModifiable true;
                 # DP-8948. Whose each boundary is, with several regions.
                 'document': (intent.document if len(
                     model.mesh_region_names(intent.document)) > 1 else None),
-                'far_field': (snappy_farfield.PATCH if snappy_farfield.active(
-                    session.state.db) is not None else None),
+                'far_field': snappy_farfield.patch_names_of(
+                    snappy_farfield.active(session.state.db)),
                 'box': DomainOperations._background_box(session)}
 
     @staticmethod
@@ -20286,9 +20816,11 @@ runTimeModifiable true;
                                 .read_text(encoding='utf-8'))['groups']
         except (OSError, ValueError, KeyError):
             groups = []
-        from foammesh.core.quality.left_out import on_zone_faces
+        from foammesh.core.quality.left_out import (
+            on_an_outer_side, on_zone_faces)
 
         boundaries, through = [], on_zone_faces(session.case_path)
+        grounded = on_an_outer_side(session.case_path)          # DP-9111
         for group in groups:
             row, role = rows.get(str(group.get('patch_uuid') or ''),
                                  (None, None))
@@ -20297,6 +20829,9 @@ runTimeModifiable true;
                 continue
             category = (model._text(row.get('boundaryCategory'))
                         or str(group.get('category') or '') or 'wall')
+            if category in ('wall', 'unassigned') \
+                    and str(group.get('patch_uuid') or '') in grounded:
+                continue
             boundaries.append({
                 'name': model._text(row.get('name'))
                 or str(group.get('display_name') or group['solver_name']),
@@ -20327,8 +20862,11 @@ runTimeModifiable true;
         on them failed to grow."""
         excludes = [point for _name, point in
                     self._exclude_point_rows(session)]
-        from foammesh.core.quality.left_out import on_zone_faces
-        left, through = set(), on_zone_faces(session.case_path)
+        from foammesh.core.quality.left_out import (
+            on_an_outer_side, on_zone_faces)
+        left, through = set(), (
+            on_zone_faces(session.case_path)
+            | on_an_outer_side(session.case_path))
         if excludes:
             left = await asyncio.to_thread(
                 self._left_out_patches, session.case_path,
@@ -20413,7 +20951,9 @@ runTimeModifiable true;
         asked_for.apply(parsed, asked_for.assess(
             regions, patches=patches, narrow=narrow,
             narrow_space=context.get('narrow_space') or '',
-            inside=bool(far and patches is not None and far not in patches),
+            without=spaces_left_out.of_run(context['case_path']),
+            inside=bool(far and patches is not None
+                        and not patches.intersection(far)),
             left_out=lambda: DomainOperations._left_out_patches(
                 context['case_path'],
                 [row for row in context['asked']['boundaries']
@@ -20739,13 +21279,16 @@ runTimeModifiable true;
         return rows
 
     @staticmethod
-    def _round_snapping(session: CaseSession, argv, said: list) -> dict:
+    def _round_snapping(session: CaseSession, argv, said: list,
+                        step: str = 'snappyHexMesh') -> dict:
         """What is done to the mesh before snappyHexMesh starts and once it
         has ended. *said* gets what there is to say of it.
 
         DP-8068: the symmetry faces are plain ones meanwhile. DP-8166: a face
         where the walls of two parts lie on each other gets the name of the
         part it is on. DP-8934: the ranks get the fields a span reads.
+        DP-9145: the mesh of a run with debugging files is taken from the
+        time folder it is in.
         """
         if 'snappyHexMesh' not in argv:
             return {}
@@ -20753,11 +21296,12 @@ runTimeModifiable true;
 
         from foammesh.core.engine.snappy import SnappyMeshingEngine
         from foammesh.openfoam import snapped_patch_types as types
-        from foammesh.openfoam import span_fields
+        from foammesh.openfoam import debug_times, span_fields
 
-        case, shared = session.case_path, []
+        case, shared, times = session.case_path, [], {}
 
         def before(decomposed):
+            times.update(debug_times.standing(case, decomposed=decomposed))
             # Read now: the project may be edited while the mesher works.
             try:
                 shared.append(SnappyMeshingEngine.shared_walls(
@@ -20767,6 +21311,9 @@ runTimeModifiable true;
             types.as_patch(case, decomposed=decomposed)
             if decomposed:
                 span_fields.give_to_ranks(case)             # DP-8934
+
+        def result(decomposed):
+            debug_times.take_result(case, times, decomposed=decomposed)
 
         def after(decomposed):
             try:
@@ -20780,9 +21327,11 @@ runTimeModifiable true;
                     'checked which part each face is on.')
             # After it: a wall put back into the mesh has its type to get.
             types.as_declared(case, decomposed=decomposed)
+            debug_times.put_away(case, step, times, decomposed=decomposed)
 
         return {name: functools.partial(change, decomposed='-parallel' in argv)
                 for name, change in (('before_launch', before),
+                                     ('after_success', result),
                                      ('after_exit', after))}
 
     def _excluded_space_check(self, session: CaseSession, step: str,
@@ -21970,8 +22519,8 @@ runTimeModifiable true;
         :func:`core.facade.quality_routes.quality_checks_for` and executes
         every check that selection names, in the order it names them.
 
-        Plan 41 GN16. On the Gmsh route the button is an optional action: a
-        check the preset does not name runs on its own.
+        DP-9197. Refused for a project meshed for SU2 (this replaces Plan 41
+        GN16, the user's decision of 27 December 2026).
         """
         return await self._run_route_checks(
             session, command, pressed='checkmesh')
@@ -22192,7 +22741,7 @@ runTimeModifiable true;
         check as well as the readiness check, and a readiness pass on its own
         never stood for both.
 
-        Plan 41 GN16: optional on the Gmsh route (see :meth:`_mesh_check`).
+        DP-9197. Refused for a project meshed for OpenFOAM.
         """
         return await self._run_route_checks(
             session, command, pressed='su2-readiness')
@@ -22297,18 +22846,20 @@ runTimeModifiable true;
         """
         from foammesh.core.engine.registry import configured_target_solver
         from foammesh.core.facade.quality_routes import (
-            PASSED, compose_verdict, load_route_record, quality_checks_for,
-            reusable_entry, route_key, save_route_record,
+            PASSED, compose_verdict, load_route_record, other_check_refusal,
+            quality_checks_for, reusable_entry, route_key, save_route_record,
         )
 
         target = configured_target_solver(session.state.db)
         engine = self._engine_id(session)
         required = quality_checks_for(target, engine)
         if pressed is not None and pressed not in required:
-            # Plan 41 GN16 (G2). The check was asked for by name and the
-            # preset does not name it: it runs alone, writes its own report,
-            # and moves no row and no route record.
-            return await self._run_optional_check(session, command, pressed)
+            # DP-9197. The other solver's check is not offered.
+            raise PreconditionFailedError(
+                other_check_refusal(target, pressed),
+                details={'error': 'check_not_offered',
+                         'target_solver': target or 'unselected',
+                         'actions': [self._qa_operation(session)]})
         route = route_key(target, engine)
         previous = load_route_record(session.case_path)
         # DP-7586. Hashes the mesh of the case once, away from the window;
@@ -22360,6 +22911,9 @@ runTimeModifiable true;
 
         payload = dict(outcome.payload) if outcome is not None else {}
         payload['route_checks'] = record
+        left_out = self._su2_left_out_by_order(session)
+        if left_out and 'su2-readiness' in required:
+            payload['message'] = left_out                    # DP-9216
         missing = [entry['check'] for entry in entries
                    if entry.get('verdict') == 'missing']
         stopped = next((entry['stopped'] for entry in entries
@@ -22393,27 +22947,18 @@ runTimeModifiable true;
             payload['task_state'] = self._record_qa_run(
                 session, command, warning=warned,
                 waived='quality_override' in payload, **extra)
+            if 'quality_override' in payload:
+                # DP-9146. Accept anyway is the last word on Quality: the
+                # checks behind it run as after Check & Proceed, or Export
+                # still reads Quality as to be completed.
+                payload['task_state'] = self._advance_pipeline_gates(
+                    session, command, payload['task_state'])
         warnings = tuple(outcome.warnings) if outcome is not None else ()
         return OperationResult(
             'accepted' if verdict == PASSED else 'failed',
             command.operation, session.revisions,
             invalidated_outputs=('quality',), warnings=warnings,
             payload=payload)
-
-    async def _run_optional_check(self, session: CaseSession,
-                                  command: Command,
-                                  check: str) -> OperationResult:
-        """Run one check the preset does not name, and nothing else."""
-        if check == 'checkmesh':
-            produced = await self._run_checkmesh(session, command)
-        else:
-            produced = await self._run_su2_readiness(session, command)
-        payload = dict(produced.payload or {})
-        payload['optional_check'] = check
-        return OperationResult(
-            produced.status, command.operation, session.revisions,
-            invalidated_outputs=('quality',),
-            warnings=tuple(produced.warnings), payload=payload)
 
     @staticmethod
     def _missing_route_reason(entries: list, missing: list) -> str:
@@ -22453,6 +22998,16 @@ runTimeModifiable true;
 
         if check == NATIVE_GMSH_CHECK:
             return self._native_route_entry(session), None
+        if check == SU2_READINESS_CHECK:
+            why = self._su2_left_out_by_order(session)
+            if why:
+                return {
+                    'check': check, 'label': CHECK_LABELS.get(check, check),
+                    'status': 'ran', 'verdict': 'passed', 'level': '',
+                    'mesh_identity': self._route_check_identity(
+                        session, check),
+                    'detail': why, 'blemish': why,
+                }, None
         if check == NATIVE_CHECK:
             produced = await self._run_checkmesh(session, command)
         elif check == SU2_READINESS_CHECK:
@@ -22519,7 +23074,30 @@ runTimeModifiable true;
         if gate == 'blemish':
             entry['blemish'] = (
                 entry['detail'] or 'a few elements are below the Gmsh limit')
+        if self._not_published(session, report):
+            # DP-9218. Good elements in a mesh that could not be written are
+            # not a mesh that is ready to use.
+            from foammesh.core.quality.level import UNUSABLE
+
+            entry.pop('blemish', None)
+            entry.update(verdict='failed', level=UNUSABLE,
+                         detail='this mesh was not accepted: it could not be '
+                                'written for the solver')
         return entry
+
+    @staticmethod
+    def _not_published(session: CaseSession, report: dict) -> bool:
+        """True when the run that made *report* failed to publish its mesh."""
+        from foammesh.core.gmsh.manifest import run_documents
+        from foammesh.core.quality import binding
+
+        newest = next((document for _root, document
+                       in run_documents(Path(session.case_path))
+                       if not document.get('discarded')), {})
+        stored = dict(newest.get(binding.RUN_REPORT_KEY) or {})
+        return (str(newest.get('status') or '') == 'publication_failed'
+                and stored.get('report_fingerprint')
+                == report.get('report_fingerprint'))
 
     def _kept_mesh_report(self, session: CaseSession) -> dict | None:
         """The element report of the mesh the case holds.
@@ -22663,7 +23241,15 @@ runTimeModifiable true;
                 'report': bound['report'],
                 'waivers': bound['waivers']})
 
-        report = self._current_quality_report(session)
+        # DP-9036. A panel that names its check gets that check's report or
+        # none: the SU2 verdict stood under "checkMesh findings".
+        from foammesh.core.quality.checkmesh_service import (
+            CHECK_REPORTS, MeshCheckService)
+
+        asked = str(command.parameters.get('check') or '').strip()
+        report = (MeshCheckService.load_report(session.case_path, asked)
+                  if asked in CHECK_REPORTS
+                  else self._current_quality_report(session))
         # R119. checkMesh and the generator's element gate measure different
         # things, and on the measured run the first passed while the second
         # failed and was waived. A surface reading only this operation had no
@@ -23122,8 +23708,9 @@ runTimeModifiable true;
             # DP-7741. transformPoints leaves the boundary file as it was:
             # the pairs in it take the move with the points, and a failure
             # here puts the mesh before the move back.
-            moved_pairs.move_boundary(
-                poly_mesh, transform_record.request_matrix(request))
+            matrix = transform_record.request_matrix(request)
+            moved_pairs.move_boundary(poly_mesh, matrix)
+            moved_pairs.turn_faces(poly_mesh, matrix)
             try:
                 MeshTransformService._record_mutation(session.case_path, request)
             except (FileNotFoundError, ValueError):
@@ -24284,6 +24871,12 @@ runTimeModifiable true;
             report = self._current_report(session, 'canonical')
         if report is None:
             return None
+        if self._not_published(session, report):            # DP-9218
+            from foammesh.core.quality.level import UNUSABLE
+
+            report = dict(report, verdict='fail', level=UNUSABLE,
+                          reason='this mesh was not accepted: it could not be '
+                                 'written for the solver')
 
         native = str(report.get('verdict') or '').lower()
         projected = dict(report)
@@ -24990,7 +25583,8 @@ runTimeModifiable true;
         registry = self._capabilities_registry()
         from foammesh.core.import_export.fluent_export import FluentMeshExportService
         from foammesh.core.import_export.export_press import held, set_aside
-        from foammesh.core.import_export.fluent_zones import region_kinds
+        from foammesh.core.import_export.fluent_zones import (
+            boundary_purposes, region_kinds)
         case = Path(session.case_path).resolve()
         destination = self._fluent_destination(session, command)
         result = None
@@ -25007,6 +25601,7 @@ runTimeModifiable true;
                     launcher=registry.command).run(
                         session.case_path,
                         kinds=region_kinds(session.state.db),
+                        purposes=boundary_purposes(session.state.db),
                         destination=destination,
                         timeout=_stage_timeout(command.parameters, None))
                 if not result.succeeded:
@@ -25828,6 +26423,15 @@ def looked_after_error(error, profile) -> PreconditionFailedError:
 
 class _NothingWritten(Exception):
     """An export program ended without its file; its result says why."""
+
+
+def _wrap_kept_by_gmsh(triangles) -> str:
+    """DP-9288. Gmsh meshes on the triangles of a wrap as they are: 39,048 of
+    them gave 768,627 cells at the preset Coarse."""
+    count = f'{int(triangles):,} ' if triangles else ''
+    return (f'Gmsh keeps the {count}triangles of a wrap as its surface mesh, '
+            'so the preset and the target size do not make the mesh coarser. '
+            'For a coarser mesh, wrap with a lower Base resolution.')
 
 
 def _preparation_refused(error, what: str):

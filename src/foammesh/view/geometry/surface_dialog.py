@@ -495,6 +495,7 @@ class SurfaceDialog(CancelStopsTheWork, QDialog):
     def _onTransformed(self):
         self._transformed = True
         self._sources = self._transformWidget.meshes()
+        self._showMeasurements()  # DP-9425: the extents follow each step
         self._displayPreview()
 
     # -- Plan 49 SR2: role, purpose, mesh type and partner ---------------- #
@@ -612,6 +613,41 @@ class SurfaceDialog(CancelStopsTheWork, QDialog):
                 state['reason'], state['remedy']) if part) if refused
             else None, Qt.ItemDataRole.ToolTipRole)
         set_item_enabled(combo, index, not refused)
+
+    def _greyWedge(self):
+        """DP-9037: a wedge is offered where the run can build one."""
+        from foammesh.view.engine_context import (
+            WHEN_GMSH, WHEN_SNAPPY, engine_holds, read_engine)
+
+        combo = self._ui.patchType
+        index = combo.findData('wedge')
+        if index < 0:
+            return
+        try:
+            db = app.facadeClient.checkout()
+            engine = read_engine(db)
+            gmsh = engine_holds(engine, *WHEN_GMSH)
+            mode = ''
+            if gmsh:
+                value = db.getValue('gmsh/dimensionality/mode')
+                mode = str(getattr(value, 'value', value) or '')
+                mode = mode.split('.')[-1].lower()
+        except Exception:                                    # noqa: BLE001
+            return
+        if gmsh and mode != 'axisymmetric':
+            short, reason, remedy = (
+                'axisymmetric only', 'A wedge is a side of a revolved sector '
+                'one cell thick.', 'Choose the axisymmetric section '
+                '(Dimension) first.')
+        elif engine_holds(engine, *WHEN_SNAPPY):
+            short, reason, remedy = (
+                'not on snappyHexMesh', 'snappyHexMesh makes a three-'
+                'dimensional mesh, which has no wedge patch.', '')
+        else:
+            short = reason = remedy = ''
+        self._greyed(combo, index, _patchTypeText('wedge'), {
+            'supported': not reason, 'short': short, 'reason': reason,
+            'remedy': remedy})
 
     def _applyInterfaceForms(self):
         """Grey the roles and the partners whose interface form the case's
@@ -967,6 +1003,7 @@ class SurfaceDialog(CancelStopsTheWork, QDialog):
                                       intent.NON_CONFORMAL))
         # Plan 54 R3. The forms the case's mesher cannot build are greyed.
         self._applyInterfaceForms()
+        self._greyWedge()
 
     def _edit(self):
         """The edit the controls ask for; an untouched mixed control keeps."""

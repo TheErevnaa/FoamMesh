@@ -258,16 +258,20 @@ def headline_metric(metrics):
 
 def view_caption(views, *, case: str, scale_name: str = '', version: str = '',
                  stamp: str = '') -> tuple:
-    """DP-8742. Two lines for the Gmsh views that colour the model, the one
-    in front first: ``pipe · Gmsh view: ICN · 0.250 to 0.750 · mean 0.500``."""
+    """DP-8742. Two lines for the Gmsh views that colour the model, naming
+    the one in front: ``pipe · Gmsh view: ICN · 0.250 to 0.750 · mean 0.500``.
+    DP-9202: the rest are counted, not listed."""
     first = [case or 'mesh']
-    for view in views:
+    for view in views[:1]:
         low, high = view.lowest[0], view.highest[0]
         span = (format_value(low) if low == high else
                 f'{format_value(low)} to {format_value(high)}')
         first += [f'Gmsh view: {view.name}', span]
         if low != high:
             first.append(f'mean {format_value(view.mean)}')
+    if len(views) > 1:
+        more = len(views) - 1
+        first.append(f'+{more} more view' + ('s' if more > 1 else ''))
     return (' · '.join(first),
             _second_line('Gmsh', scale_name, version, stamp))
 

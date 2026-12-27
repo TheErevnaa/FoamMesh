@@ -53,7 +53,7 @@ MESH_ONLY = frozenset((
     'model.mesh.removeDuplicateNodes', 'model.mesh.removeDuplicateElements',
     'model.mesh.smooth', 'session.renumber', 'session.regularize',
     'session.remove_elements', 'session.delete_entity_mesh',
-    'session.cvt_apply'))
+    'session.cvt_apply', 'session.mend_poor_cells'))
 
 #: Operations that may follow a mesh operation in the restored part of the
 #: log: they read no mesh, so leaving the mesh operations before them out

@@ -201,7 +201,8 @@ def write_report(case_root, *, identity: dict, verdict: dict,
     """Write the report beside the case's captures; returns the paths."""
     ensure_captures_dir(case_root)
     directory = captures_dir(case_root)
-    stamp = stamp or new_stamp()
+    # DP-9098. The name in the time the person reads, not UTC.
+    stamp = stamp or new_stamp(datetime.now().astimezone())
     names = {}
     if histogram_png:
         names['histogram'] = f'{REPORT_PREFIX}-{stamp}-{HISTOGRAM_NAME}.png'

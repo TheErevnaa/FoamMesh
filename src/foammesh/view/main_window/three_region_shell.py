@@ -51,6 +51,10 @@ class ElidingPushButton(QPushButton):
         metrics = self.fontMetrics()
         if metrics.horizontalAdvance(plain) <= room:
             return plain
+        # DP-9245. The verb whole reads better than "Generate & Proc...".
+        verb = plain.partition(' & ')[0]
+        if verb != plain and metrics.horizontalAdvance(verb) <= room:
+            return verb
         return metrics.elidedText(plain, Qt.TextElideMode.ElideRight,
                                   max(room, 0))
 
@@ -113,6 +117,16 @@ def preferred_band_sizes(total_height: int) -> tuple[int, int]:
     band = max(REGION_C_BAND_PREFERRED, total_height // 4)
     band = min(band, total_height - REGION_C_VIEWPORT_MINIMUM)
     return total_height - band, band
+
+
+#: DP-9062, DP-9096. How tall the band opens for **Details**: the report's
+#: table, chart and inspector were left about 70 px between them.
+DETAILS_HEIGHT = 460
+
+
+def details_height(total_height: int, readable: int) -> int:
+    """The band **Details** asks for in a column of *total_height*."""
+    return max(int(readable), min(DETAILS_HEIGHT, int(total_height) * 3 // 5))
 
 
 def readable_band_height(band_widget) -> int:
@@ -646,7 +660,12 @@ class PageColumn(QScrollArea):
         """
         if page is None or not page.hasHeightForWidth():
             return 0
-        if page.findChildren(QScrollArea):
+        # DP-9168/9335. A dialog kept as a child of the page is a window of
+        # its own: a scroller in it (the Import dialog, fitted to the
+        # screen) is not the page's, and left the page squeezed, its button
+        # drawn over the list.
+        if any(area.window() is page.window()
+               for area in page.findChildren(QScrollArea)):
             return 0
         width = self.viewport().width()
         needed = page.heightForWidth(width)

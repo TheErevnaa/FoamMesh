@@ -32,6 +32,18 @@ from foammesh.core.quantities import names_text
 from .walls_default import ensure_walls_group, prepared_manifest
 
 
+def model_distance() -> float:
+    """A refinement distance the size of the model suggests (DP-7717), or 0.
+
+    One figure of a twentieth of its diagonal; 0 with no geometry.
+    """
+    from foammesh.view.workflow_controls.effective_values import model_bounds
+
+    bounds = model_bounds()
+    size = 0.0 if bounds is None else math.dist(bounds[::2], bounds[1::2])
+    return float(f'{size / 20:.1g}') if size > 0 else 0.0
+
+
 class RefinementGroupPanel(ChildControlPanel):
     """A refinement table whose row editor also says what the row refines.
 
@@ -157,6 +169,14 @@ class RefinementGroupPanel(ChildControlPanel):
             self._track_write(write, submit(
                 self._client, operation, parameters, then=ran))
 
+    def fresh_value(self, key: str, descriptor):
+        # DP-9044. A distance-mode group started at 1 m on every model.
+        if key == 'distance':
+            size = model_distance()
+            if size:
+                return size
+        return super().fresh_value(key, descriptor)
+
 
 class BandPanel(ChildControlPanel):
     """A band table whose new row starts on the group it was added under.
@@ -175,14 +195,9 @@ class BandPanel(ChildControlPanel):
             return self.preferred_group or next(
                 (value for value in groups if value), '')
         if key == 'distance':
-            from foammesh.view.workflow_controls.effective_values import (
-                model_bounds)
-
-            bounds = model_bounds()
-            size = (0.0 if bounds is None else
-                    math.dist(bounds[::2], bounds[1::2]))
-            if size > 0:
-                return float(f'{size / 20:.1g}')
+            size = model_distance()
+            if size:
+                return size
         return super().fresh_value(key, descriptor)
 
 
@@ -322,9 +337,9 @@ class SnappyCastellationPage(SnappyTaskPage):
             choice_sources={'group_name': self._volume_group_choices})
         self.volume_band_panel.setToolTip(self.tr(
             'Grades a distance-mode volume group: one row per step, each '
-            'reaching further and refining less. A group with no bands keeps '
-            'its single distance and level; a group in another mode ignores '
-            'its bands.'))
+            'reaching further and refining less. The distance and level of '
+            'the group itself is one more step; a group in another mode '
+            'ignores its bands.'))
         self.volume_band_panel.childrenChanged.connect(self.refresh_keeping_edits)
         layout.insertWidget(3, self.volume_band_panel)
 

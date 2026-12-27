@@ -1598,6 +1598,24 @@ def planes_with_mask(planes, mask) -> list:
             for index, plane in enumerate(planes)]
 
 
+def _start_colours() -> dict:
+    """DP-9243. The colours a drawing starts with where Gmsh's own are alike
+    (two oranges, one purple for two cell types): the twenty of ``CAROUSEL``
+    for the groups, one of its own for each cell type."""
+    words = ('Zero One Two Three Four Five Six Seven Eight Nine Ten '
+             'Eleven Twelve Thirteen Fourteen Fifteen Sixteen Seventeen '
+             'Eighteen Nineteen').split()
+    colours = {'Mesh.Color.' + word: tuple(int(c) for c in rgb) + (255,)
+               for word, rgb in zip(words, CAROUSEL)}
+    for kind, rgb in (
+            ('Triangles', (0, 130, 200)), ('Quadrangles', (60, 180, 75)),
+            ('Tetrahedra', (245, 130, 48)), ('Hexahedra', (145, 30, 180)),
+            ('Prisms', (255, 225, 25)), ('Pyramids', (240, 50, 230)),
+            ('Trihedra', (70, 240, 240))):
+        colours['Mesh.Color.' + kind] = rgb + (255,)
+    return colours
+
+
 class GmshDisplaySettings:
     """The values of every bound display option, by Gmsh name.
 
@@ -1629,7 +1647,7 @@ class GmshDisplaySettings:
             raise KeyError(f'{name} is not a display option that draws')
         if name in self._values:
             return self._values[name]
-        default = self._catalogue.get(name).default
+        default = self.start_value(name)
         return tuple(default) if isinstance(default, (list, tuple)) \
             else default
 
@@ -1642,10 +1660,15 @@ class GmshDisplaySettings:
         value = self._catalogue.parse_value(name, raw)
         option = self._catalogue.get(name)
         self._held.add(name)
-        if self._catalogue.same_value(option, value, option.default):
+        if self._catalogue.same_value(option, value, self.start_value(name)):
             self._values.pop(name, None)
         else:
             self._values[name] = value
+
+    def start_value(self, name: str):
+        """What *name* is until somebody sets it (DP-9243: the colours)."""
+        start = _start_colours().get(name)
+        return self._catalogue.get(name).default if start is None else start
 
     def changed(self) -> dict:
         return dict(self._values)

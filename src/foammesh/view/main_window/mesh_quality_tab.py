@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 
 from foammesh.core.quality.level import (
     GOOD, LEVEL_MARKS, LEVEL_STATUS, UNUSABLE, level_word, metric_level,
-    with_level)
+    with_level, for_mesher)
 from foammesh.core.quality.phrasing import NO_MESH_YET, NOT_CHECKED_YET
 from foammesh.core.quality.policy import tier_name
 from foammesh.core.quality.quality_report import rows_with_layers
@@ -250,7 +250,8 @@ class MeshQualityTab(QWidget):
         limit_row = FlowLayout()
         limit_label = self._limit_label = QLabel(self.tr('Limit'),
                                                  self._rank_bar)
-        self._limit_field = NumberEdit(self._rank_bar)
+        # DP-9074. No figure ranked here is below zero (-5 degrees was taken).
+        self._limit_field = NumberEdit(self._rank_bar, low=0, empty_ok=True)
         self._shown_limit = ('', None)      # the text written, its number
         # What the inspector was last told, to say it again in another unit.
         self._told = {}
@@ -777,6 +778,16 @@ class MeshQualityTab(QWidget):
         self._claim_body_space()
 
     @staticmethod
+    def _engine() -> str:
+        """The mesher of the open case, '' when it cannot be read."""
+        try:
+            from foammesh.app import app
+            from foammesh.view.engine_context import read_engine
+            return str(read_engine(app.db))
+        except Exception:                                   # noqa: BLE001
+            return ''
+
+    @staticmethod
     def _gmsh_route() -> bool:
         try:
             from foammesh.app import app
@@ -1287,7 +1298,7 @@ class MeshQualityTab(QWidget):
 
     def _headline_text(self) -> str:
         """The level line and where it comes from, in the project's unit."""
-        headline = str(self._verdict.get('levelLine') or '')
+        headline = for_mesher(self._verdict.get('levelLine'), self._engine())
         if self._verdict.get('stale'):
             headline = str(self.tr(
                 'This check was run against a different mesh than the one now '

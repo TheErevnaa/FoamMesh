@@ -109,7 +109,9 @@ class CaptureCard(QFrame):
         self._thumbnail.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self._thumbnail)
 
-        caption = QLabel(record.label or _taken(record.created))
+        # DP-9100: the picture, its drawing and its PDF share their time.
+        caption = QLabel('{0}\n{1}'.format(
+            record.label or _taken(record.created), path.name))
         caption.setToolTip(str(path))
         layout.addWidget(caption)
 

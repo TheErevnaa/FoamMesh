@@ -43,6 +43,9 @@ class FoldedNote(QLabel):
     #: The note was opened (``True``) or folded again (``False``).
     foldChanged = Signal(bool)
 
+    #: DP-9368. The lines of the summary share one line where all of them fit.
+    joinWhenFits = False
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._open = False
@@ -90,6 +93,10 @@ class FoldedNote(QLabel):
         self._refresh_affordance()
 
     def summary(self) -> str:
+        if self.joinWhenFits and '<br>' in self._summary and self.isVisible():
+            joined = self._summary.replace('<br>', '&nbsp;&nbsp;')
+            if self._document(joined).idealWidth() <= self._room():
+                return joined
         return self._summary or self._one_line_text()
 
     def setText(self, text: str) -> None:                  # noqa: N802
@@ -266,6 +273,8 @@ class FoldedNote(QLabel):
 
     def resizeEvent(self, event) -> None:                   # noqa: N802
         super().resizeEvent(event)
+        if self.joinWhenFits and not self._open:
+            self.updateGeometry()
         self._refresh_affordance()
 
     def _refresh_affordance(self) -> None:

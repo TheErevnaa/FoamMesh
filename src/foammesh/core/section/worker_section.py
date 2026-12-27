@@ -376,6 +376,20 @@ def _quality(geometry, kept):
     return cell_fields.compute_cell_fields_for(mesh, kept)
 
 
+def _region_array(case, seeds, n_cells):
+    """``(per-cell region index, names)`` of a mesh of several regions that
+    has no cell zones, or ``None``."""
+    from foammesh.core.mesh.seeded_regions import seeded_region_cells
+
+    regions = seeded_region_cells(case, seeds, expected_cells=n_cells)
+    if not regions:
+        return None
+    values = np.full(n_cells, -1, dtype=np.int32)
+    for index, ids in enumerate(regions.values()):
+        values[np.asarray(ids, dtype=np.int64)] = index
+    return values, [str(name) for name in regions]
+
+
 def _source_arrays(topology, wanted, geometry=None, kept=None, native=None):
     """``({name: per-cell array}, {name: reason}, zone names)``.
 
@@ -637,6 +651,13 @@ def run(args: dict) -> dict:
                 else np.zeros(0, dtype=np.int64))
         arrays, unavailable, zone_names = _source_arrays(
             topology, wanted, geometry, kept, native)
+        if native is None and 'cell_zone' in unavailable \
+                and args.get('region_seeds'):
+            regions = _region_array(args['case'], args['region_seeds'],
+                                    topology.n_cells)
+            if regions is not None:                             # DP-9259
+                arrays['cell_zone'], zone_names = regions
+                del unavailable['cell_zone']
 
         files = {}
         counts = {'mesh_cells': topology.n_cells,

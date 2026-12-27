@@ -40,6 +40,17 @@ KINDS = (('a', 'Boolean'), ('b', 'Primitive'), ('c', 'Transform'))
 _OBJECT, _TOOL = 1, 2
 
 
+#: Lengths in metres a primitive's form starts with.
+_START_SIZES = {
+    'box': {'dx': 0.1, 'dy': 0.1, 'dz': 0.1},
+    'wedge': {'dx': 0.1, 'dy': 0.1, 'dz': 0.1},
+    'sphere': {'r': 0.05},
+    'cylinder': {'dz': 0.1, 'r': 0.05},
+    'cone': {'dz': 0.1, 'r1': 0.05, 'r2': 0.02},
+    'torus': {'r1': 0.1, 'r2': 0.02},
+}
+
+
 def _metres(widget) -> str:
     """The length typed in *widget* in metres: a number stays a number."""
     model = widget.modelText()
@@ -296,6 +307,9 @@ class ConstructPanel(QWidget):
         self._fillForm()
 
     def _fillForm(self) -> None:
+        # DP-9165: the refusal of the shape before does not stay under this one
+        if getattr(self, '_status', None) is not None and not self.busy():
+            self._say('')
         while self._form.rowCount():
             self._form.removeRow(0)
         self._fields = {}
@@ -313,6 +327,8 @@ class ConstructPanel(QWidget):
                 widget = (LengthExpressionEdit(self) if spec.length
                           else QLineEdit(self))
                 default = spec.default
+                if not default:  # DP-9165: a solid starts with a size
+                    default = _START_SIZES.get(op_id, {}).get(spec.name, default)
                 text = '' if default in (None, '') else (
                     ('%g' % default) if isinstance(default, float)
                     else str(default))

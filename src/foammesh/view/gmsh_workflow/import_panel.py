@@ -49,6 +49,12 @@ NOT_IN_THE_RUN = (
     'Geometry step, so it is not in that run and is shown unmeshed after it. '
     'To mesh it with the case, import it on the Geometry step.')
 
+#: DP-9167. The same for a file the Geometry step does not take.
+NEVER_IN_THE_RUN = (
+    'This file is on the Gmsh model only and cannot be meshed with the case: '
+    'the Geometry step takes STEP, IGES, BREP, STL and OBJ files only.')
+_GEOMETRY_STEP = ('.step', '.stp', '.iges', '.igs', '.brep', '.stl', '.obj')
+
 #: DP-7143. What Unit and Scale act on.
 ON_THE_MODEL_ONLY = (
     'It applies to the file opened or merged here, on the Gmsh model only; '
@@ -491,7 +497,12 @@ class GmshImportPanel(QWidget):
             if classified.get('after') and angle is not None:
                 text += ' ' + self.tr(
                     'Counted after the reclassification at %g deg.') % angle
-            self._say(text + ' ' + self.tr(NOT_IN_THE_RUN))
+            # DP-9167: a .geo was sent to a step that refuses it
+            path = str(result.get('path') or '').lower().removesuffix('.gz')
+            told = (NEVER_IN_THE_RUN
+                    if path and not path.endswith(_GEOMETRY_STEP)
+                    else NOT_IN_THE_RUN)
+            self._say(text + ' ' + self.tr(told))
         else:
             self._say(self.tr('Done: %s surfaces, %s volumes.')
                       % (after.get('2', 0), after.get('3', 0)))

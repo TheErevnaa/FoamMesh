@@ -174,6 +174,50 @@ def setMeshLineStyle(opacity=None, color=None, width=None) -> MeshLineStyle:
     return _meshLineStyle
 
 
+# DP-9199. Whether the person picked a pale background for the view.
+_paleBackground = False
+
+
+def setPaleBackground(pale: bool) -> None:
+    """DP-9199. On a pale picked background 'auto' mesh lines are dark: the
+    light lines of a dark theme cannot be seen there. A chosen line colour
+    is kept."""
+    global _paleBackground
+    if bool(pale) == _paleBackground:
+        return
+    _paleBackground = bool(pale)
+    for actor in list(_liveActors):
+        try:
+            actor.applyMeshLineStyle()
+        except RuntimeError:
+            pass
+    meshLineStyleNotifier().changed.emit()
+
+
+# DP-9095. How much of the full mesh is left while shrunk elements are drawn.
+SHRUNK_ELEMENTS_FADE = 0.12
+_shrunkFade = 1.0
+
+
+def setMeshShrunk(shrunk: bool) -> None:
+    """DP-9095. While Shrink elements is on, the full mesh (lines and patch
+    colours) fades, so that the gaps are seen. The user allowed this one
+    exception to Plan 42 SG9 ("never mutes it") on 27 December."""
+    global _shrunkFade
+    fade = SHRUNK_ELEMENTS_FADE if shrunk else 1.0
+    if fade == _shrunkFade and not shrunk:
+        return
+    _shrunkFade = fade
+    for actor in list(_liveActors):
+        if not actor.FADES_WHEN_SHRUNK:
+            continue
+        try:
+            actor.applyShrunkFade()
+        except RuntimeError:
+            pass
+    refreshTranslucency()
+
+
 def themeMeshLineColor():
     """The theme's ``viewport.lines`` colour, or ``None`` before any theme."""
     return _themeLineColor
@@ -194,6 +238,8 @@ def meshLineColorFor(surface: QColor, style: MeshLineStyle = None) -> str:
     style = style or _meshLineStyle
     if style.color != 'auto':
         return style.color
+    if _paleBackground:                                     # DP-9199
+        return MESH_LINE_DARK
     if _themeLineColor is not None:
         return _themeLineColor
     lum = (0.2126 * surface.redF() + 0.7152 * surface.greenF()
@@ -886,6 +932,7 @@ class ActorInfo(QObject):
     ROUTE_OPACITY = False
     #: DP-7077. Whether the boundary mesh's Surface opacity multiplies it.
     MESH_SURFACE_OPACITY = False
+    FADES_WHEN_SHRUNK = False                                   # DP-9095
 
     def opacity(self) -> float:
         """DP-6555. The part's own opacity (the Parts list's, the API's)."""
@@ -901,6 +948,8 @@ class ActorInfo(QObject):
         """What the prop is drawn with: its own opacity times the route's."""
         own = self._properties.opacity if self._properties is not None else None
         own = 1.0 if own is None else float(own)
+        if self.FADES_WHEN_SHRUNK:                              # DP-9095
+            own *= _shrunkFade
         if self.ROUTE_OPACITY:
             active = activeSurfaceOpacity()
             if active is not None:
@@ -916,6 +965,17 @@ class ActorInfo(QObject):
         # An outline at full strength around a surface faded to 20% reads as a
         # wireframe cage, so the outline fades with what it outlines.
         self._silhouette.GetProperty().SetOpacity(shown)
+        self.appearanceChanged.emit()
+
+    def applyShrunkFade(self):
+        """DP-9095. Draw again with the fade on or off."""
+        if self._properties is None:
+            return
+        shown = self.effectiveOpacity()
+        if not getattr(self, '_skinned', False):
+            self._actor.GetProperty().SetOpacity(shown)
+        self._silhouette.GetProperty().SetOpacity(shown)
+        self.applyMeshLineStyle()
         self.appearanceChanged.emit()
 
     def applyRouteOpacity(self):
@@ -977,15 +1037,18 @@ class ActorInfo(QObject):
         if abs(fade - self._gridLineFade) < 1e-3:
             return False
         self._gridLineFade = fade
-        if (self._farWalls and not self._properties.highlighted
-                and self._properties.displayMode is DisplayMode.SURFACE_EDGE):
-            self._applySurfaceEdgeMode()
+        if not self._properties.highlighted:
+            if getattr(self, '_skinned', False):                # DP-9284
+                self._applySkinLines()
+            elif self._properties.displayMode is DisplayMode.SURFACE_EDGE:
+                self._applySurfaceEdgeMode()
         return True
 
     def _edgeOpacity(self, style) -> float:
         """How much of the line colour the edges carry in surface-with-edges."""
         if not self._farWalls:
-            return style.opacity
+            fade = _shrunkFade if self.FADES_WHEN_SHRUNK else 1.0  # DP-9095
+            return style.opacity * self._gridLineFade * fade    # DP-9284
         from foammesh.core.mesh.presentation import grid_edge_mix
         return grid_edge_mix(style.opacity, self._gridLineFade, EDGE_OPACITY)
 
@@ -1961,6 +2024,7 @@ class MeshActor(ActorInfo):
     #: Plan 39 VI2. A cut or quality filter over the volume started (True)
     #: or has come to its end, swapped in or thrown away (False).
     cutBusy = Signal(bool)
+    FADES_WHEN_SHRUNK = True                                    # DP-9095
 
     #: What the next pipeline is built from, and what the one on screen was.
     _cutSpec = None
@@ -2813,6 +2877,7 @@ class BoundaryActor(ActorInfo):
     _boundaryEdges = None
     #: DP-7077. The rail's Surface opacity reaches the boundary patches.
     MESH_SURFACE_OPACITY = True
+    FADES_WHEN_SHRUNK = True
     CUT_BY_ITS_BOX = True
 
     def __init__(self, dataSet, id_, name):
@@ -3056,6 +3121,8 @@ class BoundaryActor(ActorInfo):
             # DP-2675: see DENSE_SKIN_FACES.
             width = min(width, MESH_LINE_DEFAULT_WIDTH)
             opacity = min(opacity, EDGE_OPACITY)
+        opacity *= self._gridLineFade                           # DP-9284
+        opacity *= _shrunkFade                                  # DP-9095
         prop.SetRepresentationToWireframe()
         prop.EdgeVisibilityOff()
         prop.SetLighting(False)

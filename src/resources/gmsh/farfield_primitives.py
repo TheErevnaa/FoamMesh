@@ -57,6 +57,11 @@ CYLINDER_SIDE = 'far_field_side'
 CYLINDER_INLET = 'far_field_inlet'
 CYLINDER_OUTLET = 'far_field_outlet'
 
+#: The six sides of a box, by the plane each lies on, and what a side may be
+#: (DP-9111). A side nobody gave a type is the far field it always was.
+SIDES = ('xMin', 'xMax', 'yMin', 'yMax', 'zMin', 'zMax')
+SIDE_TYPES = ('far_field', 'inlet', 'outlet', 'wall', 'symmetry', 'patch')
+
 
 class FarfieldError(ValueError):
     """The authored farfield cannot be built as it stands."""
@@ -104,6 +109,59 @@ def unit(vector):
     return tuple(component / length for component in vector)
 
 
+def side_name(label):
+    """What the side *label* of a box is called when nobody named it."""
+    return f'{FAR_FIELD}_{label}'
+
+
+def side_title(label):
+    """``X min`` for ``xMin``: how a message names the side."""
+    return f'{label[0].upper()} {label[1:].lower()}'
+
+
+def each_side(values):
+    """Whether the sides of the box are set one by one (DP-9111, DP-9379)."""
+    asked = (values or {}).get('eachSide')
+    if isinstance(asked, str):
+        return asked.strip().lower() in ('true', '1', 'yes', 'on')
+    return bool(asked)
+
+
+def _sides(values):
+    """``{label: {distance, name, type}}`` of a box set side by side."""
+    rows = dict(values.get('sides') or {})
+    found, named = {}, {}
+    for label in SIDES:
+        row = dict(rows.get(label) or {})
+        title = side_title(label)
+        distance = row.get('distance')
+        if distance is None or str(distance).strip() == '':
+            distance = _positive(values.get('padding', DEFAULT_PADDING),
+                                 'padding')
+        else:
+            distance = _finite(distance, f'distance on side {title}')
+        if distance < 0:
+            raise FarfieldError(
+                f'the distance on side {title} is {distance:g}; it cannot be '
+                'less than 0, which puts the side on the model')
+        kind = str(row.get('type') or FAR_FIELD).strip().lower()
+        if kind not in SIDE_TYPES:
+            raise FarfieldError(f'the type {kind!r} of side {title} is not '
+                                f'one of {", ".join(SIDE_TYPES)}')
+        name = str(row.get('name') or '').strip() or side_name(label)
+        if name in named:
+            raise FarfieldError(
+                f'sides {side_title(named[name])} and {title} of the outer '
+                f'domain are both called {name}; give each its own name')
+        named[name] = label
+        found[label] = {'distance': distance, 'name': name, 'type': kind}
+    if not any(row['distance'] > 0 for row in found.values()):
+        raise FarfieldError(
+            'every side of the outer domain is at distance 0, so there is no '
+            'room for flow around the geometry')
+    return found
+
+
 def normalise(values):
     """The canonical form of an authored spec, or :class:`FarfieldError`.
 
@@ -124,6 +182,11 @@ def normalise(values):
                             f'{", ".join(CENTRE_MODES)}')
     spec = {'shape': shape, 'centreMode': mode,
             'centre': _vector(values.get('centre', (0.0, 0.0, 0.0)), 'centre')}
+    if shape == BOX and each_side(values):
+        # Each distance is from the model's own limit, so no centre is read.
+        spec.update(centreMode=CENTRE_AUTO, centre=(0.0, 0.0, 0.0),
+                    sides=_sides(values))
+        return spec
     if shape == BOX:
         spec['padding'] = _positive(values.get('padding', DEFAULT_PADDING),
                                     'padding')
@@ -187,7 +250,20 @@ def resolve(values, bounds):
     bounds = bounds_of(bounds)
     diagonal = diagonal_of(bounds)
     shape = spec['shape']
-    if shape == BOX:
+    if shape == BOX and spec.get('sides'):
+        sides = {label: dict(row, distance=row['distance'] * diagonal)
+                 for label, row in spec['sides'].items()}
+        gaps = [sides[label]['distance'] for label in SIDES]
+        origin = [bounds[index] - gaps[2 * index] for index in range(3)]
+        primitive = {'shape': BOX, 'origin': origin,
+                     'span': [bounds[index + 3] + gaps[2 * index + 1]
+                              - origin[index] for index in range(3)],
+                     'sides': sides}
+        if min(primitive['span']) <= 0:
+            raise FarfieldError(
+                'the outer domain is flat: the geometry has no size in one '
+                'direction, and both sides there are at distance 0')
+    elif shape == BOX:
         standoff = spec['padding'] * diagonal
         if spec['centreMode'] == CENTRE_AUTO:
             origin = [bounds[index] - standoff for index in range(3)]
@@ -374,7 +450,8 @@ def classify_point(primitive, point, within=None):
     its position in an entity list.
 
     * box: ``far_field_xMin`` .. ``far_field_zMax`` by the plane (the names
-      the runner has published since Plan 30 WP12);
+      the runner has published since Plan 30 WP12), or the name the side was
+      given (DP-9111);
     * sphere: ``far_field``;
     * cylinder: ``far_field_side`` on the curved wall, ``far_field_inlet`` on
       the cap at ``base`` and ``far_field_outlet`` on the cap along ``axis``.
@@ -388,12 +465,10 @@ def classify_point(primitive, point, within=None):
     within = tolerance(primitive) if within is None else float(within)
     shape = primitive['shape']
     if shape == BOX:
-        origin, span = primitive['origin'], primitive['span']
-        for index, name in enumerate('xyz'):
-            if abs(point[index] - origin[index]) <= within:
-                return f'{FAR_FIELD}_{name}Min'
-            if abs(point[index] - origin[index] - span[index]) <= within:
-                return f'{FAR_FIELD}_{name}Max'
+        for (index, coordinate), name in zip(planes(primitive),
+                                             outer_names(primitive)):
+            if abs(point[index] - coordinate) <= within:
+                return name
         return None
     if shape == SPHERE:
         if abs(math.dist(point, primitive['centre'])
@@ -409,6 +484,48 @@ def classify_point(primitive, point, within=None):
     if abs(radial - primitive['radius']) <= within and abs(along) <= half + within:
         return CYLINDER_SIDE
     return None
+
+
+def planes(primitive):
+    """``(axis, coordinate)`` of the six sides of a box, as :data:`SIDES`."""
+    origin, span = primitive['origin'], primitive['span']
+    return tuple((axis, value) for axis in range(3)
+                 for value in (origin[axis], origin[axis] + span[axis]))
+
+
+def outer_names(primitive):
+    """Every outer patch *primitive* publishes, with the names typed."""
+    sides = primitive.get('sides')
+    if sides:
+        return tuple(sides[label]['name'] for label in SIDES)
+    return patch_names(primitive['shape'])
+
+
+def side_categories(values):
+    """``{patch name: type}`` of a box set side by side; else empty."""
+    spec = normalise(values)
+    return {row['name']: row['type'] for row in (
+        spec.get('sides') or {}).values()}
+
+
+def on_the_model(bounds, points):
+    """*bounds* moved onto *points*, the corners of the bodies.
+
+    DP-9111. The kernel widens the box it reports a little, so a side at
+    distance 0 would leave a gap thinner than any cell under the body. A
+    limit with no corner near it -- the side of a cylinder -- is kept.
+    """
+    bounds = bounds_of(bounds)
+    points = [tuple(float(item) for item in point) for point in points]
+    if not points:
+        return bounds
+    near = 1e-6 * max(diagonal_of(bounds), 1e-9)
+    for index in range(3):
+        for place, extreme in ((index, min), (index + 3, max)):
+            value = extreme(point[index] for point in points)
+            if abs(value - bounds[place]) <= near:
+                bounds[place] = value
+    return bounds
 
 
 def patch_names(shape):

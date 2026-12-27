@@ -155,6 +155,12 @@ class MeshingEngine(Protocol):
     #: counts that file. Gmsh does; snappy always publishes a polyMesh.
     publishes_native_mesh_file: bool = False
 
+    #: Whether this engine meshes the triangles of a wrap as they are, so
+    #: its preset does not coarsen a wrapped surface (DP-9288).
+    keeps_wrap_triangles: bool = False
+    #: DP-9411. A cell zone inside another gets no cells from this mesher.
+    empties_nested_zones: bool = False
+
     #: The stages this engine runs inside the application's own process, so
     #: they name no program to find or launch (Gmsh publishes a polyMesh from
     #: the run's own mesh file). The facade asks this rather than the

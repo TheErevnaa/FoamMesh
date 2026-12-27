@@ -956,8 +956,12 @@ class RolesStage:
                     'surface of the meshed model')
             name = self.surface_patch_name(tags[0])[0]
             first, second = (str(side) for side in surface['jump']['sides'])
-            if second in groups:
-                continue                                # cracked once
+            if second in groups or any(
+                    row['name'] == name for row in getattr(
+                        self, 'split_surfaces', None) or ()):
+                # Cracked once. DP-9106: also as the face of the solid
+                # beside it.
+                continue
             physical = groups.get(name)
             if physical is None:
                 raise MeshFailure(
@@ -1184,6 +1188,10 @@ class RolesStage:
     def record_internal_faces(self):
         """Say which internal faces the mesh holds, for the publisher."""
         internal = []
+        also = {}
+        # DP-9106. Read before the layers, which take a volume apart and
+        # leave the wall of two solids beside none.
+        bounding = getattr(self, 'boundary_surfaces', None)
         for surface in self.role_surfaces(INTERNAL):
             if isinstance(surface.get('jump'), dict):
                 # DP-6710. Cracked into two markers: no internal face.
@@ -1195,13 +1203,38 @@ class RolesStage:
             own = str(surface.get('name') or '')
             names = [self.surface_patch_name(tag)[0] for tag in tags]
             names = [name for tag, name in zip(tags, names)
-                     if name == own or self._bounds_two_volumes(tag)]
+                     if name == own or self._bounds_two_volumes(tag)
+                     or (bounding is not None and tag not in bounding)]
             if names:
                 internal.append(names[0])
+                if own and own not in names and not surface.get('closesZone'):
+                    # DP-9106. The wall of two solids is one face with two
+                    # names, and the mesh has it under the other one.
+                    also[own] = names[0]
         if internal:
             self.statistics['surfaceRoles'] = {
                 **dict(self.statistics.get('surfaceRoles') or {}),
-                'internalFaces': sorted(set(internal))}
+                'internalFaces': sorted(set(internal)),
+                **({'internalFaceNames': also} if also else {})}
+
+    def refuse_two_jumps_on_one_face(self):
+        """DP-9106. The wall of two solids can be set as a jump surface on
+        both of them. One pair of markers is made of it, so both must ask for
+        the same one."""
+        held: dict[int, dict] = {}
+        for surface in self.role_surfaces(INTERNAL):
+            if not isinstance(surface.get('jump'), dict):
+                continue
+            for tag in self.scope_surfaces.get(
+                    str(surface.get('scope') or '')) or ():
+                other = held.setdefault(int(tag), surface)
+                if other['jump'].get('kind') != surface['jump'].get('kind'):
+                    raise MeshFailure(
+                        f'{other.get("name")!r} and {surface.get("name")!r} '
+                        'are one wall, the face two solids share, and they '
+                        'are set as jump surfaces of two kinds. Choose the '
+                        'same kind for both, or keep the jump on one of '
+                        'them.')
 
 
 __all__ = ('BAFFLE', 'BAFFLE_SLAVE_SUFFIX', 'INTERNAL', 'RolesStage')

@@ -286,7 +286,11 @@ def format_volume(cubic_metres: float) -> str:
     if current() == 'm':
         if value and abs(value) < 1e-4:
             return f'{value:.2e} m³'
-        return f'{value:.4f} m³'
+        # DP-9110. Buildings were listed as 9490953706.3076 m³.
+        if abs(value) >= 1e6:
+            return f'{value:.3g} m³'
+        return (f'{value:,.0f} m³' if abs(value) >= 1000
+                else f'{value:.4f} m³')
     value /= metres_per_unit() ** 3
     text = f'{value:,.0f}' if abs(value) >= 100 else significant(value)
     return f'{text} {current()}³'

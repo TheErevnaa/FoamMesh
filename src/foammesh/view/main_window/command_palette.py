@@ -30,6 +30,8 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QFrame, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QScrollArea, QStyle, QStyledItemDelegate,
     QStyleOptionViewItem, QVBoxLayout, QWidget)
+from shiboken6 import isValid
+
 from foammesh.core.naming import humanise_option
 from foammesh.support.weak_slot import weak_slot
 from foammesh.view.theming.metrics import FORM_MARGIN
@@ -166,7 +168,9 @@ class CommandIndex:
             hits = sorted(
                 (entry for entry in self.entries
                  if entry.kind != KIND_FIELD),
+                # DP-9118. A list that starts with "100 px" says nothing.
                 key=lambda e: (_KIND_ORDER[e.kind], -e.boost, e.order,
+                               e.label[:1].isdigit() and e.kind == KIND_ACTION,
                                natural_key(e.label)))
         else:
             scored = []
@@ -260,6 +264,27 @@ def action_entries(menubar) -> list:
                 walked.append(menu)
                 walk(menu, trail)
                 break
+    return entries
+
+
+def view_entries(window, taken=()) -> list:
+    """DP-9118. The viewport's own tools, which stand in no menu: each rail
+    tool and the Section panel. *taken* are labels a menu already has."""
+    taken = {str(label).lower() for label in taken}
+    entries: list[PaletteEntry] = []
+    rail = getattr(window, '_viewportRail', None)
+    for key in (rail.reachable() if rail is not None else ()):
+        tool = rail.tool(key)
+        name = _plain(tool.title)
+        if name and name.lower() not in taken:
+            entries.append(PaletteEntry(
+                KIND_ACTION, name, 'Viewport', keywords=tool.tip,
+                run=(lambda k=key: rail.toggle(k)), key='rail:' + key))
+    section = getattr(window, 'openSectionPanel', None)
+    if callable(section):
+        entries.append(PaletteEntry(
+            KIND_ACTION, 'Section', 'Viewport', keywords='cut plane slice',
+            run=(lambda: section('section')), key='view:section'))
     return entries
 
 
@@ -543,8 +568,11 @@ def field_editors(root: QWidget) -> list:
     Feature angle control of Preparation, which is its own (DP-7855)."""
     from foammesh.view.geometry.feature_angle_panel import FeatureAnglePanel
     from foammesh.view.workflow_controls.field_widgets import FieldEditor
-    return [*root.findChildren(FieldEditor),
-            *root.findChildren(FeatureAnglePanel)]
+    # A page that made its rows anew leaves the old ones behind, their boxes
+    # deleted: reading one raised, and every field was then offered (DP-8795).
+    return [row for row in (*root.findChildren(FieldEditor),
+                            *root.findChildren(FeatureAnglePanel))
+            if isValid(row.editor)]
 
 
 class _HandMade:
@@ -597,6 +625,12 @@ class ShownFields:
         if sheet is not None and not sheet.isVisible():
             sheet.refresh()                 # it is read when it is opened
         self._applies: dict[str, bool] = {}
+        # A page not made yet has not said what it holds, and every field
+        # was offered until the last one was made (DP-8795): make them now.
+        branch = getattr(getattr(getattr(window, '_stepManager', None),
+                                 '_methodBranch', None), '_branch', None)
+        finish = getattr(branch, 'makePendingPages', None)
+        self._all_made = callable(finish) and bool(finish())
         made = {}
         rows = field_editors(window)
         boxes = {id(row.editor) for row in rows}
@@ -619,11 +653,6 @@ class ShownFields:
         for field_id in made:
             if field_id not in unused:
                 self._applies[field_id] = True
-        # A page not made yet has not said what it holds.
-        branch = getattr(getattr(getattr(window, '_stepManager', None),
-                                 '_methodBranch', None), '_branch', None)
-        pending = getattr(getattr(branch, '_pages', None), 'pending', None)
-        self._all_made = callable(pending) and not pending()
 
     def __call__(self, descriptor) -> bool:
         return self._applies.get(descriptor.id, not self._all_made)
@@ -640,12 +669,20 @@ def find_editor(root: QWidget, field_id: str):
 def reveal_field(root: QWidget, field_id: str) -> bool:
     """Scroll to ``field_id`` on the page now showing, focus and flash it."""
     editor = None
-    for candidate in [*field_editors(root), *hand_made(root)]:
-        if candidate.field_id != field_id:
-            continue
-        reveal_editor(candidate, root)
-        if candidate.editor.isVisibleTo(root):
-            editor = candidate
+    for _look in range(2):
+        rebuilt = False
+        for candidate in [*field_editors(root), *hand_made(root)]:
+            if candidate.field_id != field_id:
+                continue
+            if isValid(candidate.editor):
+                reveal_editor(candidate, root)
+            # Opening its place may make the row anew: then look again.
+            if not isValid(candidate.editor):
+                rebuilt = True
+            elif candidate.editor.isVisibleTo(root):
+                editor = candidate
+                break
+        if editor is not None or not rebuilt:
             break
     if editor is None:
         return False
@@ -1001,6 +1038,7 @@ class PaletteController(QObject):
         index = CommandIndex()
         self._syncKeys()
         index.add(action_entries(menubar))
+        index.add(view_entries(window, [e.label for e in index.entries]))
         index.add(step_entries(navigation))
         index.add(field_entries(
             REGISTRY, go_to=self._navigator.go, tokens=tokens,

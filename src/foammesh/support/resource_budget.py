@@ -692,6 +692,21 @@ def mesher_budget_now(snapshot_: MemorySnapshot | None = None, *,
     return mesher_budget(windows, vm, fallback_reason=why)
 
 
+def _stale(budget: MesherBudget) -> bool:
+    """DP-9364. A refusal that rests on the VM's free memory: read it again.
+
+    The figure is the last probe's, up to five minutes old, and another run
+    may have filled the VM and freed it since. True when a new probe answered.
+    """
+    if not (budget.limited_by == 'wsl' and budget.vm is not None
+            and budget.vm.running
+            and wsl_vm_memory_reader is default_wsl_vm_memory):
+        return False
+    from foammesh.core.execution import resources
+
+    return resources.reprobe_meshing_host() is not None
+
+
 def mesher_memory_refusal(engine: str, cells: int | float,
                           snapshot_: MemorySnapshot | None = None, *,
                           vm_reader=None) -> str | None:
@@ -704,6 +719,8 @@ def mesher_memory_refusal(engine: str, cells: int | float,
         return None             # the memory could not be read: no refusal
     budget = mesher_budget_now(windows, vm_reader=vm_reader)
     needed = mesher_memory_needed(engine, cells)
+    if needed > budget.budget and vm_reader is None and _stale(budget):
+        budget = mesher_budget_now(windows)
     if needed <= budget.budget:
         return None
     text = ('a mesh of about {0:,} {1} needs about {2} of RAM and {3} is free '

@@ -303,6 +303,19 @@ DOCK_SECTIONS = {
 }
 
 
+def _back_to(navigation, row: str) -> None:
+    """Stand again on the row *row* (:meth:`currentRowId`)."""
+    if not row or navigation.currentRowId() == row:
+        return
+    from foammesh.view.main_window.step_questions import SETUP_ROW_IDS
+
+    for step, name in SETUP_ROW_IDS.items():
+        if name == row:
+            navigation.openStep(step)
+            return
+    navigation.requestBranch('engine_task:' + row)
+
+
 def _show_row(window, task_id: str):
     """Bring the Gmsh row *task_id* forward; its page, or ``None``."""
     pages = gmsh_pages(window)
@@ -417,10 +430,19 @@ def activate_key(window, binding) -> bool:
         # other two were closed tiers on the Geometry and Generate rows).
         mount = getattr(window, '_gmshTools', None)
         if mount is not None and gmsh_route_active(window):
-            if binding[2] != keys.DISPLAY and _show_row(
-                    window, binding[1]) is None:
+            # DP-9160, DP-9200. The section is in the side panel: the step
+            # the person stands on stays.
+            section = DOCK_SECTIONS[binding[2]]
+            if mount.reveal_section(section):
+                return True
+            if binding[2] == keys.DISPLAY:
                 return False
-            return bool(mount.reveal_section(DOCK_SECTIONS[binding[2]]))
+            navigation = getattr(window, '_navigationView', None)
+            row = getattr(navigation, 'currentRowId', str)()
+            if _show_row(window, binding[1]) is None:    # builds the panel
+                return False
+            _back_to(navigation, row)
+            return bool(mount.reveal_section(section))
         if binding[2] == keys.DISPLAY:
             return False
     page = _show_row(window, binding[1])

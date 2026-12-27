@@ -72,6 +72,11 @@ class _ElidedLabel(QLabel):
     painting is cut, with an ellipsis, and only when it does not fit.
     """
 
+    #: DP-9119. What stands in where the line would be cut to a few letters.
+    short = ''
+    #: The fewest characters of the line worth drawing.
+    FEWEST = 12
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setSizePolicy(QSizePolicy.Policy.Preferred,
@@ -84,10 +89,22 @@ class _ElidedLabel(QLabel):
     def minimumSizeHint(self) -> QSize:
         return QSize(24, super().minimumSizeHint().height())
 
-    def paintEvent(self, event) -> None:
+    def painted(self, room: int) -> str:
+        """What is drawn in *room* px: the line, its start, or a short word."""
         text = self.text()
-        room = self.contentsRect().width()
         if self.fontMetrics().horizontalAdvance(text) <= room:
+            return text
+        cut = self.fontMetrics().elidedText(
+            text, Qt.TextElideMode.ElideRight, room)
+        if len(cut.rstrip(chr(0x2026))) >= self.FEWEST:
+            return cut
+        fits = self.fontMetrics().horizontalAdvance(self.short) <= room
+        return self.short if fits else ''
+
+    def paintEvent(self, event) -> None:
+        room = self.contentsRect().width()
+        shown = self.painted(room)
+        if shown == self.text():
             super().paintEvent(event)
             return
         with QPainter(self) as painter:
@@ -96,8 +113,7 @@ class _ElidedLabel(QLabel):
             painter.drawText(
                 self.contentsRect(),
                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                self.fontMetrics().elidedText(
-                    text, Qt.TextElideMode.ElideRight, room))
+                shown)
 
 
 class VerdictStrip(QFrame):
@@ -366,6 +382,9 @@ class VerdictStrip(QFrame):
         text = display_unit.in_text(text)
         accessible = display_unit.in_text(accessible)
         self._glyph.setText(glyph)
+        level = str(self._verdict.get('level') or '')
+        self._text.short = (str(self.tr(level_word(level)))
+                            if level and self._state != 'dormant' else '')
         self._text.setText(text)
         # Colour is reinforcement only: the glyph and the word above already
         # carry the verdict, and the accessible description repeats the line in
