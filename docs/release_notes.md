@@ -1,5 +1,100 @@
 # FoamMesh Release Notes
 
+## 1.1.20 — 2026-12-28
+
+FoamMesh 1.1.19 was used the way a person uses it: nearly every setting was
+changed at least once, and 359 models were meshed by themselves. This release
+repairs what was found, about 400 faults, most of them small. The ones that
+could give a wrong mesh come first.
+
+**Check meshes made with 1.1.19**
+
+- **Bodies that overlap.** On Gmsh two overlapping bodies could both be meshed
+  in full and be called Good; Preparation now names them and the run is
+  refused. On snappyHexMesh one of the two could get no cells without a word.
+  Check: join overlapping bodies in CAD.
+- **Closed spaces left out, on snappyHexMesh.** Only the spaces with a region
+  point are meshed, and nothing said which were left. The run, the Regions page
+  and the verdict now name each one, with a point to add. Check: every body
+  and chamber you expect has cells.
+- **Debug and *Write the mesh after each step*, on snappyHexMesh.** With one of
+  these on, the plain base grid could be taken for the finished mesh. Check:
+  the number of cells.
+- **Own blocks that do not meet.** Part of the geometry could stay without a
+  mesh. Blocks that do not join, and geometry outside the grid, are named.
+- **Refinement boxes and cylinders, on snappyHexMesh.** A drawn shape could be
+  treated as a wall, which snapped the mesh to it and grew layers on it. It
+  only refines its volume now. A distance refinement is kept when a band is
+  added.
+- **Leave these patches out** (Layers) had no effect when another group held the
+  same surface.
+- **Mesh → Scale.** *Mirror* turned every cell inside out, and a factor of 0
+  shrank the mesh to a point. The first is right now, the second is refused.
+- **Repairs at import, on Gmsh.** *Sew faces* with *Make solids* could fill a
+  closed space inside a body or lose bodies, and *Fix small edges* could leave
+  a body open. Such a repair is now left out, or refused, and the window says so.
+- **Split every cell about its centre, on Gmsh** was mostly lost. It is kept.
+- **Fluent files.** Inlets, outlets and symmetry were written as walls or as
+  another type. They follow the purpose set on Geometry now.
+
+**What works differently**
+
+- **Unit of a file.** STL, OBJ and other files that hold no unit are no longer
+  given a guessed one. The import window suggests a unit and waits until you
+  choose. On the command line, add `--unit`.
+- **Automatic cell size with an outer domain, on snappyHexMesh.** The cells
+  follow the body, not the box, and grow away from it. Meshes have more cells
+  than before: a detailed model at Fine can reach 3 to 4 million.
+- **Layers that do not fit, on Gmsh.** The run is no longer lost. The layers are
+  thinned, then left out where they do not fit, and the result says where.
+- **Layers in pipes, on snappyHexMesh.** The proposed *Min medial axis angle* is
+  100 instead of 130, so plain pipes get their layers. In a few places, such as
+  a tee, they cover a little less.
+- **Far field in the file.** A surface named far field is no longer a wall and
+  gets no layers.
+- **A project that is open already.** FoamMesh says so, and offers to open it
+  only to read or to take it over.
+- **Write-protected files** are not replaced by an export.
+
+**New**
+
+- **Outer box, side by side.** With *Set each side*, every side has its own
+  distance, name and type. A building can stand on the ground, with an inlet, an
+  outlet and symmetry around it.
+- **Fans and porous sheets** can be set on one face of a CAD body on
+  snappyHexMesh, and on the wall between two solids on Gmsh.
+- **2D meshes of a face built in FoamMesh**, on Gmsh.
+- **Shapes and the grid.** A zone or refinement shape that lies wholly outside
+  the background grid, or holds the whole grid, is named before the run on
+  snappyHexMesh, with what comes of it.
+- **Place points** (Gmsh tools) counts the points and can undo the last one.
+
+**The window**
+
+- **Crash repaired.** Adding a periodic pair or a refinement group could end the
+  program. A periodic pair can be stored on Gmsh again.
+- **Large meshes.** An export of 3 million cells from several cores takes about
+  one minute instead of nine. *Show elements* no longer holds the window.
+- **Cancel during Layers.** The snapped mesh that was kept is shown, and the run
+  can go on from the page.
+- **Tab** goes through the fields of the page first, then its buttons, then the
+  other panels.
+- **Preview layers** draws every wall with layers in clear orange.
+- **Refusals with a reason.** Many settings that failed in the middle of a run,
+  such as a split that does not match the cores, an empty background patch or a
+  zone inside a zone, are refused before it, in plain words.
+
+**Known limits**
+
+- A CAD file and an STL file imported together on Gmsh are refused only at the
+  run. Use one kind.
+- *Cores* on Auto can use more cores than a small mesh gains from.
+- The boundaries of a 2D section are named by curve number.
+- SU2 meshes cannot be imported, and an imported mesh cannot be exported.
+- Thin layers on very detailed bodies, such as propellers, can still give a mesh
+  rated Poor.
+- The limits of 1.1.19 below still hold.
+
 ## 1.1.19 — 2026-12-26
 
 This release is mostly about results you can rely on. Several faults of
