@@ -1,5 +1,43 @@
 # FoamMesh Release Notes
 
+## 1.1.21 — 2026-12-28
+
+A small release after 1.1.20: one mesh that OpenFOAM refused, and what a
+program connected over the local API sees and shows.
+
+**Meshes**
+
+- **Symmetry over several sides, for OpenFOAM.** A symmetry group from FoamCAD
+  that covers several sides of a wind tunnel was written as one
+  *symmetryPlane*, and checkMesh refused the mesh as not planar. It is written
+  as *symmetry* now. One flat side stays *symmetryPlane*, and so does a type
+  you chose yourself.
+- **External aero beside an imported fluid volume.** The preset no longer puts
+  an outer box round a part that already holds the fluid. The import says so.
+  A solid by itself keeps its outer box.
+
+**Export**
+
+- *Open in SU2Flow* and *Open in FoamFlow* become available by themselves once
+  the mesh is made and checked, also on an Export page that was open already.
+  While a check still runs, the page names it.
+
+**Show steps** (View menu)
+
+- Every value a connected program sets is entered and held one after the
+  other, also those of a list row such as a size box. When its page is closed,
+  a small card says the value.
+- Changes to a locked step are refused at once instead of being shown first.
+
+**Local API**
+
+- It listens as soon as the window exists. `GET /health` answers `ready` and
+  `doing`, and other calls wait until the window is up.
+- Long lists in an answer are shortened, with their count. Send `detail: true`
+  for all of it. A program that reads the full lists has to send it.
+- The header `X-Show-Steps-Seconds: 0` does one call without showing it. The
+  setting of the person stays as it is.
+
 ## 1.1.20 — 2026-12-28
 
 FoamMesh 1.1.19 was used the way a person uses it: nearly every setting was
