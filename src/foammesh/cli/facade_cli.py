@@ -155,7 +155,9 @@ async def _with_its_checks(facade, session, command):
     from foammesh.core.facade.typed_values import WHOLE_RUNS
 
     result = await facade.execute(command)
-    if command.operation in WHOLE_RUNS:
+    task_state = (getattr(result, 'payload', None) or {}).get('task_state')
+    if command.operation in WHOLE_RUNS or (
+            isinstance(task_state, dict) and task_state.get('checking')):
         tasks = facade.domain.check_tasks_in_flight(session)
         if tasks:
             await asyncio.wait(tasks)

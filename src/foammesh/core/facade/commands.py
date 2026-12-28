@@ -64,6 +64,8 @@ class Command:
     correlation_id: str | None = None
     authorization: dict | None = None
     scope: str = 'case'  # 'case' | 'application' | 'presentation' (§6.3)
+    #: DP-9455. The program asked for this call not to be shown or held.
+    unshown: bool = False
 
     @property
     def is_human_gui_command(self) -> bool:

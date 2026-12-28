@@ -563,6 +563,14 @@ class ChildEditorDialog(QDialog):
 
         self._connectRelevance()
 
+    #: DP-9454. The form shows a row that a connected program is setting; the
+    #: program's own call stores it, so OK does nothing.
+    onlyShown = False
+
+    def setOnlyShown(self, shown: bool) -> None:
+        self.onlyShown = bool(shown)
+        self._showOk()
+
     def setLockedNote(self, note: str) -> None:
         """DP-1190. Say the step is locked and take OK away (or give it back).
 
@@ -583,7 +591,7 @@ class ChildEditorDialog(QDialog):
         if ok is None:
             return
         note = display_unit.in_text(self._lockedNoteText or self._liveProblem)
-        ok.setEnabled(not note)
+        ok.setEnabled(not note and not self.onlyShown)
         ok.setToolTip(note)
         ok.setAccessibleDescription(note)
 
@@ -633,7 +641,7 @@ class ChildEditorDialog(QDialog):
     def accept(self) -> None:
         # DP-1190. A locked step's form only closes by Cancel, whatever
         # pressed OK (Enter included).
-        if self._lockedNoteText:
+        if self._lockedNoteText or self.onlyShown:
             return
         if self.rowGuard is not None:
             changed = str(self.rowGuard() or '')

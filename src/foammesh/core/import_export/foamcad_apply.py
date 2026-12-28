@@ -1448,6 +1448,32 @@ class FoamCadApply:
 
     # -- write: every row, one transaction ----------------------------------- #
 
+    def _outer_domain_beside(self, data) -> dict | None:
+        """DP-9457. Switch an outer domain off that a preset had switched on
+        and that the fluid volume of this model leaves no use for; say so.
+        One the person switched on stays, with a warning."""
+        from foammesh.core.mesh import fluid_domain
+        from foammesh.core.presets import read_filled
+
+        names = [body.name for body in self.plan.bodies
+                 if body.region_type == 'fluid' and not body.zone_of]
+        if self.route == 'gmsh':        # one the person left out is no use
+            names = fluid_domain.own_fluid(data.data())
+        is_on = data.getValue(fluid_domain.ENABLED_PATH)
+        if not names or str(getattr(is_on, 'value', is_on)).lower() != 'true':
+            return None
+        # After the first load it was off, or left on by the person: what is
+        # on at a later one was switched on by them.
+        by_preset = not self.reimport and read_filled(
+            self.session.case_path).get(fluid_domain.ENABLED_FIELD) is True
+        if by_preset:
+            data.setValue(fluid_domain.ENABLED_PATH, False)
+        note = (fluid_domain.switched_off if by_preset
+                else fluid_domain.conflict)(names)
+        self.notes.append(note)
+        return {'enabled': not by_preset, 'switched_off': by_preset,
+                'fluid_volumes': names, 'note': note}
+
     def write(self) -> dict:
         """Write the rows, measure the pairs and commit once."""
         from foammesh.core.geometry import GeometryArtifactStore
@@ -1932,6 +1958,8 @@ class FoamCadApply:
         data.setValue('setupData/document',
                       json.dumps(stored, sort_keys=True, ensure_ascii=False))
 
+        outer_domain = self._outer_domain_beside(data)
+
         # The route is the case's meshing method: written by that choice's
         # own writer, in this transaction.
         from foammesh.core.engine import EngineSelectionService
@@ -1998,6 +2026,7 @@ class FoamCadApply:
             'pairs': report['pairs'], 'failed_pairs': report['failed_pairs'],
             'unsupported': list(plan.unsupported),
             'warnings': list(plan.warnings), 'notes': list(self.notes),
+            'outer_domain': outer_domain,
             'unnamed_faces': unnamed, 'added': report['added'],
             'removed': report['removed'], 'kept': report['kept'],
             'conflicts': self.conflicts, 'sizing': sizing,

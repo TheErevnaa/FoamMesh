@@ -609,6 +609,25 @@ def main():
         raise
 
     async def bootstrap():
+        # DP-9459: a program that started this window finds it at once, and
+        # reads in /health what it is still doing. Its calls wait.
+        api = api_starts = None
+        starting = local_api.Starting()
+        try:
+            api = local_api.install(app.facade, app.settings, api_request)
+            if local_api.should_start(app.settings, api_request):
+                api.starting = starting
+                api_starts = loop.create_task(api.start())
+                background_tasks.add(api_starts)
+                api_starts.add_done_callback(background_tasks.discard)
+        except Exception:                                   # noqa: BLE001
+            logger.warning('The local API could not be set up', exc_info=True)
+        try:
+            await _set_up(starting, api, api_starts)
+        finally:
+            starting.done()
+
+    async def _set_up(starting, api, api_starts):
         # First paint and event processing happen before environment probes,
         # consent, or optional case inspection can delay the shell.
         try:
@@ -631,6 +650,7 @@ def main():
                     logger.debug('the start-up open failed', exc_info=True)
             app.window.close()
             return
+        starting.say('Starting: loading the parts of the window')
         await asyncio.sleep(0)
         _say_preferences_problem(app.window, settings)
         # FoamCAD hand-off: this window loads the model it was started with,
@@ -664,14 +684,15 @@ def main():
         # A failure here is logged; it never stops the window.
         try:
             from foammesh.view.main_window import local_api_indicator
-            api = local_api.install(app.facade, app.settings, api_request)
-            local_api_indicator.install(app.window, api)
-            if local_api.should_start(app.settings, api_request):
-                if not await api.start():
+            if api is not None:
+                local_api_indicator.install(app.window, api)
+            if api_starts is not None:
+                if not await api_starts:
                     app.window.statusBar().showMessage(QApplication.translate(
                         'main', f'The local API could not start: {api.problem}'), 10000)
         except Exception:                                   # noqa: BLE001
-            logger.warning('The local API could not be set up', exc_info=True)
+            logger.warning('The local API could not be shown', exc_info=True)
+        starting.done()
         # A first start looks for OpenFOAM 13 and Gmsh in WSL rather than
         # assuming the distribution is called OpenFOAM13Runtime.
         try:

@@ -102,7 +102,9 @@ class FoamPolyMeshWriter:
                           'labelList', note)
             patches = _write_boundary(
                 temporary / 'boundary', topology.patch_ids,
-                topology.internal_count, mesh.patches)
+                topology.internal_count, mesh.patches,
+                points=points, faces=topology.faces,
+                sizes=topology.face_sizes)
             regions = _write_cell_zones(
                 temporary / 'cellZones', mesh, topology)
             # DP-420. The interface, where there is one. Written after the
@@ -461,7 +463,40 @@ def _write_labels(path, values, class_name, note=''):
         stream.write(')\n')
 
 
-def _write_boundary(path, patch_ids, start_face, metadata):
+#: OpenFOAM's own limit (``symmetryPlanePolyPatch``): the square of how far
+#: the direction of a face may be from that of the first one.
+_ONE_PLANE = 1e-15
+
+
+def _face_one_way(points, faces, sizes) -> bool:
+    """Whether every face looks the way of the first, as OpenFOAM asks of a
+    ``symmetryPlane``."""
+    points, faces = np.asarray(points, dtype=np.float64), np.asarray(faces)
+    sizes = np.asarray(sizes)
+    first = None
+    for start in range(0, len(faces), _ROWS_PER_WRITE):
+        rows = faces[start:start + _ROWS_PER_WRITE]
+        counts = sizes[start:start + _ROWS_PER_WRITE]
+        origin = points[rows[:, 0]]
+        area = np.zeros((len(rows), 3))
+        for corner in range(1, rows.shape[1] - 1):
+            here = counts > corner + 1
+            area[here] += np.cross(
+                points[rows[here, corner]] - origin[here],
+                points[rows[here, corner + 1]] - origin[here])
+        length = np.linalg.norm(area, axis=1)
+        if not length.all():
+            return False
+        normal = area / length[:, None]
+        if first is None:
+            first = normal[0]
+        if (((normal - first) ** 2).sum(axis=1) > _ONE_PLANE).any():
+            return False
+    return True
+
+
+def _write_boundary(path, patch_ids, start_face, metadata, *,
+                    points=None, faces=None, sizes=None):
     # Faces are already grouped contiguously in the deterministic patch order
     # chosen by _patch_ranks, so emit patches in order of first appearance
     # rather than by ascending numeric id.
@@ -489,6 +524,14 @@ def _write_boundary(path, patch_ids, start_face, metadata):
             # ``symmetry`` category has always written ``symmetryPlane``).
             if str(item.get('patch_type') or '') in _FREE_PATCH_TYPES:
                 patch_type = str(item['patch_type'])
+            elif (patch_type == 'symmetryPlane' and faces is not None
+                  and str(item.get('category')).lower() == 'symmetry'):
+                # DP-9460. Nobody chose the plane: the purpose is symmetry,
+                # and a group over several sides of a tunnel is not one
+                # plane. OpenFOAM refused the whole mesh for it.
+                own = slice(current, current + int(count))
+                if not _face_one_way(points, faces[own], sizes[own]):
+                    patch_type = 'symmetry'
             stream.write(
                 f'{name}\n{{\n    type {patch_type};\n')
             interface = item.get('interface') or {}

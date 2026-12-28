@@ -168,11 +168,19 @@ class MeshSizePage(FieldGroupPage):
         plan = plan_for_case(
             key, self._client.field_values,
             lambda field_id: self._client.descriptor(field_id).default,
-            read_filled(self._casePath())
+            read_filled(self._casePath()), self._ownFluid()
         ).for_mesher(self._otherMesher())
         locked = getattr(self._client, 'locked_fields', None)
         return plan if locked is None else plan.past_locks(
             locked(tuple(plan.fill)))
+
+    def _ownFluid(self) -> list:
+        """The fluid volumes the model brings (DP-9457)."""
+        from foammesh.core.mesh.fluid_domain import own_fluid
+        try:
+            return own_fluid(self._client.configuration())
+        except Exception:                                   # noqa: BLE001
+            return []
 
     def _casePath(self):
         try:

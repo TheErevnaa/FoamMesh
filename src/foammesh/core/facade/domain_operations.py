@@ -4516,7 +4516,8 @@ class DomainOperations:
     def _record_check(self, task_id: str, operation: str, result, store):
         """Store one check's verdict as the task's evidence."""
         payload = result.payload or {}
-        document = payload.get('report') or payload.get('summary') or {}
+        document = (payload.get('report') or payload.get('readiness')
+                    or payload.get('summary') or {})
         # R38/R161. `Summary.to_dict()` publishes `worst_verdict`, never
         # `verdict`, so this fell through to the `qualified` branch on every
         # summary -- and report-only mode always sets `qualified: false`. A
@@ -10879,8 +10880,11 @@ runTimeModifiable true;
             geometry_id=report['geometry_id'], artifact=report['artifact'])
         return OperationResult(
             'accepted', command.operation, session.revisions,
-            changed_fields=(('mesh.engine',) if report.get('engine_changed')
-                            else ()),
+            changed_fields=(
+                *(('mesh.engine',) if report.get('engine_changed') else ()),
+                *(('gmsh.describe_geometry.enabled',)
+                  if (report.get('outer_domain') or {}).get('switched_off')
+                  else ())),
             invalidated_outputs=('mesh', 'quality'), payload=report)
 
     @staticmethod
@@ -22769,8 +22773,7 @@ runTimeModifiable true;
         session.state.bus.publish(
             Event.ARTIFACT_QUALITY_CHANGED, operation=command.operation,
             job_id=None, artifacts=[], quality='su2-readiness')
-        payload = {'readiness': verdict, 'report': verdict,
-                   'succeeded': accepted}
+        payload = {'readiness': verdict, 'succeeded': accepted}
         return OperationResult(
             'accepted' if accepted else 'failed', command.operation,
             session.revisions, invalidated_outputs=('quality',),
@@ -22947,10 +22950,12 @@ runTimeModifiable true;
             payload['task_state'] = self._record_qa_run(
                 session, command, warning=warned,
                 waived='quality_override' in payload, **extra)
-            if 'quality_override' in payload:
+            if 'quality_override' in payload or verdict == PASSED:
                 # DP-9146. Accept anyway is the last word on Quality: the
                 # checks behind it run as after Check & Proceed, or Export
-                # still reads Quality as to be completed.
+                # still reads Quality as to be completed. DP-9456: so does a
+                # check that passed. A Gmsh run for SU2 alone is judged by
+                # nothing else, so none of them had been started before.
                 payload['task_state'] = self._advance_pipeline_gates(
                     session, command, payload['task_state'])
         warnings = tuple(outcome.warnings) if outcome is not None else ()

@@ -2332,7 +2332,22 @@ class GeometryPage(StepPage):
         button.setToolTip(self.tr(
             'The outer boundary of an external-flow domain: a box, sphere or '
             'cylinder around the geometry, with the bodies cut out of it. '
-            'The mesher builds it.'))
+            'The mesher builds it.')
+            + self._fluidDomainLine(spec is not None))
+
+    @staticmethod
+    def _fluidDomainLine(enabled: bool) -> str:
+        """DP-9457: what the model's own fluid volume means for it."""
+        from foammesh.core.mesh import fluid_domain
+        try:
+            names = fluid_domain.own_fluid(
+                configuration_view(app.facadeClient))
+        except Exception:                                    # noqa: BLE001
+            return ''
+        if not names:
+            return ''
+        return '\n' + (fluid_domain.conflict(names) if enabled else
+                       fluid_domain.not_needed(names))
 
     def _modelBounds(self):
         """The model's extent in Gmsh order, or ``None`` with no geometry."""

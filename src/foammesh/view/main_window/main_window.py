@@ -7764,6 +7764,16 @@ class MainWindow(QMainWindow):
         payload = payload if isinstance(payload, dict) else {}
         if operation == 'geometry.import' and status == 'accepted':
             MainWindow._sayInConsole(self, MainWindow.importSummary(payload))
+        beside = (payload.get('outer_domain')
+                  if operation in ('geometry.import',
+                                   'geometry.import_foamcad')
+                  and status == 'accepted' else None)
+        if beside and str(getattr(getattr(command, 'source', None),
+                                  'value', '')) != 'gui':
+            # DP-9457. The model brought its own fluid volume. The window's
+            # own load says it with the rest of its report.
+            self.statusBar().showMessage(beside['note'], 15000)
+            MainWindow._sayInConsole(self, beside['note'])
         if (operation == 'configuration.patch' and status == 'accepted'
                 and payload.get('notes')):
             # DP-8792. What the edit changed besides, whoever sent it. The

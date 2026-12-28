@@ -201,6 +201,11 @@ class VolumeControlPanel(ChildControlPanel):
         finally:
             self._writingSize = False
 
+    def followShownValues(self) -> None:
+        self._badStoredSize = None
+        self._showSize()
+        super().followShownValues()
+
     def _load_selected(self) -> None:
         super()._load_selected()
         index = self._selected_index()

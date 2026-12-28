@@ -998,7 +998,7 @@ class ChildControlPanel(QGroupBox):
 
     def hasUnsavedEdit(self) -> bool:
         """The open form holds something its OK has not written yet."""
-        return (self._formOpenNow() is not None
+        return (self._formOpenNow() is not None and self._shownForm is None
                 and self._formValues() != (self._openValues or {}))
 
     def formPending(self) -> bool:
@@ -1009,6 +1009,80 @@ class ChildControlPanel(QGroupBox):
     def rowsPending(self) -> bool:
         """Whether `settle_writes` has a row to store or to wait for."""
         return self.formPending() or bool(self.__dict__.get('_pending_writes'))
+
+    # -- DP-9454: a row a connected program sets, shown in the form --------- #
+
+    #: The form while it only shows such a row, else None.
+    _shownForm = None
+
+    def showRowForm(self, key=None):
+        """Open the form a person uses, on the row *key* (None: a new row),
+        only to show what is entered in it; None when it cannot be shown.
+
+        OK does nothing on it: the program's call stores the row. A form the
+        person has open is left alone.
+        """
+        if (self._shownForm is not None or self._rowsLocked
+                or self.isEditing() or self.editTarget() is not None
+                or self._waitingForms() or not self.isEnabled()
+                or not self._pageOnScreen() or self.awaitsPreparedScope()):
+            return None
+        self._selectedBefore = self.selected_key()
+        if key is not None:
+            keys = [str(one) for one in self._rowKeys()]
+            if str(key) not in keys:
+                return None
+            self.table.selectRow(keys.index(str(key)))
+        dialog = self.editor_dialog()
+        self._shownForm = dialog
+        dialog.setOnlyShown(True)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        dialog.finished.connect(self._shownFormClosed)
+        try:
+            if key is None:
+                self.open_add_dialog()
+            else:
+                self.open_edit_dialog()
+        except Exception:
+            self.closeShownForm()
+            raise
+        if self._shownForm is None or not dialog.isVisible():
+            self.closeShownForm()
+            return None
+        return dialog
+
+    def followShownValues(self) -> None:
+        """A value was entered with its signals blocked: bring up the fields
+        that follow from it, and let the notes read the row."""
+        dialog = self._shownForm
+        if dialog is None:
+            return
+        self.refreshRowNotes()
+        dialog.applyRelevance()
+        dialog.refreshGuard()
+        self.refreshScopeChips()
+        dialog._fitVectorRows()
+
+    def closeShownForm(self) -> None:
+        """Close it as Cancel does: nothing of it is kept."""
+        dialog = self._shownForm
+        if dialog is None:
+            return
+        dialog.reject()
+        self._shownFormClosed()
+
+    def _shownFormClosed(self, *_result) -> None:
+        dialog, self._shownForm = self._shownForm, None
+        if dialog is None:
+            return
+        dialog.finished.disconnect(self._shownFormClosed)
+        dialog.setOnlyShown(False)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
+        keys = self._rowKeys()
+        if self._selectedBefore in keys:
+            self.table.selectRow(keys.index(self._selectedBefore))
+        else:
+            self.table.clearSelection()
 
     def cancelEditor(self) -> None:
         """Close an open form as Cancel would, if one is open."""
@@ -1487,7 +1561,7 @@ class ChildControlPanel(QGroupBox):
         held = []
         target = self.editTarget() or (
             self._openedOn if self._formOpenNow() is not None else None)
-        if target is not None and getattr(self, '_adjusting', None) is None:
+        if self._shownForm is None and target is not None and getattr(self, '_adjusting', None) is None:
             membership = getattr(self, 'membership', None)
             ticked = membership.checked() if membership is not None else None
             if membership is not None and ticked == membership._initial:

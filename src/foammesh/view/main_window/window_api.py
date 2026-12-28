@@ -413,8 +413,9 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
             raise ValueError('action is change_target, script, '
                              'open_in_flow or save_foammesh')
         # DP-6271. A page off screen re-reads its status when it opens; this
-        # read answers as the page would show now.
-        page.refresh_status()
+        # read answers as the page would show now. DP-9456: all of it, the
+        # formats and "Open in" too, which were those of before the mesh.
+        page.refresh()
         result = page.readouts()
         result['script_panel'] = page.scriptState()
         return result

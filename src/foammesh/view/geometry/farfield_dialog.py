@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout,
                                QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget)
 
 from foammesh.core import display_unit
-from foammesh.core.mesh import farfield_spec
+from foammesh.core.mesh import farfield_spec, fluid_domain
 from foammesh.core.naming import humanise_option
 from foammesh.view.theming.metrics import align_unit_column, apply_form_metrics
 from foammesh.view.workflow_controls.field_widgets import (
@@ -340,6 +340,14 @@ class FarfieldDialog(QDialog):
     def problems(self) -> list[str]:
         return farfield_spec.check(self.spec(), self._bounds)
 
+    def _ownFluid(self) -> list:
+        """The fluid volumes the model brings, on the Gmsh mesher."""
+        try:
+            return (fluid_domain.own_fluid(self._client.configuration())
+                    if self._onGmsh() else [])
+        except Exception:                                   # noqa: BLE001
+            return []
+
     def pendingPatch(self) -> dict:
         """The edited fields the store does not hold yet.
 
@@ -482,6 +490,9 @@ class FarfieldDialog(QDialog):
         refusal = '' if problems else self._engineRefusal(spec)
         if refusal:  # DP-9177: said here, not first by Generate
             said.append(refusal)
+        fluid = self._ownFluid() if spec.enabled else []
+        if fluid:  # DP-9457
+            said.append(self.tr(fluid_domain.conflict(fluid)))
         self._problems.setText('\n'.join(said))
         self._problems.setVisible(bool(said))
         self._ok.setEnabled(not problems)

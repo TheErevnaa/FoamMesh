@@ -87,6 +87,8 @@ class PresetPlan:
     left: dict = field(default_factory=dict)
     #: how the ids begin that this plan leaves to the other mesher
     other: str = ''
+    #: the model's own fluid volumes, which leave the outer domain off
+    own_fluid: tuple = ()
 
     def for_mesher(self, other: str) -> 'PresetPlan':
         """The plan without the fields that begin with *other*: those of the
@@ -117,6 +119,9 @@ class PresetPlan:
             lines.append(f'Kept {len(kept)} you changed:')
             lines += [f'  {name(fid)} = {said(have)} (preset: {said(want)})'
                       for fid, (have, want) in kept.items()]
+        if self.own_fluid and not (self.other and _FF.startswith(self.other)):
+            from foammesh.core.mesh import fluid_domain
+            lines.append(fluid_domain.not_switched_on(self.own_fluid))
         lines += self._left_out(label)
         if self.other == SNAPPY_LEAVES_OUT:
             lines += self._unset_on_snappy()
@@ -230,13 +235,21 @@ def plan_preset(key: str, current: dict, defaults: dict,
 
 
 def plan_for_case(key: str, read, default,
-                  filled: dict | None = None) -> PresetPlan:
+                  filled: dict | None = None,
+                  own_fluid=()) -> PresetPlan:
     """:func:`plan_preset` for the case that *read* answers for.
 
     *read* takes the field ids and answers ``{field id: value}``; *default*
-    takes one field id and answers its registry default.
+    takes one field id and answers its registry default. *own_fluid*: the
+    fluid volumes of the model (DP-9457), beside which the outer domain is
+    not switched on.
     """
     ids = tuple(field_id for field_id, _ in PRESETS[key].values)
-    return plan_preset(key, read(ids),
+    plan = plan_preset(key, read(ids),
                        {field_id: default(field_id) for field_id in ids},
                        filled)
+    if not own_fluid or not plan.fill.get(_FF + 'enabled'):
+        return plan
+    return replace(plan, own_fluid=tuple(own_fluid), fill={
+        fid: value for fid, value in plan.fill.items()
+        if fid != _FF + 'enabled'})

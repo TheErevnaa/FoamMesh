@@ -372,6 +372,17 @@ class ExportTaskPage(EngineTaskPage):
             self._waited = waits
             self._showOpenIn()                                  # DP-8994
             self._syncFooter()
+        # DP-9456. The formats and "Open in" were read when the page opened.
+        # A mesh made while it is on screen changes them.
+        if (self._listedFor not in (None, self._meshState())
+                and self.isVisible()):
+            self._readFormats()
+
+    #: The state of the mesh the formats were last read for.
+    _listedFor = None
+
+    def _meshState(self) -> tuple:
+        return self.canExport(), getattr(self, '_last_status', '')
 
     def _status_sentence(self, status: str) -> str:
         """DP-7997. Export of a mesh no check can read is open, and says so."""
@@ -400,6 +411,9 @@ class ExportTaskPage(EngineTaskPage):
                 or callable(unchecked) and unchecked(self.task_id)):
             return ''
         blocking = ask(self.task_id)
+        awaited = getattr(branch, 'awaitedCheck', None)
+        if blocking and callable(awaited) and awaited():
+            return awaited()                                    # DP-9456
         return self.tr('Locked — complete {0} first.').format(
             ', '.join(branch.visibleTitles(blocking))) if blocking else ''
 
@@ -457,6 +471,12 @@ class ExportTaskPage(EngineTaskPage):
 
     def refresh(self) -> None:
         super().refresh()
+        self._readFormats()
+        self._refreshReadiness()
+
+    def _readFormats(self) -> None:
+        """What this mesh can be exported as, and where it can be opened."""
+        self._listedFor = self._meshState()
         form = getattr(self, '_form', None)
         self._readingMesh = form is not None and self._countsFirst()
         reading = getattr(form, 'setReading', None)
@@ -470,7 +490,6 @@ class ExportTaskPage(EngineTaskPage):
                 section(getattr(self, '_section', False))
             form.setEntries(entries, recommended)
         self._showOpenIn()
-        self._refreshReadiness()
 
     #: DP-8459. What the page knows is of the mesh before this one, or of
     #: none: the cells of the new one are being counted.

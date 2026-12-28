@@ -2348,7 +2348,8 @@ class FoamMeshFacade:
     def _step_presenters_for(self, command: Command) -> Sequence[object]:
         """Plan 60. The presenters a command passes: a connected program's
         command only, never a case read."""
-        if not self.step_presenters or command.source is not CommandSource.REST:
+        if (not self.step_presenters or command.unshown
+                or command.source is not CommandSource.REST):
             return ()
         scope = command.scope
         if (scope not in ('application', 'presentation')

@@ -60,6 +60,8 @@ class DesktopHost:
     #: ``foammesh.support.client_trust.ClientTrust``: with one, the token
     #: buys only the signed handshake.
     client_trust: object = None
+    #: ``foammesh.support.local_api.Starting`` while the window starts.
+    starting: object = None
 
     def __post_init__(self) -> None:
         if not _is_loopback(self.host):
@@ -86,7 +88,7 @@ class DesktopHost:
         return create_facade_app(
             self.facade, token=self.token, allowed_case_roots=self.allowed_case_roots,
             actor_id=self.actor_id, lifecycle=False, title='FoamMesh desktop facade',
-            client_trust=self.client_trust)
+            client_trust=self.client_trust, starting=self.starting)
 
     @property
     def bound_port(self) -> int | None:

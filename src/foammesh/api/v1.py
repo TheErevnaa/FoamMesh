@@ -18,6 +18,7 @@ import errno
 import logging
 import secrets
 import sys
+from contextvars import ContextVar
 from pathlib import Path
 from uuid import uuid4
 
@@ -25,6 +26,8 @@ from foammesh.core.facade import (
     Actor, ActorKind, CaseNotFoundError, Command, CommandSource, FacadeError, FoamMeshFacade,
     SecurityPolicyError, ValidationFailedError)
 from foammesh.support.client_trust import same_secret
+
+from .brief import DETAIL_HELP, brief
 
 logger = logging.getLogger(__name__)
 
@@ -41,10 +44,26 @@ _BAD_NAME_ERRNO = (errno.EINVAL, errno.ENAMETOOLONG)
 _BAD_NAME_WINERROR = (123, 161, 206)
 
 
+#: DP-9458. Whether the request being answered asked for the whole answer.
+_DETAIL: ContextVar[bool] = ContextVar('foammesh_detail', default=False)
+#: DP-9455. Whether the request being answered asked not to be shown.
+_UNSHOWN: ContextVar[bool] = ContextVar('foammesh_unshown', default=False)
+
+
+def _asks_not_to_be_shown(header: str | None) -> bool:
+    """``X-Show-Steps-Seconds: 0``: this call opens no page, enters nothing
+    in view and holds nothing. How long the others are held stays the
+    person's setting, so any other number changes nothing."""
+    try:
+        return header is not None and float(header) == 0
+    except ValueError:
+        return False
+
+
 def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
                       allowed_case_roots=(), actor_id: str | None = None,
                       lifecycle: bool = True, title: str = 'FoamMesh API v1',
-                      client_trust=None):
+                      client_trust=None, starting=None):
     """Build the FastAPI app exposing the full ``/api/v1`` facade surface.
 
     ``lifecycle`` enables case create/open/close (headless serve). The desktop
@@ -53,6 +72,10 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
     With ``client_trust`` (``foammesh.support.client_trust.ClientTrust``) the
     bearer ``token`` buys the signed handshake and nothing else; every other
     route needs the session token a trusted key's signature wins.
+
+    ``starting`` (``foammesh.support.local_api.Starting``): the window is
+    still being set up. ``/health`` says so and what it is doing, the
+    handshake is answered, and every other call waits until it is done.
     """
     from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query
     from fastapi.responses import JSONResponse, Response
@@ -129,9 +152,15 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
             return client_trust.session_held(value)
         return _granted(value)
 
-    async def authenticate(authorization: str | None = Header(default=None)) -> None:
+    async def authenticate(
+            authorization: str | None = Header(default=None),
+            x_show_steps_seconds: str | None = Header(default=None)) -> None:
         value = _bearer(authorization)
+        _DETAIL.set(False)
+        _UNSHOWN.set(_asks_not_to_be_shown(x_show_steps_seconds))
         if _granted(value):
+            if starting is not None:
+                await starting.over()
             # DP-6480. A case the desktop is opening is waited for, so a call
             # sent right after start-up finds the case the window opens.
             settled = getattr(facade, 'opening_settled', None)
@@ -215,9 +244,21 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
                 'idempotency_key must be text or left out', details={
                     'field': 'idempotency_key', 'received': type(key).__name__})
 
+    def _said(result):
+        """DP-9458. The answer, its long lists in short unless asked for."""
+        answer = result.to_dict()
+        return answer if _DETAIL.get() else brief(answer)
+
     def rest_command(operation, case_id, parameters, *, scope='case', body=None):
         body = body or {}
-        parameters = _object_parameters(parameters)
+        parameters = dict(_object_parameters(parameters))
+        # No operation has a parameter of this name: it is about the answer.
+        detail = parameters.pop('detail', body.get('detail'))
+        if detail is not None and not isinstance(detail, bool):
+            raise ValidationFailedError(
+                'detail must be true, false or left out', details={
+                    'field': 'detail', 'received': type(detail).__name__})
+        _DETAIL.set(bool(detail))
         _envelope(body, parameters)
         _written_inside_the_roots(operation, parameters)
         return Command(
@@ -227,13 +268,16 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
             idempotency_key=body.get('idempotency_key'),
             command_id=body.get('command_id') or str(uuid4()),
             correlation_id=body.get('correlation_id'),
-            authorization=body.get('authorization'))
+            authorization=body.get('authorization'),
+            unshown=_UNSHOWN.get())
 
     @app.exception_handler(FacadeError)
     async def facade_error(_request, error: FacadeError):
         status = 409 if error.code in _CONFLICT_CODES else (
             403 if error.code in _AUTH_CODES else 400)
-        return JSONResponse(status_code=status, content={'error': error.to_dict()})
+        said = error.to_dict()
+        return JSONResponse(status_code=status, content={
+            'error': said if _DETAIL.get() else brief(said)})
 
     # DP-6080. An operation handed a parameter it cannot read (a missing key, a
     # value of the wrong type) answered a bare 500 with no code. It is the
@@ -363,7 +407,9 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
 
     @app.get('/health')
     async def health():
-        return {'status': 'ok', 'signed_clients_only': client_trust is not None}
+        return {'status': 'ok', 'signed_clients_only': client_trust is not None,
+                'ready': starting is None or starting.ready,
+                'doing': '' if starting is None else starting.doing}
 
     # ---- the signed handshake ---------------------------------------------- #
 
@@ -404,7 +450,8 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
 
     @app.get('/api/v1/operations')
     async def operations(_auth=Depends(authenticate)):
-        return facade.describe_operations()
+        return {**facade.describe_operations(),
+                'every_operation_takes': {'detail': DETAIL_HELP}}
 
     @app.get('/api/v1/openapi.json')
     async def openapi(_auth=Depends(authenticate)):
@@ -471,6 +518,7 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
     async def _fill_preset(session, preset) -> dict:
         """Store *preset* and fill its settings in, as Apply preset does."""
         from foammesh.core.facade.field_adapters import read_value
+        from foammesh.core.mesh.fluid_domain import own_fluid
         from foammesh.core.presets import (plan_for_case, read_filled,
                                           remember_filled)
 
@@ -489,7 +537,8 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
             plan = plan_for_case(
                 preset, read,
                 lambda field_id: facade.fields.get(field_id).default,
-                read_filled(session.case_path))
+                read_filled(session.case_path),
+                own_fluid(session.configuration()))
             if plan.fill:
                 await patch(dict(plan.fill))
                 remember_filled(session.case_path, plan.fill)
@@ -573,8 +622,8 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
     async def execute_operation(case_id: str, operation_id: str, body: dict,
                                 _auth=Depends(authenticate)):
         guard(case_id)
-        return (await facade.execute(rest_command(
-            operation_id, case_id, body.get('parameters'), body=body))).to_dict()
+        return _said(await facade.execute(rest_command(
+            operation_id, case_id, body.get('parameters'), body=body)))
 
     @app.post('/api/v1/cases/{case_id}/commands')
     async def command(case_id: str, body: dict, _auth=Depends(authenticate)):
@@ -582,8 +631,8 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
         operation = body.get('operation')
         if not isinstance(operation, str):
             raise ValidationFailedError('operation must be a string')
-        return (await facade.execute(rest_command(
-            operation, case_id, body.get('parameters'), body=body))).to_dict()
+        return _said(await facade.execute(rest_command(
+            operation, case_id, body.get('parameters'), body=body)))
 
     @app.get('/api/v1/cases/{case_id}/history')
     async def history(case_id: str, limit: int = Query(200, ge=1, le=5000),
@@ -674,8 +723,8 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
     async def presentation_execute(case_id: str, operation_id: str, body: dict,
                                    _auth=Depends(authenticate)):
         guard(case_id)
-        return (await facade.execute(rest_command(
-            operation_id, case_id, body.get('parameters'), scope='presentation', body=body))).to_dict()
+        return _said(await facade.execute(rest_command(
+            operation_id, case_id, body.get('parameters'), scope='presentation', body=body)))
 
     @app.get('/api/v1/cases/{case_id}/metrics')
     async def metrics(case_id: str, _auth=Depends(authenticate)):

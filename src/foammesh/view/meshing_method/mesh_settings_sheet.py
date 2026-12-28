@@ -245,6 +245,7 @@ async def apply_start_settings(client, values: dict | None,
         return f'The mesh size could not be set: {error}'
     if PHYSICS_FIELD not in patch:
         return ''
+    from foammesh.core.mesh.fluid_domain import own_fluid
     from foammesh.core.presets import (plan_for_case, preset_titles,
                                       read_filled, remember_filled)
     key = patch[PHYSICS_FIELD]
@@ -252,7 +253,8 @@ async def apply_start_settings(client, values: dict | None,
         plan = plan_for_case(
             key, client.field_values,
             lambda field_id: client.descriptor(field_id).default,
-            read_filled(_case_path(client)))
+            read_filled(_case_path(client)),
+            own_fluid(client.configuration()))
         if plan.fill:
             await client.run('configuration.patch',
                              {'patch': dict(plan.fill)})

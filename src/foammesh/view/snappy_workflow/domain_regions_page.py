@@ -1182,8 +1182,8 @@ class RegionSeedPanel(ChildControlPanel):
         """DP-7852. Also the first region being added: it is on screen with
         its point, and there is no other to mesh."""
         return super().formPending() or (
-            self.isEditing() and self._placingRegion is None
-            and self._adjusting is None and not self._rows)
+            self.isEditing() and self._shownForm is None
+            and self._placingRegion is None and self._adjusting is None and not self._rows)
 
     def _storeOpenRow(self) -> str:
         """DP-7835. OK on the open form. One that adjusts a row of the review

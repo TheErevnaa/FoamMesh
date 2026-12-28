@@ -160,6 +160,44 @@ def _clear_dead_windows(folder: Path) -> None:
                 logger.debug('could not remove %s', path, exc_info=True)
 
 
+class Starting:
+    """DP-9459. What the window is doing before it can serve an operation.
+
+    The API listens as soon as the window exists. ``/health`` answers from
+    here, and a call that needs the window waits for :meth:`over`.
+    """
+
+    def __init__(self, doing: str = 'Starting: showing the window'):
+        self._over = asyncio.Event()
+        self._doing = doing
+
+    @property
+    def ready(self) -> bool:
+        return self._over.is_set()
+
+    @property
+    def doing(self) -> str:
+        return '' if self.ready else self._doing
+
+    def say(self, doing: str) -> None:
+        self._doing = doing
+
+    def done(self) -> None:
+        self._over.set()
+
+    async def over(self) -> None:
+        await self._over.wait()
+
+
+def _load_server() -> None:
+    """The modules the API is served with, off the thread that draws."""
+    import uvicorn                                          # noqa: F401
+
+    import foammesh.api.v1                                  # noqa: F401
+    import foammesh.core.facade.desktop_host                # noqa: F401
+    import foammesh.support.client_trust                    # noqa: F401
+
+
 class LocalApi:
     """Starts and stops the loopback host over the window's facade."""
 
@@ -180,6 +218,8 @@ class LocalApi:
         #: order asked. Never held while an old host ends its last requests.
         self._switching = asyncio.Lock()
         self._listeners: list[Callable[[], None]] = []
+        #: DP-9459. Set while the window starts; None is a window that is up.
+        self.starting: Starting | None = None
         #: Why the last start failed, for the person (empty when it did not).
         self.problem = ''
 
@@ -210,6 +250,10 @@ class LocalApi:
     async def _start(self) -> bool:
         if self._host is not None:
             return True
+        try:
+            await asyncio.to_thread(_load_server)
+        except Exception:                                   # noqa: BLE001
+            logger.debug('the API modules did not load', exc_info=True)
         from foammesh.core.facade.desktop_host import DesktopHost
         from foammesh.support.client_trust import ClientTrust
         # The discovery token only buys the signed handshake (client_trust).
@@ -217,6 +261,7 @@ class LocalApi:
                            allowed_case_roots=self.allowed_roots,
                            discovery_path=self.discovery_path,
                            window_discovery_path=self.window_discovery_path,
+                           starting=self.starting,
                            client_trust=self._client_trust or ClientTrust.erevnaa())
         try:
             if self.window_discovery_path is not None:

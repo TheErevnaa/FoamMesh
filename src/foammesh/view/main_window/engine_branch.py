@@ -2841,6 +2841,42 @@ class EngineBranchView(QWidget):
         except Exception:  # noqa: BLE001
             return ()
 
+    def awaitedCheck(self) -> str:
+        """DP-9456. The check of Quality that Export still waits for once the
+        mesh check has passed, said by its name; ``''`` when it waits for
+        another step."""
+        from foammesh.core.workflow.step_tabs import ROW_TASKS
+        head, *checks = next(
+            (row for row in (ROW_TASKS.get(self._engine_id) or {}).values()
+             if 'common.summary' in row), (None,))
+        if head is None or not self.is_accepted(head):
+            return ''
+        missing = next((task for task in checks
+                        if not self.is_accepted(task)), None)
+        if missing is None:
+            return ''
+        name = {'common.fidelity': self.tr('geometry fidelity check'),
+                'common.resolution': self.tr('resolution check'),
+                'common.summary': self.tr('summary of the checks')}.get(
+                    missing, self.visibleTitle(missing))
+        if self._checking or self._checksRun():
+            return self.tr('Waiting for the {0}.').format(name)
+        failed = str((self._checkFailures.get(missing) or {}).get(
+            'message') or '').strip()
+        return failed or self.tr(
+            'The {0} has not run yet: press Check & Proceed on '
+            'Quality.').format(name)
+
+    def _checksRun(self) -> bool:
+        """Asked now. The checks behind the mesh check are started with its
+        answer, and the rows are read again a moment later: Export said in
+        between that they had not run and were to be pressed for."""
+        try:
+            return bool((query(self._client, 'mesh.workflow.task_state', {
+                'engine_id': self._engine_id}).payload or {}).get('checking'))
+        except Exception:                                    # noqa: BLE001
+            return False
+
     def refresh_states(self) -> None:
         """Re-read the persisted task states and repaint the rows."""
         self._graph = self._build_graph(self._engine_id)
