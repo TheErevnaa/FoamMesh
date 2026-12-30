@@ -1,5 +1,105 @@
 # FoamMesh Release Notes
 
+## 1.1.22 — 2026-12-31
+
+A correction release. A deep audit of 1.1.21 and a check of every viewport tool
+found 107 faults in the program and more in the view; they are repaired here,
+each with a test of its own, together with the older open ones.
+
+**What changes in how you work**
+
+- **The box round an outside flow has six sides now.** On snappyHexMesh the
+  sides of a padded box are `far_field_xMin` to `far_field_zMax`, as they
+  already could be set one by one. *One patch* in *Outer domain...* brings the
+  single `far_field` back.
+- **Limits of levels take a length.** Type `2 mm` in place of a level; the
+  nearest level is taken and the size line says the cell.
+- **Several boundaries are renamed at once**: by prefix and number, by find and
+  replace, or by the side of the body they lie on.
+- **The edges of a 2D section are picked in the view and named before the first run.**
+  Under *Edge names* on Generate mesh, *Show curves* lists them with their
+  lengths. Typing curve numbers still works.
+- **The ruler is now Measure** in the top bar, and measures only on the model.
+- A project file with a very large surface is smaller, and an earlier FoamMesh
+  cannot open such a file; it says that a newer one is needed.
+
+**Meshes that came out wrong**
+
+- *First and relative final* layers: a first height typed in metres came out
+  several times too thick where a surface has a minimum and a maximum level.
+- Automatic sizing gives thin bodies with flat sides a size of their own. They
+  could be missing from the mesh. *Cells across body* sets how many.
+- Gmsh: the repair of poor cells no longer makes the wall layers thicker.
+- Gmsh formats of a model with a turned periodic pair were damaged on export.
+- *Wrap* keeps the size of the body. It made every part larger by most of a
+  grid cell on each side.
+- A model far from the origin keeps its exact points.
+- A solid of *Build solid* moves, turns and scales with the model.
+- *Mesh > Repair* repairs the surface that is meshed, not only its picture.
+- Turning or mirroring the model takes the sides of the outer domain along.
+- Boundaries keep their layers, bands and sizes when they are renamed, merged
+  or split.
+- Gmsh, step by step: sizes on curves and at points, the Options list and the
+  target size stay as they were set. *Save as my defaults* no longer changes
+  other projects unseen, and a column says who set each option.
+- Fans, porous jumps and inner sheets keep their area when layers are grown.
+  Where one lost 3 % or more, the check says so.
+
+**Import**
+
+- STL files in capitals, OBJ files with more than 64 groups, and damaged files
+  are read or refused in a sentence.
+- A file that is in the case already is named. A flat section can be meshed in
+  2D with one answer. *Load mesh* asks for the unit and shows the size.
+- A `.foammesh` file that holds an SU2 mesh only says that it was saved in the
+  SU2 pipeline and can be opened only in SU2Flow.
+
+**The view**
+
+- *Surface opacity* works in every view. *Feature edges* follow hidden and
+  exploded parts. *Reset inspection* puts everything back.
+- A view that needs a mesh is grey and says why.
+- The card under the pointer gives the edge length of a cell and the name of a
+  surface.
+- In *Outer domain...* the side of the row you are in is lit in the view.
+
+**Checking**
+
+- *Aspect ratio* is the figure of checkMesh everywhere.
+- The first layer height in the mesh stands beside the one asked, and *First
+  cell height* colours the walls. *Mesh quality* also shows the size asked and the size measured for
+  each control, and finds the worst cells of one boundary.
+- A repaired mesh keeps the verdict of your own limits. A report written after
+  a change of the mesh says that it is of another mesh.
+
+**Runs and projects**
+
+- A case held by another computer says which one and since when, and can be
+  taken over.
+- A cancelled first run keeps the steps. A crash during a restore or a run puts
+  the finished mesh back.
+- A full disk, a missing Linux distribution, the stage time limit and waiting
+  for WSL are said in plain words.
+- Bodies built in Gmsh, groups and roles count as unsaved work. The question at
+  closing lists what changed. A read-only file says so in the title.
+- Backspace in a number box no longer stores the first digit of the old number.
+
+**Export**
+
+- Under the formats a line says what each one keeps and does not keep.
+- What was written in a Gmsh format is read back and compared.
+
+**Command line and local API**
+
+- `--read-only` and `--take-over` work, wrong values end in a sentence and exit
+  code 2, and `check --quiet` gives the verdict of OpenFOAM.
+- An unknown parameter is refused by name, and every operation publishes the
+  parameters it takes.
+- New: `case.take_over`, `geometry.rename_many`, `presentation.captures`, and
+  undo and redo of the latest step. The section panel, the font and the text
+  size of a picture can be set. During a run the runtime can be read.
+- A server held to allowed folders no longer writes outside them.
+
 ## 1.1.21 — 2026-12-28
 
 A small release after 1.1.20: one mesh that OpenFOAM refused, and what a

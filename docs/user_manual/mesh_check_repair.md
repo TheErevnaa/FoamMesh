@@ -47,7 +47,7 @@ the configured environment *and* its case prerequisites are satisfied:
 | Collapse configured edges | `collapseEdges` | reviewed `system/collapseDict` |
 | Extract cell set to a new case | `subsetMesh` | destructive — always runs in a new case copy |
 | Rebuild patch definitions | `createPatch` | reviewed `system/createPatchDict` |
-| Combine patch faces | `combinePatchFaces` | reviewed `system/combinePatchFacesDict` |
+| Combine flat patch faces | `combinePatchFaces` | asks for two angles: how far apart two faces may lean and still be joined (10 degrees), and how far the joined face may bend inward (30 degrees) |
 
 Every run creates a verified recovery point first, validates the produced
 polyMesh, reruns Mesh check when available, and reports the before/after
