@@ -109,21 +109,31 @@ def cell_of_face(volume, corners):
     edges = np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1)
     # Points may be held in single precision on one side only.
     near = max(1e-3 * float(edges.min()), 1e-6 * float(np.abs(corners).max()))
-    corner_of = {}
+    corner_of, first = {}, []
+    # One pass over the points and one over the cells: the pointer asks this.
+    beside = np.flatnonzero((points[:, 0] >= corners[:, 0].min() - near)
+                            & (points[:, 0] <= corners[:, 0].max() + near))
+    beside = beside[((points[beside] >= corners.min(axis=0) - near)
+                     & (points[beside] <= corners.max(axis=0) + near)
+                     ).all(axis=1)]
     for index, corner in enumerate(corners):
-        close = np.flatnonzero(np.abs(points[:, 0] - corner[0]) <= near)
-        close = close[(np.abs(points[close] - corner) <= near).all(axis=1)]
+        close = beside[(np.abs(points[beside] - corner) <= near).all(axis=1)]
         if not len(close):
             return None
         corner_of.update(dict.fromkeys(close.tolist(), index))
+        first = first or close.tolist()
     cells = volume.GetCells()
     nodes = vtk_to_numpy(cells.GetConnectivityArray())
-    at = np.flatnonzero(np.isin(nodes, list(corner_of)))
-    owners = np.searchsorted(vtk_to_numpy(cells.GetOffsetsArray()), at,
-                             side='right') - 1
+    meets = nodes == first[0]
+    for node in first[1:]:
+        meets |= nodes == node
+    offsets = vtk_to_numpy(cells.GetOffsetsArray())
+    owners = np.searchsorted(offsets, np.flatnonzero(meets), side='right') - 1
     met = {}
-    for owner, node in zip(owners.tolist(), nodes[at].tolist()):
-        met.setdefault(owner, set()).add(corner_of[node])
+    for owner in set(owners.tolist()):
+        for node in nodes[offsets[owner]:offsets[owner + 1]].tolist():
+            if node in corner_of:
+                met.setdefault(owner, set()).add(corner_of[node])
     middle = corners.mean(axis=0)
     normal = np.cross(corners - middle,
                       np.roll(corners, -1, axis=0) - middle).sum(axis=0)

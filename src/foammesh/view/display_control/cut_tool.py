@@ -70,6 +70,8 @@ from foammesh.rendering.worker_section import (
 from foammesh.support.mesh import Bounds
 from foammesh.support import resource_budget
 
+from foammesh.view.engine_context import (
+    WHEN_GMSH, configured_engine, engine_holds)
 from foammesh.view.main_window.shortcut_registry import adopt as adoptShortcut
 
 from . import section_case_fields as case_fields
@@ -314,6 +316,8 @@ class CutTool(QObject):
     #: Emitted whenever the applied section changes, so anything mirroring the
     #: section (the viewport overlay) can follow without owning the state.
     sectionApplied = Signal()
+    #: DP-9577. The section was coloured anew, or its colours went.
+    colouredAnew = Signal()
     #: Plan 36 RP9. The seed's section plane was pushed to this origin.
     seedSectionPushed = Signal(tuple)
     #: Plan 36 RP9. A push of the seed's section plane was let go.
@@ -355,6 +359,7 @@ class CutTool(QObject):
     _colourMapping = {'kind': 'none'}
     _colourReason = ''
     _colourSkipped = 0
+    _askedAgain = frozenset()
     #: VI10b. A one-shot 'larger' / 'smaller' for the next worker request.
     _prefer = None
     _caseMesh = None
@@ -1835,7 +1840,7 @@ class CutTool(QObject):
                 (self._shown(manager) if manager is not None else [])
                 if isinstance(info, MeshActor)]
 
-    def _colourTargets(self, source, field=None):
+    def _colourTargets(self, source, field=None, array=None):
         """``[(prop, mapper, the cut's data)]`` a colour is drawn on.
 
         With *field* (a `section_case_fields.CaseCellField`, Plan 37 UF9)
@@ -1860,7 +1865,8 @@ class CutTool(QObject):
             if field is not None and not attach(info.dataSet(), field):
                 self._colourSkipped += 1
                 continue
-            if info.dataSet().GetMTime() != before:
+            if (info.dataSet().GetMTime() != before
+                    or self._cutLacks(info, array)):
                 # The cut was built from a copy taken before these arrays
                 # were on the volume: build it again (VI14 hover). Done on a
                 # thread with a loop; `_volumeCutBusy` colours what it left.
@@ -1875,6 +1881,21 @@ class CutTool(QObject):
             targets.append((prop, mapper, mapper.GetInput()))
         return targets
 
+    def _cutLacks(self, info, array) -> bool:
+        """DP-9577. The values came on the volume after it was cut: a section
+        coloured before the quality was known was never coloured. Asked for
+        once, or a cut that cannot carry them would be made for ever."""
+        data, mapper = info.dataSet(), info.actor().GetMapper()
+        if array is None or cellArray(data, array) is None:
+            return False
+        mapper.Update()
+        asked = id(data), data.GetMTime(), array
+        if (cellArray(mapper.GetInput(), array) is not None
+                or asked in self._askedAgain):
+            return False
+        self._askedAgain = {*self._askedAgain, asked}
+        return True
+
     def offerForMesh(self):
         """DP-9179, DP-9244. List the colours and the stages the mesh on
         screen has: before the first cut both panels offered the other
@@ -1886,7 +1907,7 @@ class CutTool(QObject):
             and manager.hasGmshQuality())
         for panel in [self._panel, *self._mirrors]:
             try:
-                panel.setCompareGmsh(native)
+                panel.setCompareGmsh(self._isOfGmsh())
                 panel.offerGmshColours(measured)
             except (AttributeError, RuntimeError):
                 pass
@@ -1913,7 +1934,7 @@ class CutTool(QObject):
             setGmsh = getattr(panel, 'setCompareGmsh', None)
             if setGmsh is not None:
                 try:
-                    setGmsh(native)
+                    setGmsh(self._isOfGmsh())
                 except RuntimeError:
                     pass
         volumeHas = self._volumeArrays() if native else ()
@@ -1957,7 +1978,7 @@ class CutTool(QObject):
             allowed = False
         if item.key != section_colour.NONE and allowed:
             try:
-                targets = self._colourTargets(source, field)
+                targets = self._colourTargets(source, field, item.array)
                 if (caseField or gmshField and field is not None) \
                         and not targets:
                     raise _NotWholeMesh()
@@ -2012,6 +2033,7 @@ class CutTool(QObject):
         for panel in [self._panel, *self._mirrors]:
             panel.setColourChoices(states, offerGmsh=native or gmshQuality)
             panel.setColourLegend(legend, tooltip)
+        self.colouredAnew.emit()
 
     def _wholeMeshValues(self, item, source):
         """VI10b (F2h). The field's values over the whole mesh, where the
@@ -2289,6 +2311,13 @@ class CutTool(QObject):
         manager = getattr(app.window, 'meshManager', None)
         native = getattr(manager, 'nativePath', None)
         return bool(callable(native) and native() is not None)
+
+    def _isOfGmsh(self) -> bool:
+        """DP-9573. Whether Gmsh made the mesh on screen: its own file, or
+        the OpenFOAM mesh written from it, which is the case's mesh for as
+        long as Gmsh is its mesher (`core.engine.mesh_of_mesher`)."""
+        return self._isNative() or engine_holds(
+            configured_engine(app), *WHEN_GMSH)
 
     def _storeRoot(self):
         """The directory whose ``foammesh/`` folder keeps what is saved

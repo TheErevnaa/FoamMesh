@@ -138,6 +138,9 @@ def mismatch_text(payload) -> str:
         proposed = [rows[key] for key in payload.get('proposed') or ()
                     if key in rows]
         others = [row for row in enclosed if row not in proposed]
+        # DP-9562. Behind an interface or a cell zone: meshed without a tick.
+        behind = set(payload.get('meshed_with_proposed') or ())
+        joined = [row for row in others if row['id'] in behind]
         largest = max((float(row['volume']) for row in enclosed), default=0.0)
         noun = 'enclosed spaces' if not any(
             row.get('outside') for row in proposed) else 'spaces'
@@ -154,6 +157,24 @@ def mismatch_text(payload) -> str:
                 text += (f' The other {len(others)} are smaller than 1% of '
                          'the largest (listed below); they may be gaps '
                          'between parts.')
+            elif joined and len(joined) == len(others):
+                one = len(others) == 1
+                text += (
+                    (' The other one is listed below. It is meshed too' if one
+                     else f' The other {len(others)} are listed below. They '
+                     'are meshed too')
+                    + ': the mesh goes on through the faces between the '
+                    'bodies. '
+                    + ('Tick it to give it a region of its own.' if one else
+                       'Tick one to give it a region of its own.'))
+            elif joined:
+                text += (f' The other {len(others)} are listed below. A space '
+                         'without a tick gets no cells; tick it to mesh it '
+                         'too. Not so '
+                         + names_text([f"space {row['id']}" for row in joined])
+                         + ': the mesh goes on into '
+                         + ('it' if len(joined) == 1 else 'them')
+                         + ' through the faces between the bodies.')
             elif len(others) == 1:
                 text += (' The other one is listed below. It gets no cells '
                          'without a tick; tick it to mesh it too.')

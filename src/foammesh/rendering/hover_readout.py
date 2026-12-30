@@ -20,7 +20,8 @@ from vtkmodules.util.numpy_support import vtk_to_numpy
 
 from foammesh.core import display_unit
 from foammesh.core.mesh import cell_inspect
-from foammesh.rendering.measure import area_text, length_text, volume_text
+from foammesh.rendering.measure import (
+    area_text, cell_points, length_text, volume_text)
 
 #: Cell-data arrays the readout knows, in the order it prints them.
 LEVEL_ARRAY = 'cellLevel'
@@ -98,12 +99,64 @@ def zone_name(data, value) -> str:
 
 
 def cell_size(data, cell: int, fields: dict) -> float:
-    """A length for the cell: the cube root of its volume, else its extent."""
+    """A length for the cell: the cube root of its volume.
+
+    DP-9502. The volume of this one cell is worked out where the volumes of
+    the mesh are not loaded: the diagonal of its box stood in for it, and one
+    cell had two sizes. A flat element has the square root of its area."""
     for name in _VOLUME_ARRAYS:
         if name in fields:
             return float(abs(fields[name])) ** (1.0 / 3.0)
-    bounds = data.GetCell(cell).GetBounds()
-    return math.sqrt(sum((bounds[i + 1] - bounds[i]) ** 2 for i in (0, 2, 4)))
+    one = data.GetCell(cell)
+    if one.GetCellDimension() == 3:
+        return _volume_of(one) ** (1.0 / 3.0)
+    return math.sqrt(_simplex_content(one))
+
+
+def _corners(cell) -> np.ndarray:
+    points = cell.GetPoints()
+    return np.array([points.GetPoint(index)
+                     for index in range(points.GetNumberOfPoints())], float)
+
+
+def _volume_of(cell) -> float:
+    """The volume of a solid ``vtkCell`` from its faces, as OpenFOAM has it:
+    a pyramid on each face, with its tip inside the cell."""
+    if not cell.IsLinear():
+        return _simplex_content(cell)
+    tip = _corners(cell).mean(axis=0)
+    parts, areas = [], []
+    for index in range(cell.GetNumberOfFaces()):
+        face = _corners(cell.GetFace(index)) - tip
+        # The face as a fan about the mean of its points: it may be warped.
+        middle, following = face.mean(axis=0), np.roll(face, -1, axis=0)
+        fan = np.cross(face - middle, following - middle) / 2.0
+        areas.append(fan.sum(axis=0))
+        parts.append(float(np.sum(fan * (face + following + middle)) / 9.0))
+    areas = np.array(areas)
+    span = float(np.abs(areas).sum()) or 1.0
+    if float(np.abs(areas.sum(axis=0)).max()) < 1e-6 * span:
+        return abs(sum(parts))
+    return sum(abs(part) for part in parts)     # faces listed either way round
+
+
+def _simplex_content(cell) -> float:
+    """The volume (or the area, or the length) of a cell in simplices."""
+    from vtkmodules.vtkCommonCore import vtkIdList, vtkPoints
+
+    points, step = vtkPoints(), cell.GetCellDimension() + 1
+    if step < 2 or not cell.Triangulate(0, vtkIdList(), points):
+        return 0.0
+    corners = np.array([points.GetPoint(index)
+                        for index in range(points.GetNumberOfPoints())], float)
+    corners = corners[:len(corners) // step * step].reshape(-1, step, 3)
+    edges = corners[:, 1:] - corners[:, :1]
+    if step == 4:
+        return float(np.abs(np.linalg.det(edges)).sum() / 6.0)
+    if step == 3:
+        return float(np.linalg.norm(
+            np.cross(edges[:, 0], edges[:, 1]), axis=1).sum() / 2.0)
+    return float(np.linalg.norm(edges[:, 0], axis=1).sum())
 
 
 def is_volume_cell(fields: dict) -> bool:
@@ -204,6 +257,25 @@ def _whole_element(data, cell: int, volume, tag: int):
     return cell_inspect.find_cell([volume], tag)
 
 
+#: What the categories in an actor's id (``region:category:name``) are called.
+_ZONES = {'cellZones': 'Cell zone', 'faceZones': 'Face zone',
+          'regions': 'Region'}
+
+
+def part_words(name: str) -> tuple:
+    """DP-9662. ``(kind, name)`` of the part an actor's id stands for: a zone
+    was called a patch, by its id. ``('', '')`` for a volume, which is no part
+    with a name of its own."""
+    pieces = str(name).replace('/', ':').split(':')
+    if pieces[-1] == 'internalMesh' or not name:
+        return '', ''
+    for at, piece in enumerate(pieces[:-1]):
+        if piece in _ZONES and at < 2:
+            own = ':'.join(pieces[at + 1:])
+            return _ZONES[piece], '/'.join([*pieces[:at], own])
+    return 'Patch', name
+
+
 def _element_lines(data, cell: int, name: str, fields: dict,
                    volume=None) -> list[str]:
     """A cell of the Gmsh session's mesh (Plan 41 GN17, A-13).
@@ -218,8 +290,9 @@ def _element_lines(data, cell: int, name: str, fields: dict,
         found = cell_inspect.describe_cell(whole, row)
         fields = {**fields, **cell_fields(whole, row)}
     lines = []
-    if name and name != 'internalMesh' and not name.endswith('/internalMesh'):
-        lines.append('Patch {0}'.format(name))
+    kind, own = part_words(name)
+    if kind:
+        lines.append('{0} {1}'.format(kind, own))
     lines.append('Element {0:,} ({1})'.format(found['tag'], found['type']))
     lines.append('Entity: dimension {0}, tag {1}'.format(
         found['dimension'], found['entity']))
@@ -238,31 +311,40 @@ def _element_lines(data, cell: int, name: str, fields: dict,
     return lines
 
 
-def volume_lines(data, cell: int, fields: dict, number: int) -> list[str]:
-    """Cell *cell* of a polyMesh, whose number in the mesh is *number*."""
+def volume_lines(data, cell: int, fields: dict, number: int,
+                 zone: tuple = ()) -> list[str]:
+    """Cell *cell* of a polyMesh, whose number in the mesh is *number*;
+    *zone* is the kind and the name of the zone it is drawn as."""
     lines = ['Cell {0:,}'.format(number)]
     point = centre(data, cell)
     if point is not None:
         lines.append(_centre_line(point))
-    if ZONE_ARRAY in fields:
+    if any(zone):
+        lines.append('{0}: {1}'.format(*zone))
+    elif ZONE_ARRAY in fields:
         zone = zone_name(data, fields[ZONE_ARRAY])
         if zone:
             lines.append('Zone: {0}'.format(zone))
     if LEVEL_ARRAY in fields:
         lines.append('Level: {0:d}'.format(int(fields[LEVEL_ARRAY])))
     lines += _quality_lines(fields)
-    lines.append(_size_line(data, cell, fields))
+    if (data.GetCell(cell).GetCellDimension() == 3
+            or any(name in fields for name in _VOLUME_ARRAYS)):
+        # A face the volume cell is drawn by does not have the cell's size.
+        lines.append(_size_line(data, cell, fields))
     return lines
 
 
 def describe(data, cell: int, name: str = '', *, patch_type: str = '',
              deviation_array: str | None = None,
-             deviation_unit: str = '', volume=None) -> list[str]:
+             deviation_unit: str = '', volume=None,
+             mesh=None) -> list[str]:
     """The readout's lines for one picked cell or face. Empty if nothing.
 
     ``volume`` is the complete volume the picked surface was cut from; with
     it, a cell picked on a cut says its volume id, centre and every cell
     array the volume carries even when the cut surface dropped them.
+    ``mesh`` is the whole mesh the cells of a part of it are numbered in.
     """
     if data is None or cell < 0 or cell >= data.GetNumberOfCells():
         return []
@@ -274,22 +356,38 @@ def describe(data, cell: int, name: str = '', *, patch_type: str = '',
             lines += _patch_lines(data, cell, patch_type, deviation_array,
                                   deviation_unit)
         return lines
+    kind, own = part_words(name)
+    if volume is not None and kind == 'Patch':
+        kind = own = ''                 # cells picked out of the volume
     source = volume_cell(data, cell, volume)
+    if source is None and volume is not None:
+        # DP-9662. The outside of a volume nobody cut has no cell numbers:
+        # the cell is the one with this face.
+        source = (cell if volume is data else cell_inspect.cell_of_face(
+            volume, cell_points(data, cell)))
     if source is not None:
         # The volume's own values win: they are the cell's, not a copy of
         # whatever the cut kept.
-        return volume_lines(volume, source,
-                            {**fields, **cell_fields(volume, source)}, source)
+        fields = {**fields, **cell_fields(volume, source)}
+        number = source
+        if mesh is not None and mesh is not volume:
+            # A zone, or the failed cells, holds its cells alone, numbered from 0.
+            number = cell_inspect.cell_of_face(
+                mesh, cell_points(volume, source))
+            if number is None:
+                return ['{0} {1}'.format(kind, own)] if kind else []
+            fields.update(cell_fields(mesh, number))
+        return volume_lines(volume, source, fields, number, (kind, own))
     if is_volume_cell(fields):
         return volume_lines(data, cell, fields, original_id(data, cell))
-    if not name:
-        return []
-    if name == 'internalMesh' or name.endswith('/internalMesh'):
+    if not kind:
         # The surface of a cut volume that remembers nothing about the volume
         # is not a patch; naming it one is a wrong answer.
         return []
-    lines.append('Patch {0}'.format(name))
-    lines.append('Face {0:,} of the patch'.format(face_number(data, cell)))
+    lines.append('{0} {1}'.format(kind, own))
+    if kind in ('Patch', 'Face zone'):
+        lines.append('Face {0:,} of the {1}'.format(
+            face_number(data, cell), kind.lower()))
     point = centre(data, cell)
     if point is not None:
         lines.append(_centre_line(point))

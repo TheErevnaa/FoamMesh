@@ -10,6 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QLabel, QPushButton
+from shiboken6 import isValid
 
 from foammesh.core import display_unit
 from foammesh.core.facade.plan48 import pa3_routes
@@ -694,6 +695,9 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
             editor = self._editors.get(field_id)
             if editor is not None:
                 editor.connectOnce(self._onGateFieldChanged)  # DP-6343
+        panel = self.placeEdgeNames()
+        if panel is not None:
+            panel.refresh()
         self.updateGateNote()
 
     def _set_warnings(self, warnings) -> None:
@@ -704,6 +708,79 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
 
     def _onGateFieldChanged(self, *_args) -> None:
         self.updateGateNote()
+
+    # -- the curves of a section (DP-9114) ---------------------------------- #
+
+    EDGE_NAMES_FIELD = 'gmsh.dimensionality.edge_names'
+
+    def placeEdgeNames(self):
+        """The list of boundary curves under the Edge names row, made when
+        the row is first shown, and shown and hidden with it."""
+        editor = self._editors.get(self.EDGE_NAMES_FIELD)
+        form = getattr(editor, '_form', None)
+        row_widget = getattr(editor, '_row_widget', None)
+        panel = getattr(self, '_edgeNames', None)
+        if panel is not None and not (
+                isValid(panel) and form is not None
+                and panel.property('foammeshOrderEditor') == id(editor)
+                and form.indexOf(panel) >= 0):
+            if isValid(panel):
+                panel.hide()
+                panel.deleteLater()
+            panel = self._edgeNames = None
+        if form is None or row_widget is None:
+            return None
+        if panel is None:
+            row, _role = form.getWidgetPosition(row_widget)
+            if row < 0 or not editor.isRowShown():
+                return None
+            from .edge_names_panel import EdgeNamesPanel
+            case = self._open_case_id()
+            memory = getattr(self, '_edgeNamesMemory', None)
+            if memory is None or memory['case'] != case:
+                memory = self._edgeNamesMemory = {'case': case}
+            panel = EdgeNamesPanel(editor, weak_slot(self._sectionValues),
+                                   memory, row_widget.parentWidget())
+            panel.tellPage = weak_slot(self._onEdgeNamesRead)
+            panel.setProperty('foammeshOrderEditor', id(editor))
+            form.insertRow(row + 1, panel)
+            self._edgeNames = panel
+        panel.setVisible(editor.isRowShown())
+        return panel
+
+    def _onEdgeNamesRead(self) -> None:
+        """The list was read or let go: the note above the run follows, unless
+        the model was let go because the case itself was closed."""
+        has_case = getattr(self._client, 'has_case', None)
+        if has_case is None or has_case():
+            self.updateGateNote()
+
+    def _sectionValues(self) -> dict:
+        """What the edge names are judged with, as this page has it."""
+        values = {}
+        for key, field in (('mode', 'mode'), ('frontPatch', 'front_patch'),
+                           ('backPatch', 'back_patch')):
+            editor = self._editors.get('gmsh.dimensionality.' + field)
+            if editor is not None:
+                values[key] = editor.value()
+        return values
+
+    def edgeNameNotes(self) -> list:
+        """A name of a curve the section no longer has, before the run."""
+        panel = getattr(self, '_edgeNames', None)
+        if panel is None or not isValid(panel) \
+                or not self._planar(self.gateValues()):
+            return []
+        return panel.notes()
+
+    def _apply_tiers(self) -> None:
+        super()._apply_tiers()
+        if self._editors:
+            self.placeEdgeNames()
+
+    def _on_field_changed(self, field_id: str, value) -> None:
+        super()._on_field_changed(field_id, value)
+        self.placeEdgeNames()
 
     # -- target solver ----------------------------------------------------- #
 
@@ -790,6 +867,7 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         if self.gateCondemnsLayers():
             lines.append(self.gateNoteText())
         lines += self.hexahedralNotes()
+        lines += self.edgeNameNotes()
         lines += self.changedSettingNotes()
         order_note = self.orderNoteText()
         if order_note:
@@ -936,7 +1014,7 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         hexahedral = self.hexahedralNotes()
         if hexahedral:
             return hexahedral[-1].split('. ')[0].rstrip('.') + '.'
-        changed = self.changedSettingNotes()
+        changed = self.edgeNameNotes() + self.changedSettingNotes()
         if changed:
             return changed[0].split('. ')[0].rstrip('.') + '.'
         return ''

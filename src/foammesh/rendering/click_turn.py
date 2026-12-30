@@ -1,6 +1,6 @@
 """Who takes the clicks in a 3-D view: one tool at a time (DP-8732).
 
-Measure, the ruler, the rotation centre, a pick of entities or cells, Inspect
+Measure, the rotation centre, a pick of entities or cells, Inspect
 element and point placement each give a click in the view a meaning of its own.
 Each calls :func:`take` where it is switched on, whoever switched it on, with
 the method that switches it off as its own button does. The tool that had the

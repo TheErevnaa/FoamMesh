@@ -145,6 +145,7 @@ def repair_effect_text(preview: dict) -> tuple[bool, str]:
     if fins:
         sentences.append('{0} of loose fins {1} removed.'.format(
             count_text(fins, 'triangle'), 'is' if fins == 1 else 'are'))
+    sentences.extend(_droppedPieces(preview))
     # DP-8060. Which small faces go, or that none is small enough.
     small = (preview.get('small_faces') or {}).get('text')
     if small:
@@ -164,6 +165,29 @@ def repair_effect_text(preview: dict) -> tuple[bool, str]:
         sentences.append('The surface is unchanged, so no new revision is '
                          'written.')
     return outcome != 'none', ' '.join(sentences)
+
+
+#: How many of the pieces a repair takes away are named one by one.
+_PIECES_NAMED = 5
+
+
+def _droppedPieces(preview: dict) -> list:
+    """DP-9466. Which loose pieces the repair takes away, and how large."""
+    pieces = [piece for item in preview.get('entries') or ()
+              if isinstance(item.get('detail'), dict)
+              for piece in item['detail'].get('regions_dropped') or ()]
+    if not pieces:
+        return []
+    pieces.sort(key=lambda piece: -float(piece.get('size') or 0))
+    said = ['{0} of {1}, {2} across'.format(
+        count_text(int(piece['cells']), 'triangle'),
+        ' and '.join(piece.get('surfaces') or ['the surface']),
+        display_unit.short_length(float(piece.get('size') or 0)))
+        for piece in pieces[:_PIECES_NAMED]]
+    if len(pieces) > _PIECES_NAMED:
+        said.append('{0} more'.format(len(pieces) - _PIECES_NAMED))
+    return ['Takes away {0}: {1}.'.format(
+        count_text(len(pieces), 'loose piece'), '; '.join(said))]
 
 
 #: DP-9396. Faults a repair can make while it mends others.
@@ -250,6 +274,20 @@ def _findingsFirst(records: dict) -> dict:
     ordered.update((key, value) for key, value in records.items()
                    if key != 'plan')
     return ordered
+
+
+def wrapVolumeText(volume) -> str:
+    """DP-9580. The volume of a closed surface before and after its wrap, or
+    '' for a surface that holds none."""
+    if not volume:
+        return ''
+    from foammesh.core import display_unit
+    before, after = float(volume['before']), float(volume['after'])
+    return QCoreApplication.translate(
+        'GeometryRepairPage',
+        'Volume: {0} before the wrap, {1} after it ({2:+.1%})').format(
+            display_unit.format_volume(before),
+            display_unit.format_volume(after), after / before - 1)
 
 
 def _sizeText(size, unit) -> str:
@@ -2922,7 +2960,8 @@ class GeometryRepairPage(StepPage):
             text += self.tr(
                 ' (previewed on a {0}-cell grid; applied on {1})').format(
                     coarse.get('resolution'), coarse.get('applied_resolution'))
-        return '\n'.join((text, *map(display_unit.in_text,
+        volume = wrapVolumeText(coarse.get('volume'))
+        return '\n'.join((text, *((volume,) if volume else ()), *map(display_unit.in_text,
                                      coarse.get('warnings', ()))))
 
     @qasync.asyncSlot()
@@ -2998,6 +3037,8 @@ class GeometryRepairPage(StepPage):
                 'or over a closed gap. The wrap is written all the same. To '
                 'have it refused, set Maximum deviation first.\n')
         warnings = ''.join(f'{each}\n\n' for each in coarse.get('warnings', ()))
+        volume = wrapVolumeText(coarse.get('volume'))
+        volume = f'  {volume}\n' if volume else ''
         return warnings + self.tr(
             'Wrapping changes geometry.\n\n'
             'Coarse acceptance preview:\n'
@@ -3006,6 +3047,7 @@ class GeometryRepairPage(StepPage):
             '  Triangles: {1:,}\n'
             '  Maximum deviation: {2} (budget {3})\n'
             '{8}'
+            '{9}'
             '  Unassigned patch area: {4:.1%}\n'
             '  New-skin fraction: {5:.1%}\n'
             'Patch transfer:\n{6}\n\n'
@@ -3017,7 +3059,7 @@ class GeometryRepairPage(StepPage):
                 transfer.get('unassigned_area_fraction',
                              transfer.get('unassigned_fraction', 1.0)),
                 coarse['new_skin_fraction'],
-                patch_rows, grid, over)
+                patch_rows, grid, over, volume)
 
     def _restoreRevision(self):
         selection = self._revisionSelect.currentData()

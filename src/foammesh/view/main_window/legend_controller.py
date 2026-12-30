@@ -116,6 +116,7 @@ class LegendController:
             return
         self._clearBound = True
         self.legend.setClearProvider(clear.clearRect)
+        self.legend.setTopBar(self._topBarPlace)                # DP-9578
         # FX1 (DP-2621). The legend is one of the clear area's floating
         # items: it keeps off an open popover and the Parts chip.
         add_float = getattr(clear, 'add_float', None)
@@ -128,13 +129,20 @@ class LegendController:
         except (AttributeError, TypeError):
             logger.debug('clear area has no changed signal', exc_info=True)
 
+    def _topBarPlace(self):
+        edges = getattr(self._window, '_viewportToolEdges', None)
+        place = getattr(edges, 'topPlace', None)
+        return place() if callable(place) else None
+
     def _placeOff(self, clear, rect):
         """Plan 45 V6. *rect* (the legend's own place) moved off the items
         placed before it (an open popover), and off the model too when there
         is such a place: the section panel opening under its button pushed
         the legend left onto the model. With no place off both, the place
         off the items alone is kept, as before."""
-        moved = clear.place_clear_of(self.legend, rect)
+        from foammesh.view.main_window.clear_area import avoid_rect
+        room = self.legend.clearRect()              # under the tool bar
+        moved = avoid_rect(rect, room, clear.float_blockers(self.legend))
         if moved == rect:
             return moved
         modelRect = getattr(self._window, 'modelScreenRect', None)
@@ -145,9 +153,8 @@ class LegendController:
             model = None
         if model is None or model.isEmpty() or not moved.intersects(model):
             return moved
-        from foammesh.view.main_window.clear_area import avoid_rect
         blockers = list(clear.float_blockers(self.legend)) + [model]
-        free = avoid_rect(rect, clear.clearRect(), blockers)
+        free = avoid_rect(rect, room, blockers)
         if any(free.intersects(block) for block in blockers):
             return moved
         return free

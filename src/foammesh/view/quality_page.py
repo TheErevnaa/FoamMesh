@@ -23,10 +23,11 @@ from foammesh.core import display_unit
 from foammesh.view.main_window.flow_layout import FlowLayout
 
 from foammesh.view.gmsh_run_readout import GmshOptionsTier, GmshRunReadout
+from foammesh.view.qualification_pages import LayerRecord
 from foammesh.view.quality_panels import (
     CheckHighlightsPanel, _CheckMeshGroup)
 from foammesh.view.workflow_controls.checkmesh_findings import (
-    CheckMeshFindings)
+    CheckMeshFindings, fit_table_to_rows)
 from foammesh.view.workflow_controls.task_page import EngineTaskPage
 
 #: engine id -> the class that supplies that engine's Quality items.
@@ -125,7 +126,7 @@ class QualityItems:
             panel=group)
 
 
-class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
+class QualityPage(LayerRecord, GmshRunReadout, GmshOptionsTier, EngineTaskPage):
     """``<engine>.qa``: how the mesh is checked, and what the check found."""
 
     engine_id = 'snappy'
@@ -185,6 +186,11 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
         self._findings = CheckMeshFindings(
             self._client, self, check=self._items.findings_check())
         layout.addWidget(self._findings)
+        # DP-9616. The table was on the summary of the checks alone, a page no
+        # step opens.
+        layout.addWidget(self._buildLayerBox())
+        self._layerTable.setObjectName('qualityLayers')
+        self._layerBox.setVisible(False)
         self._items.mount_findings_extras(layout)
         self._check = self.adoptPanel(_CheckMeshGroup(self._client))
         self._items.mount_check(layout, self._check)
@@ -219,7 +225,7 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
         step the mesh locks, which is every Quality step once it is checked.
         Naming only the threshold editors left Run checkMesh held."""
         return (any(widget is getattr(self, name, None) for name in (
-                    '_runCheckMesh', '_findings', '_highlights',
+                    '_runCheckMesh', '_findings', '_highlights', '_layerTable',
                     *self._items.live_when_locked))
                 or super()._stays_live_when_locked(widget))
 
@@ -246,9 +252,20 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
             panel = getattr(self, name, None)
             if panel is not None:
                 panel.refresh()
+        self.refreshLayers()
         self._items.refresh()
         self._sayAvailability()
         self._offerTargetCheck()
+
+    def refreshLayers(self) -> None:
+        """The layers of the mesh, shown when it has a record of any."""
+        super().refreshLayers()
+        table = getattr(self, '_layerTable', None)
+        if table is None:
+            return
+        fit_table_to_rows(table)
+        self._layerBox.setVisible(
+            table.rowCount() > 0 and not self.meshIsMissing())
 
     def meshIsMissing(self) -> bool:
         """DP-7719. Whether the case has no polyMesh, which is what checkMesh
@@ -316,6 +333,8 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
                     getattr(result, 'message', '') or payload.get('reason')
                     or self.tr('The check could not run.')))
                 self._qaNote.setVisible(True)
+                if payload.get('under_way'):
+                    self._noteEndsWith(payload['under_way'])
             self._setCheckButtons(True)
             self.refresh_status()
 
@@ -353,6 +372,31 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
             self._setCheckButtons(True)
             raise
 
+    def _noteEndsWith(self, operation: str) -> None:
+        """DP-9021. "Undo is still under way" goes when that Undo ends."""
+        from foammesh.core.facade.typed_values import putting_back
+        from foammesh.view.main_window.window_ties import later
+
+        said, session = self._qaNote.text(), self._client.session()
+
+        def go() -> None:
+            try:
+                if self._qaNote.text() == said:
+                    self.sayLimits({})
+            except RuntimeError:                      # the page was closed
+                pass
+
+        def ended(command, _result=None, _error=None) -> None:
+            if command.operation == operation:
+                forget()
+                go()
+
+        if putting_back(session):
+            forget = session.observe_command_lifecycle(
+                lambda _command: None, ended)
+        else:              # it ended meanwhile: time to read the line
+            later(self, 5000, go)
+
     def _setCheckButtons(self, enabled: bool) -> None:
         self._runCheckMesh.setEnabled(bool(enabled))
         self._items.set_busy(not enabled)
@@ -368,6 +412,7 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
             return
         self._sayAvailability()
         self._findings.refresh()
+        self.refreshLayers()
         self._items.refresh()
         self._offerTargetCheck()
 

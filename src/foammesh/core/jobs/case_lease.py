@@ -17,7 +17,10 @@ mirrored to ``<case>/foammesh/lease.json`` so another FoamMesh process (the
 CLI, a second GUI) sees them, and so a crash leaves evidence behind. A holder
 whose process is dead is reclaimed on the next acquisition and reported;
 whatever it half wrote is Plan 35's run records' business (the recovery gate
-restores it before any new run starts).
+restores it before any new run starts). A holder on another computer cannot
+be asked whether it still runs, so it keeps the case until a person takes the
+case over (:func:`take_over`); each holder renews its entry every minute, and
+the refusal says when it last did.
 
 The lease is re-entrant inside one logical flow: an asyncio task (or thread
 started through ``asyncio.to_thread``) that already holds the case may take it
@@ -35,7 +38,7 @@ import os
 import socket
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -57,6 +60,12 @@ POLL_SECONDS = 0.05
 #: How long a mutation waits for readers (a running check) before it is
 #: refused with :class:`CaseBusyError`.
 DEFAULT_WAIT_SECONDS = 120.0
+#: How often a holder says that it is still at work.
+RENEW_SECONDS = 60.0
+#: Another computer is waited for no longer than this, and not at all when it
+#: gave no sign for :data:`SILENT_SECONDS`: the person is asked instead.
+OTHER_COMPUTER_WAIT_SECONDS = 10.0
+SILENT_SECONDS = 180.0
 
 
 class CaseBusyError(RuntimeError):
@@ -99,11 +108,14 @@ class LeaseHolder:
     #: (``psutil.Process.create_time``), so a pid Windows has since given to
     #: another process is not taken for the holder.
     pid_started: float | None = None
+    #: When the holder last renewed its entry; ``None`` before the first time.
+    seen_at: str | None = None
 
     def to_dict(self) -> dict:
         return {'token': self.token, 'mode': self.mode, 'operation': self.operation,
                 'pid': self.pid, 'host': self.host, 'acquired_at': self.acquired_at,
-                'run_id': self.run_id, 'pid_started': self.pid_started}
+                'run_id': self.run_id, 'pid_started': self.pid_started,
+                'seen_at': self.seen_at}
 
     @classmethod
     def from_dict(cls, data: dict) -> 'LeaseHolder | None':
@@ -115,7 +127,8 @@ class LeaseHolder:
             return cls(str(data['token']), mode, str(data.get('operation') or ''),
                        int(data['pid']), str(data.get('host') or ''),
                        str(data.get('acquired_at') or ''), data.get('run_id'),
-                       None if started is None else float(started))
+                       None if started is None else float(started),
+                       str(data['seen_at']) if data.get('seen_at') else None)
         except (KeyError, TypeError, ValueError):
             return None
 
@@ -174,8 +187,19 @@ def _own_start() -> float | None:
     return _OWN_START[0]
 
 
+def _elsewhere(host) -> bool:
+    """Whether *host* names a computer other than this one."""
+    return bool(host) and str(host) != _host()
+
+
+def on_other_computers(holders) -> list[dict]:
+    """Those of *holders* (their dicts) that are on another computer."""
+    return [dict(item) for item in holders or ()
+            if isinstance(item, dict) and _elsewhere(item.get('host'))]
+
+
 def _alive(holder: LeaseHolder) -> bool:
-    if holder.host and holder.host != _host():
+    if _elsewhere(holder.host):
         # A holder on another machine (a shared drive) cannot be probed:
         # it is assumed alive rather than reclaimed from under it.
         return True
@@ -256,6 +280,44 @@ def _held_in_flow(key: str) -> list[tuple[str, str]]:
             if held_key == key and token in live]
 
 
+def _moment(stamp) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(str(stamp).replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone()
+
+
+def _said(moment: datetime, beside: datetime | None = None) -> str:
+    """The time of *moment*, with the day unless that is the one *beside* it."""
+    beside = beside or datetime.now().astimezone()
+    if moment.date() == beside.date():
+        return moment.strftime('%H:%M')
+    year = '' if moment.year == datetime.now().year else f' {moment.year}'
+    return f'{moment.day} {moment.strftime("%b")}{year} {moment.strftime("%H:%M")}'
+
+
+def other_computer_text(holder: dict) -> str:
+    """``OLD-PC has been working on this case since 26 Dec 14:05, last sign
+    of life 14:07``, for a holder on another computer."""
+    text = f'{holder.get("host")} has been working on this case'
+    since, seen = (_moment(holder.get(name)) for name in ('acquired_at', 'seen_at'))
+    if since is not None:
+        text += f' since {_said(since)}'
+    if seen is not None:
+        text += f', last sign of life {_said(seen, since)}'
+    return text
+
+
+def _silent(holder: LeaseHolder) -> bool:
+    """Whether a holder on another computer gave no sign for some minutes."""
+    seen = _moment(holder.seen_at or holder.acquired_at)
+    return (seen is None or abs((datetime.now().astimezone() - seen)
+                                .total_seconds()) > SILENT_SECONDS)
+
+
 def _describe(holders: list[LeaseHolder]) -> str:
     return ', '.join(f'{holder.operation or "an operation"} ({holder.mode}, pid {holder.pid})'
                      for holder in holders)
@@ -276,6 +338,7 @@ def _try_acquire(case_path, mode: str, operation: str, run_id: str | None):
         local = _REGISTRY.setdefault(key, {})
         reclaimed: list[dict] = []
         durable = True
+        granted = None
         try:
             with _file_guard(path):
                 stored = _read_file(path)
@@ -291,11 +354,12 @@ def _try_acquire(case_path, mode: str, operation: str, run_id: str | None):
                 conflicts = _conflicts(mode, others + foreign)
                 if conflicts:
                     if reclaimed:
-                        _write_file(path, list(local.values()) + foreign)
+                        with contextlib.suppress(OSError):
+                            _write_file(path, list(local.values()) + foreign)
                     return None, conflicts
-                holder = LeaseHolder(uuid4().hex, mode, operation, os.getpid(), _host(),
-                                     _now(), run_id, _own_start())
-                local[holder.token] = holder
+                granted = LeaseHolder(uuid4().hex, mode, operation, os.getpid(), _host(),
+                                      _now(), run_id, _own_start())
+                local[granted.token] = granted
                 _write_file(path, list(local.values()) + foreign)
         except CaseBusyError:
             raise
@@ -304,18 +368,25 @@ def _try_acquire(case_path, mode: str, operation: str, run_id: str | None):
             # inside this process, it just leaves no crash evidence.
             durable = False
             logger.warning('case lease for %s is not durable: %s', case_path, error)
-            others = [holder for token, holder in local.items() if token not in own_tokens]
-            conflicts = _conflicts(mode, others)
-            if conflicts:
-                return None, conflicts
-            holder = LeaseHolder(uuid4().hex, mode, operation, os.getpid(), _host(),
-                                 _now(), run_id, _own_start())
-            local[holder.token] = holder
+            if granted is None:
+                # DP-9476. Not when the write failed: the holder is in the
+                # registry by then. A second one was given back alone, and
+                # the first held the case until the program was closed.
+                conflicts = _conflicts(mode, [
+                    entry for token, entry in local.items()
+                    if token not in own_tokens])
+                if conflicts:
+                    return None, conflicts
+                granted = LeaseHolder(
+                    uuid4().hex, mode, operation, os.getpid(), _host(),
+                    _now(), run_id, _own_start())
+                local[granted.token] = granted
         if reclaimed:
             logger.warning('reclaimed the case lease from dead holders: %s',
                            _describe([LeaseHolder.from_dict(item) for item in reclaimed]))
-        grant = LeaseGrant(str(case_path), mode, operation, holder.token, reclaimed=reclaimed)
+        grant = LeaseGrant(str(case_path), mode, operation, granted.token, reclaimed=reclaimed)
         grant.durable = durable  # type: ignore[attr-defined]
+        _keep_renewing()
         return grant, None
 
 
@@ -339,7 +410,65 @@ def _release(case_path, grant: LeaseGrant) -> None:
                            case_path, error)
 
 
+_RENEWER: list[threading.Thread] = []
+
+
+def _keep_renewing() -> None:
+    """Start the thread that renews what this process holds, if none runs.
+    The caller has the registry's lock."""
+    if not _RENEWER:
+        _RENEWER.append(threading.Thread(
+            target=_renewing, name='foammesh-case-lease', daemon=True))
+        _RENEWER[0].start()
+
+
+def _renewing() -> None:
+    while True:
+        time.sleep(RENEW_SECONDS)
+        with _REGISTRY_LOCK:
+            if not _REGISTRY:
+                _RENEWER.clear()
+                return
+            cases = list(_REGISTRY)
+        for case in cases:
+            renew(case)
+
+
+def renew(case_path) -> None:
+    """Write down that this process's holders of the case are still at work.
+
+    Only for an entry that is still in the file: one another computer has
+    taken over is not put back.
+    """
+    path = lease_path(case_path)
+    with _REGISTRY_LOCK:
+        local = _REGISTRY.get(_key(case_path), {})
+        if not local:
+            return
+        try:
+            with _file_guard(path):
+                stored = _read_file(path)
+                if any(holder.token in local for holder in stored):
+                    now = _now()
+                    _write_file(path, [
+                        replace(holder, seen_at=now)
+                        if holder.token in local else holder
+                        for holder in stored])
+        except (OSError, CaseBusyError) as error:
+            logger.debug('the case lease of %s was not renewed: %s',
+                         case_path, error)
+
+
 def _busy(case_path, mode: str, operation: str, conflicts) -> CaseBusyError:
+    far = on_other_computers(holder.to_dict() for holder in conflicts)
+    if far:
+        # DP-9518. This gave an operation and a process number, and nothing
+        # on this computer could be waited for or stopped.
+        return CaseBusyError(
+            f'The computer {other_computer_text(far[0])}. If it no longer '
+            'is, take the case over, then try again.',
+            holders=[holder.to_dict() for holder in conflicts],
+            case_path=case_path)
     return CaseBusyError(
         f'{operation or "This operation"} cannot {"change" if mode == EXCLUSIVE else "read"} '
         f'the case while {_describe(conflicts)} holds it. Wait for it to finish or stop it, '
@@ -388,7 +517,8 @@ async def acquire(case_path, mode: str, operation: str, *, run_id: str | None = 
 
     ``timeout=0`` refuses at once; ``None`` waits indefinitely.
     """
-    deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+    began = time.monotonic()
+    deadline = None if timeout is None else began + max(0.0, timeout)
     while True:
         (grant, conflicts), cancel = await _whole(
             _try_acquire, case_path, mode, operation, run_id)
@@ -398,6 +528,11 @@ async def acquire(case_path, mode: str, operation: str, *, run_id: str | None = 
             raise cancel
         if grant is not None:
             break
+        if deadline is not None:
+            far = [holder for holder in conflicts if _elsewhere(holder.host)]
+            if far:
+                deadline = (0.0 if all(map(_silent, far)) else min(
+                    deadline, began + OTHER_COMPUTER_WAIT_SECONDS))
         if deadline is not None and time.monotonic() >= deadline:
             raise _busy(case_path, mode, operation, conflicts)
         await asyncio.sleep(POLL_SECONDS)
@@ -446,6 +581,29 @@ def reclaim(case_path) -> list[dict]:
                     dropped.append(holder.to_dict())
             if dropped:
                 _write_file(path, kept)
+    return dropped
+
+
+def take_over(case_path) -> list[dict]:
+    """Drop the holders on other computers; return them.
+
+    For a case whose other computer crashed, was renamed, or worked on
+    another copy of it. Only a person can know that, so nothing calls this
+    without having been told to.
+    """
+    path = lease_path(case_path)
+    if not path.exists():
+        return []
+    with _REGISTRY_LOCK, _file_guard(path):
+        stored = _read_file(path)
+        kept = [holder for holder in stored if not _elsewhere(holder.host)]
+        dropped = [holder.to_dict() for holder in stored
+                   if _elsewhere(holder.host)]
+        if dropped:
+            _write_file(path, kept)
+    if dropped:
+        logger.warning('the case %s was taken over from %s', case_path,
+                       ', '.join(str(item['host']) for item in dropped))
     return dropped
 
 

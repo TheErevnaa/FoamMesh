@@ -574,6 +574,9 @@ def _bounds(points: list[tuple[float, float, float]], unit: str) -> MeshBounds:
 
 
 _NAMED_BLOCK = re.compile(rf'(?m)^\s*({WORD})\s*\{{([^{{}}]*)\}}')
+#: DP-9632. A face zone whose flips are all one is ``flipMap 485{false};``.
+_ZONE_BLOCK = re.compile(
+    rf'({WORD})\s*\{{((?:[^{{}}]++|\{{[^{{}}]*+\}})*+)\}}')
 
 
 def _parse_named_blocks(text: str | None, *, boundary=False) -> list[BoundaryPatch]:
@@ -589,11 +592,11 @@ def _parse_named_blocks(text: str | None, *, boundary=False) -> list[BoundaryPat
 
 def _parse_zones(text: str | None, kind: str) -> list[MeshZone]:
     zones = []
-    for name, content in _NAMED_BLOCK.findall(_list_content(text)):
+    for name, content in _ZONE_BLOCK.findall(_list_content(text)):
         # DP-6423: OpenFOAM writes ``cellLabels List<label> 2(0 1);``.
         size_match = re.search(
             r'\b(?:cellLabels|faceLabels|pointLabels|labels)\s+'
-            r'(?:List<\w+>\s*)?(\d+)\s*\(', content)
+            r'(?:List<\w+>\s*)?(\d+)\s*[({;]', content)
         zones.append(MeshZone(name, kind, int(size_match.group(1)) if size_match else None))
     return zones
 

@@ -197,11 +197,11 @@ class GmshLaunchProfile:
         if not windows.is_absolute() or not windows.drive:
             raise GmshProfileError(
                 'WSL Gmsh execution requires an absolute Windows drive path')
-        if windows.drive.startswith('\\\\'):
-            raise GmshProfileError(
-                'UNC paths require an explicit local-copy workspace profile')
         # DP-1440. OpenFOAM refuses a space or a quote in a path.
-        from foammesh.core.wsl_paths import WslPathError, runtime_path
+        from foammesh.core.wsl_paths import (
+            WslPathError, runtime_path, share_refusal)
+        if share_refusal(path):
+            raise GmshProfileError(share_refusal(path))
         try:
             return runtime_path(
                 path, distribution=self.distribution,

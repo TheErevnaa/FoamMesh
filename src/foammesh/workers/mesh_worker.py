@@ -62,6 +62,8 @@ CHECK_HIGHLIGHT_OPERATIONS = ('quality.check_highlights',)
 #: DP-2741: the live deviation measurement
 #: (``core.quality.geometry_fidelity.live_worker``), off the window's GIL.
 DEVIATION_OPERATIONS = ('quality.live_deviation',)
+#: The cells on the walls (``core.quality.layer_heights``).
+LAYER_OPERATIONS = ('quality.layer_heights',)
 #: Test and support operations: they exercise the transport, never a case.
 DIAGNOSTIC_OPERATIONS = ('diag.allocate', 'diag.crash', 'diag.sleep',
                          'diag.echo')
@@ -265,6 +267,10 @@ def run_operation(operation: str, args: dict) -> dict:
         from foammesh.core.quality.geometry_fidelity import live_worker
 
         return live_worker.run(args)
+    if operation in LAYER_OPERATIONS:
+        from foammesh.core.quality import layer_heights
+
+        return layer_heights.run(args)
     method = OPERATIONS.get(operation)
     if method is None:
         raise KeyError(f'the mesh worker does not run {operation!r}')

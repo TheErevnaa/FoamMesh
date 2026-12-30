@@ -197,6 +197,8 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
             tabs.show(str(target))
         elif kind == 'action':
             from PySide6.QtGui import QAction
+            if not str(target or '').strip():
+                raise ValueError('name the menu action to press')
             action = next((a for a in window.findChildren(QAction)
                            if a.objectName() == str(target)), None)
             if action is None:

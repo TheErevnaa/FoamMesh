@@ -9,7 +9,9 @@ commits the change — never leaving an implicit, undocumented edit behind.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import re
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,9 +24,16 @@ from foammesh.core.jobs import (
     JobManager, JobRequest, JobResult, JobStatus, pipeline_cancel)
 from foammesh.core.jobs.pipeline_cancel import PipelineCancelled
 from foammesh.core.mesh import MeshRecoveryPoint, MeshRecoveryService
+from foammesh.support.utils import replace_retrying
 
 
 WRITE_FORMATS = ('ascii', 'binary')
+
+
+#: DP-9528. OpenFOAM leaves ``writeCompression`` aside for binary files.
+BINARY_IS_NOT_COMPRESSED = (
+    'OpenFOAM does not compress binary files, so they were written '
+    'uncompressed. Choose ASCII for compressed files.')
 
 
 def set_write_settings(control_dict_text: str, write_format: str, compression: bool) -> str:
@@ -52,6 +61,27 @@ def set_write_settings(control_dict_text: str, write_format: str, compression: b
         else:
             text = text + ('' if text.endswith('\n') else '\n') + entry
     return text
+
+
+def unpack_zones(poly_mesh: Path) -> None:
+    """DP-9631. ``foamFormatConvert`` writes the zones only when it converts to
+    ASCII, so after compressed ASCII they stayed compressed in a binary mesh.
+    A plain one is the one OpenFOAM reads, and is kept."""
+    for name in ('cellZones', 'faceZones', 'pointZones'):
+        packed, plain = poly_mesh / f'{name}.gz', poly_mesh / name
+        if not packed.is_file():
+            continue
+        if not plain.is_file():
+            partial = poly_mesh / f'{name}.partial'
+            try:
+                partial.write_bytes(gzip.decompress(packed.read_bytes()))
+                replace_retrying(partial, plain)
+            except (EOFError, zlib.error, gzip.BadGzipFile) as error:
+                raise ValueError(f'{packed.name} could not be read: {error}'
+                                 ) from error
+            finally:
+                partial.unlink(missing_ok=True)
+        packed.unlink()
 
 
 @dataclass(frozen=True)
@@ -99,6 +129,7 @@ class FoamFormatConvertService:
         to: a Cancel up to the end of the program gives the files back."""
         if not self._utility:
             raise ValueError('foamFormatConvert is not available')
+        compression = bool(compression) and write_format != 'binary'
         case = Path(case_path).resolve()
         control_dict = case / 'system' / 'controlDict'
         if not control_dict.is_file():
@@ -155,6 +186,8 @@ class FoamFormatConvertService:
                 classification = classify_case(case)
                 if classification.poly_mesh_path is None:
                     raise ValueError('conversion completed without a complete constant/polyMesh')
+                if write_format == 'binary':
+                    unpack_zones(case / 'constant' / 'polyMesh')
                 return fingerprint_poly_mesh(classification.poly_mesh_path)
             after = await asyncio.to_thread(converted)
         except (OSError, ValueError) as error:

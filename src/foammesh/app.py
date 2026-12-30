@@ -27,7 +27,7 @@ from foammesh.core.case import (
 )
 from foammesh.core import display_unit
 from foammesh.core.geometry import surface_work
-from foammesh.core.jobs import JobManager
+from foammesh.core.jobs import JobManager, pipeline_cancel
 from foammesh.core.project import Event, EventBus
 from foammesh.core.facade import CaseSession, FoamMeshFacade
 from foammesh.view.facade_client import DesktopFacadeClient
@@ -623,8 +623,11 @@ class App(QObject):
         try:
             found = self._projectManager.classifyCase(path.resolve())
             if found.poly_mesh_path is not None:
-                mesh_guard.read_aside(path, lambda: fingerprint_poly_mesh(
-                    found.poly_mesh_path))
+                from foammesh.core.quality.of_this_mesh import read_ahead
+
+                mesh_guard.read_aside(path, lambda: (
+                    fingerprint_poly_mesh(found.poly_mesh_path),
+                    read_ahead(path)))
         except Exception:  # noqa: BLE001 - the open itself says what is wrong
             pass
 
@@ -788,8 +791,19 @@ class App(QObject):
                 and metadata.workflow is WorkflowMode.NONE):
             # DP-2811: a mesh Run to end published before DP-2748 recorded
             # nothing; its run manifest is the proof it is the workflow's own.
-            metadata = adopt_unrecorded_workflow_mesh(self._project.path) or metadata
-        self._workflowResolution = resolve_workflow(metadata, fingerprint)
+            # DP-9475. A run may have recorded it since it was read above.
+            metadata = (adopt_unrecorded_workflow_mesh(self._project.path)
+                        or load_case_metadata(self._project.path))
+        resolution = resolve_workflow(metadata, fingerprint)
+        if (resolution.workflow is WorkflowMode.MESH_EXTERNAL
+                and previous_mode is not WorkflowMode.MESH_EXTERNAL
+                and metadata is not None
+                and metadata.workflow is WorkflowMode.NONE
+                and pipeline_cancel.current(self._project.path) is not None):
+            # DP-9475. The mesh is the running run's own, which records it
+            # when it ends; the window reads the case again then.
+            return
+        self._workflowResolution = resolution
         if self._workflowResolution.workflow is not previous_mode:
             self._events.publish(
                 Event.WORKFLOW_MODE_CHANGED, case_id=str(self._project.path),
@@ -810,6 +824,8 @@ class App(QObject):
             mesh = classify_case(project.path).poly_mesh_path
             if mesh is not None:
                 fingerprint_poly_mesh(mesh)     # kept for the read below
+                from foammesh.core.quality.of_this_mesh import read_ahead
+                read_ahead(project.path)
 
         while self._project is project:
             try:

@@ -42,6 +42,10 @@ TOOLS = (
 )
 
 
+NOT_PARTITIONED = ('This mesh has not been partitioned by the Partition step '
+                   '(a plugin view does not count).')
+
+
 class GmshToolDock:
     """The state and actions of the Gmsh tool dock."""
 
@@ -207,21 +211,26 @@ class GmshToolDock:
 
     def point_count(self) -> int:
         """How many points Build solid and Place points have made."""
+        return sum(step.op_id == 'point' for step in self._steps())
+
+    def _steps(self) -> list:
+        """DP-9569. The steps of the build. Every message of the panel asks,
+        so nothing here may wait for the Gmsh session."""
+        controller = self.controller()
         try:
-            steps = self._builder().steps
+            return [] if controller is None else controller.build_steps()
         except Exception:                                  # noqa: BLE001
-            return 0
-        return sum(step.op_id == 'point' for step in steps)
+            return []
 
     def can_undo_point(self) -> bool:
         """Whether the last command run on the model made a point."""
         from foammesh.core.gmsh.geometry_build import SCRIPT_TITLES
         from foammesh.core.gmsh.session import read_op_log
         try:
-            builder = self._builder()
-            if not builder.steps or builder.steps[-1].op_id != 'point':
+            steps = self._steps()
+            if not steps or steps[-1].op_id != 'point':
                 return False
-            case = builder.case_path
+            case = self.controller().case_path
             for entry in reversed(read_op_log(case) if case else []):
                 if entry.get('op') == 'session.build':
                     return True
@@ -263,13 +272,21 @@ class GmshToolDock:
         if on and panel is not None and hasattr(panel, 'showColoured') \
                 and panel.source() is None:
             # DP-9309. Nothing is drawn to colour yet: draw it first.
-            panel.showColoured(want)
+            refusals = []
+
+            def refused(reason=''):
+                # DP-9579. Now, or once the mesh is read beside the window.
+                refusals.append(reason)
+                self._say(reason or NOT_PARTITIONED)
+
+            panel.showColoured(want, refused)
+            if refusals:
+                return False
             self._say('Mesh colour: by partition.')
             return True
         index = combo.findData(want)
         if index < 0:
-            self._say('This mesh has not been partitioned by the Partition '
-                      'step (a plugin view does not count).' if on else
+            self._say(NOT_PARTITIONED if on else
                       'Colour by entity is not offered for this mesh.')
             return False
         combo.setCurrentIndex(index)

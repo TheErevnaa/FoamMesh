@@ -60,6 +60,9 @@ class CadPanel(QWidget):
 
         box = QGroupBox(self.tr('Tessellation'))
         form = QFormLayout(box)
+        # DP-9020. The number boxes of Windows 11 are wider: beside their
+        # names they made the page wider than its column.
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self._linear = ModelLengthBox(minimum=1e-6, maximum=10.0, step=1e-4)
         self._linear.setObjectName('cadLinearDeflection')
         # DP-520, DP-7926. Metres to the import and the repair route; shown

@@ -12,12 +12,13 @@ from vtkmodules.vtkFiltersCore import vtkAppendPolyData, vtkGenerateIds, vtkFeat
 from vtkmodules.vtkFiltersGeometry import vtkGeometryFilter
 from vtkmodules.vtkFiltersModeling import vtkSelectEnclosedPoints
 from vtkmodules.vtkFiltersVerdict import vtkCellSizeFilter
-from vtkmodules.vtkIOGeometry import vtkSTLReader, vtkOBJReader
+from vtkmodules.vtkIOGeometry import vtkSTLReader
 from vtkmodules.util.numpy_support import vtk_to_numpy
 
 from foammesh.core.geometry.importers.base import refuse_unreadable
+from foammesh.core.geometry.importers.obj_importer import obj_polydata
 from foammesh.core.geometry.importers.stl_importer import (
-    readable_stl, written_names)
+    readable_stl, refuse_misread, written_names)
 from foammesh.core.mesh.bent_faces import filled_right
 
 
@@ -302,13 +303,8 @@ class StlImporter:
         return regionedData, edges, conn.GetNumberOfExtractedRegions()
 
     def _loadOBJFile(self, path: Path, sanitizeName):
-        reader = vtkOBJReader()
-        reader.SetFileName(str(path))
-        reader.Update()
-        refuse_unreadable(reader.GetOutput(), path.name)       # DP-8864
-
         cleanFilter = vtkCleanPolyData()
-        cleanFilter.SetInputData(reader.GetOutput())
+        cleanFilter.SetInputData(obj_polydata(path))           # DP-9581
         cleanFilter.Update()
 
         cellSizeFilter = vtkCellSizeFilter()
@@ -330,6 +326,8 @@ class StlImporter:
         surf: vtkPolyData = filled_right(geometry.GetOutput())   # DP-8665
         numCells = surf.GetNumberOfCells()
 
+        if not numCells:
+            raise ValueError(f'{path.name} holds no surface')
         fName = sanitizeName(path.stem)
         self._addArray(surf, 'fIndex', fName, numCells)
         sName = ''
@@ -360,6 +358,7 @@ class StlImporter:
             reader.SetFileName(str(readable))
             reader.Update()
         refuse_unreadable(reader.GetOutput(), Path(path).name)  # DP-8864
+        refuse_misread(reader.GetOutput(), names, Path(path).name)
 
         cleanFilter = vtkCleanPolyData()
         cleanFilter.SetInputData(reader.GetOutput())

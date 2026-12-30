@@ -194,6 +194,15 @@ class StageBase:
         #: boundary could outvote. ``None`` is a size the runner cannot read
         #: off the row (a MathEval expression).
         self.background_sizes: list[tuple[str, float | None]] = []
+        #: DP-9484. ``{field: (its own size, the size it gives elsewhere)}``;
+        #: ``None`` elsewhere: it gives none there.
+        self.field_sizes: dict[int, tuple] = {}
+        #: DP-9481. The sizes set on curves and at points.
+        self.sized_curves: dict[int, float] = {}
+        self.sized_points: dict[int, float] = {}
+        #: What each size control asked for, and of what:
+        #: ``(control, 'volume' | 'surface' | 'curve' | 'point', tags, size)``.
+        self.asked_sizes: list[tuple] = []
         #: Every curve a transfinite control put a node count on, and what it
         #: asked for. Read back after meshing, because Gmsh answers a
         #: structured request it cannot honour by meshing unstructured

@@ -120,7 +120,8 @@ OPERATIONS = (
         summary='The recovery offer bar and the protection bar as shown. '
                 'action restore brings the unsaved changes back, discard '
                 'opens the last saved state, show lists what changed '
-                '(changes_text).',
+                '(changes_text). restore and discard are refused while '
+                'something is running (interaction_busy).',
         parameters_schema=_schema(
             action={'type': 'string',
                     'enum': ['restore', 'discard', 'show']})),
@@ -131,7 +132,7 @@ OPERATIONS = (
                 'Restart WSL runtime and Shut down WSL controls. Restart '
                 'and shutdown stop programs, so they need confirm=true; '
                 'without it the refusal carries the question the window '
-                'asks.',
+                'asks. Answers during a mesh run too.',
         parameters_schema=_schema(
             action={'type': 'string',
                     'enum': ['retry', 'restart', 'shutdown']},
@@ -179,8 +180,8 @@ OPERATIONS = (
     OperationDescriptor(
         'window.save_as', 'File → Save as', 'case',
         ImpactClass.READ,
-        summary='Save the FoamMesh state as a new project as File → '
-                'Save as does (native geometry and mesh files are not '
+        summary='Save the settings and the geometry as a new case as File → '
+                'Save settings to new case does (the mesh is not '
                 'copied); open_copy opens the copy afterwards. A path '
                 'ending .foammesh (<project>/FoamMesh/<model>-vN.foammesh) '
                 'is written as a version file; answers saved, path, '
@@ -229,11 +230,20 @@ OPERATIONS = (
         'case', ImpactClass.READ,
         summary='Whether the two faces of a coincident interface pair '
                 'touch, the question OK would ask if they do not, and the '
-                'touching pair the prepared geometry proposes instead.',
+                'touching pair the prepared geometry proposes instead. A '
+                'cyclic pair that is translational or rotational is checked '
+                'by its shift or turn (periodic). Takes the fields of the '
+                'pair.',
         parameters_schema=_schema(
             ('master_scope_token', 'slave_scope_token'),
             master_scope_token=_STRING, slave_scope_token=_STRING,
-            transform=_STRING, match_tolerance=_NUMBER)),
+            transform=_STRING, match_tolerance=_NUMBER, coupling=_STRING,
+            # DP-9695. The whole row, as the table's OK hands it over.
+            name=_STRING, enabled=_BOOL, form={'type': ['string', 'null']},
+            **{f'{part}_{axis}': _NUMBER for part in (
+                'translation', 'rotation_centre', 'rotation_axis')
+               for axis in 'xyz'},
+            rotation_angle_degrees=_NUMBER)),
     OperationDescriptor(
         'snappy.exclude_points.findings', 'Exclusion point findings',
         'case', ImpactClass.READ,

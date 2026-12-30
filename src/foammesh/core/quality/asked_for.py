@@ -24,8 +24,12 @@ Judged against the project, for a snappy mesh:
   as the run recorded it;
 * a narrow part of the geometry, a fin or a gap, has cells (DP-8245, `narrow`):
   the mesher takes a place out where fewer than two fit;
+* a body the fluid goes round is left out of the mesh, and not half filled
+  with cells (`shrunk`);
 * no region holds faces of another region's boundary that the export cannot
   give to its own (DP-8948, `core/mesh/stray_faces`);
+* a fan, porous jump, blocking baffle or interface has the area of its model
+  (`shrunken_sheets`): only mentioned;
 * a mesh asked for round the model has the far-field patch (DP-8364): one
   without it is the inside of the model;
 * a body typed cell zone has its zone in the mesh, with cells (DP-8034,
@@ -49,6 +53,7 @@ BOUNDARY_PREFIX = 'boundary missing from the mesh: '
 ZONE_PREFIX = 'cell zone without cells: '
 SHAPE_PREFIX = 'cell zone is not its body: '
 NARROW_PREFIX = 'narrow part missing from the mesh: '
+BODY_PREFIX = 'body not whole in the mesh: '
 STRAY_PREFIX = 'boundary of another region: '
 NONE_PREFIX = f'{REGION_PREFIX}none of the imported boundaries is in the mesh'
 
@@ -75,6 +80,86 @@ UNUSED = ('no meshed region borders it, or it is smaller than the cells there',
 #: missed at level 3, as only cells its surface is found in are refined.
 FINER = ('use a smaller base cell size or a volume refinement round it',
          'use a smaller base cell size or a volume refinement round them')
+
+
+#: The share of its area from which on a sheet has lost enough to be said.
+SHEET_SHARE = .03
+
+
+def shrunken_sheets(case_path, sheets) -> list:
+    """The *sheets* with less area in the mesh than in the model:
+    ``[{'name', 'mesh', 'model'}]`` in square metres, of the model's size.
+
+    MEASURED: a fan of 0.0400 m2 lost a sixth of its area while layers were
+    added, and the mesh was called Good. *sheets* are ``{'name', 'patch'}``
+    with the ``patch_uuid`` of an imported surface or the ``triangles`` of a
+    drawn one, and ``jump`` for one that is to have faces wherever it lies.
+    """
+    import numpy as np
+
+    from foammesh.core.geometry import thin_spaces
+    from foammesh.core.mesh import transform_record
+    from foammesh.core.mesh.poly_mesh_boundary import (
+        face_magsf, read_poly_mesh)
+    from foammesh.core.quality.thin_regions import memory_needed
+    from foammesh.support.resource_budget import memory_refusal
+
+    if not sheets:
+        return []
+    path = Path(case_path) / 'constant' / 'polyMesh'
+    if memory_refusal('comparing the area of the fans, baffles and '
+                      'interfaces', memory_needed(path)) is not None:
+        return []
+    shells = thin_spaces.of_the_case(case_path, {
+        row['patch_uuid']: row['patch_uuid'] for row in sheets
+        if row.get('patch_uuid')})
+    mesh = read_poly_mesh(path, layout_expectation='any')
+    zones = {zone.name: np.asarray(zone.labels) for zone in mesh.face_zones}
+    patches = {patch.name: patch for patch in mesh.patches}
+    # DP-7740. The geometry is where it was when the mesh was made.
+    scale = abs(float(np.linalg.det(np.asarray(
+        transform_record.load(case_path), dtype=float)[:3, :3]))) ** (2 / 3)
+    found = []
+    for row in sheets:
+        triangles = row.get('triangles')
+        if triangles is None:
+            held = None if shells is None else shells.of_patch.get(
+                row.get('patch_uuid'))
+            if held is None or not len(held):
+                continue
+            triangles = shells.corners[held]
+        triangles = np.asarray(triangles, dtype=float)
+        model = float(np.linalg.norm(np.cross(
+            triangles[:, 1] - triangles[:, 0],
+            triangles[:, 2] - triangles[:, 0]), axis=1).sum()) / 2
+        # A baffle is two patches of one area, and both may be in its zone.
+        faces = [np.asarray(mesh.patch_face_ids(patches[row['patch']]))
+                 if row['patch'] in patches else np.empty(0, np.int64)]
+        other = patches.get(f'{row["patch"]}_slave')
+        if other is None or other.end_face <= other.start_face:
+            faces.append(zones.get(row['patch'], np.empty(0, np.int64)))
+        faces = np.unique(np.concatenate(faces)).astype(np.int64)
+        if not model or not len(faces) and not row.get('jump'):
+            continue
+        area = float(face_magsf(mesh, faces).sum()) / scale \
+            if len(faces) else 0.0
+        if model - area >= SHEET_SHARE * model:
+            found.append({'name': row['name'], 'mesh': area, 'model': model})
+    return found
+
+
+def _sheet_text(row) -> str:
+    from foammesh.core import display_unit
+
+    def area(value):
+        if not value:
+            return 'no faces'
+        shown = display_unit.significant(
+            value / display_unit.metres_per_unit() ** 2, 3)
+        return f'{shown} {display_unit.current()}²'
+
+    return (f'{row["name"]} has {area(row["mesh"])} in the mesh, '
+            f'{area(row["model"])} in the model')
 
 
 def not_met(names, patches) -> list:
@@ -105,7 +190,87 @@ def absent(boundaries, patches, left_out=None) -> tuple:
     return missing, unused, meant, nothing
 
 
-def narrow(case_path, boundaries, patches, seeds, box=None) -> list:
+def boundary_faces(case_path):
+    """The boundary of the mesh for :func:`narrow` and :func:`shrunk`, or
+    ``None`` where memory is short."""
+    from foammesh.core.mesh.poly_mesh_boundary import read_poly_mesh_boundary
+    from foammesh.core.quality.thin_regions import memory_needed
+    from foammesh.support.resource_budget import memory_refusal
+
+    mesh = Path(case_path) / 'constant' / 'polyMesh'
+    if memory_refusal('looking for narrow parts without cells',
+                      memory_needed(mesh)) is not None:
+        return None
+    return read_poly_mesh_boundary(mesh, layout_expectation='any')
+
+
+def shrunk(case_path, boundaries, patches, seeds, box=None, outside=False,
+           faces=None) -> list:
+    """The bodies the fluid goes round that the mesh runs through, as
+    `thin_bodies.filled` lists them.
+
+    MEASURED: a post of 40 mm in cells of 57 mm came out as a sheet of two
+    faces, which is a boundary with faces and no narrow space, so nothing was
+    said. *outside*: an outer domain goes round the model. *faces* is
+    :func:`boundary_faces`, where it is read already.
+    """
+    import numpy as np
+
+    from foammesh.core.geometry import thin_bodies, thin_spaces
+    from foammesh.core.mesh import transform_record
+    from foammesh.core.quality.geometry_fidelity.distance import as_polydata
+
+    rows = {row['patch_uuid']: row for row in boundaries
+            if row.get('patch_uuid') and not row.get('apart')}
+    shells = thin_spaces.of_the_case(
+        case_path, {uuid: uuid for uuid in rows})
+    if shells is None or not shells.closed:
+        return []
+    faces = faces or boundary_faces(case_path)
+    if faces is None:
+        return []
+    counts = np.diff(faces.face_offsets)
+    first = np.repeat(faces.face_offsets[:-1], counts - 2)
+    within = np.arange(len(first)) - np.repeat(
+        np.cumsum(counts - 2) - (counts - 2), counts - 2)
+    corners = np.asarray(faces.face_vertices)
+    triangles = np.stack([corners[first], corners[first + within + 1],
+                          corners[first + within + 2]], axis=1)
+    back = np.linalg.inv(np.asarray(
+        transform_record.load(case_path), dtype=float))
+    skin = as_polydata(faces.points @ back[:3, :3].T + back[:3, 3], triangles)
+    found = []
+    for row in thin_bodies.filled(
+            shells, {uuid: uuid for uuid in rows}, seeds, skin, box, outside):
+        own = [rows[uuid] for uuid in row['name']]
+        # One with no face at all is missing, which is said elsewhere.
+        if row['share'] > thin_bodies.LOST and any(
+                item['patch'] in patches for item in own):
+            found.append(dict(row, name=[item['name'] for item in own]))
+    return found
+
+
+def _shrunk_text(row) -> tuple:
+    """The finding and the sentence of one row of :func:`shrunk`."""
+    from foammesh.core.display_unit import short_length
+
+    names = list(dict.fromkeys(row['name']))
+    name = names_text(names)
+    share = f'{100 * row["share"]:.0f} %'
+    fits = short_length(.99 * row['width'] / 4)
+    many = len(names) > 1
+    body = f'The body of {name}' if many else name
+    return (f'{BODY_PREFIX}{name} has cells in {share} of it and needs cells '
+            f'of {fits} or smaller round it',
+            f'{body} is not whole in the mesh: the cells fill {share} of it, '
+            f'where there should be none. It is {short_length(row["width"])} '
+            f'across, and four cells have to fit across it. Refine {name} '
+            f'and {"their" if many else "its"} edges to cells of {fits} or '
+            'smaller and mesh again; Accept anyway keeps the mesh as it is.')
+
+
+def narrow(case_path, boundaries, patches, seeds, box=None,
+           faces=None) -> list:
     """The narrow parts of the *boundaries* that the mesh has no cells in, as
     `thin_spaces.lost` lists them.
 
@@ -116,23 +281,19 @@ def narrow(case_path, boundaries, patches, seeds, box=None) -> list:
 
     from foammesh.core.geometry import thin_spaces
     from foammesh.core.mesh import transform_record
-    from foammesh.core.mesh.poly_mesh_boundary import read_poly_mesh_boundary
-    from foammesh.core.quality.thin_regions import memory_needed
-    from foammesh.support.resource_budget import memory_refusal
 
     names = {row['patch_uuid']: row['name'] for row in boundaries
              if row.get('patch_uuid') and not row.get('apart')
              and row['patch'] in patches}
     surfaces = {uuid: uuid for uuid in names}
-    mesh = Path(case_path) / 'constant' / 'polyMesh'
-    if not surfaces or not seeds or memory_refusal(
-            'looking for narrow parts without cells',
-            memory_needed(mesh)) is not None:
+    if not surfaces or not seeds:
+        return []
+    faces = faces or boundary_faces(case_path)
+    if faces is None:
         return []
     shells = thin_spaces.of_the_case(case_path, surfaces)
     if shells is None:
         return []
-    faces = read_poly_mesh_boundary(mesh, layout_expectation='any')
     counts = np.diff(faces.face_offsets)
     owner = np.repeat(np.arange(len(counts)), counts)
     centres = np.stack([np.bincount(
@@ -182,8 +343,9 @@ def _narrow_text(row) -> tuple:
 
 
 def assess(regions, *, boundaries=(), patches=None, empty_zones=(),
-           bodies=(), left_out=None, lost=(), narrow=(),
-           inside=False, narrow_space='', too_large='', without=()) -> dict:
+           bodies=(), left_out=None, lost=(), narrow=(), shrunk=(),
+           inside=False, narrow_space='', too_large='', without=(),
+           sheets=()) -> dict:
     """*regions* are `thin_regions.measure`'s rows (or ``None``), each with
     ``seeds`` and, for a seed inside a body, ``body`` and ``beyond`` (cells
     centred outside it). *boundaries* are ``{'name', 'patch', 'wall',
@@ -196,13 +358,15 @@ def assess(regions, *, boundaries=(), patches=None, empty_zones=(),
     `asked_zones.missing`: the bodies typed cell zone whose zone the mesh
     lacks, whatever the mesher was asked for (DP-8034). *lost* are the
     boundaries a Gmsh run says got no face (DP-8190).
-    *narrow* are the rows of :func:`narrow`. *narrow_space* says which region
+    *narrow* are the rows of :func:`narrow` and *shrunk* those of
+    :func:`shrunk`. *narrow_space* says which region
     the cells are too large for (`core/mesh/region_room`). *inside*: an outer domain was
     asked for, and the mesh has no far-field patch. *too_large* is what to set
     where a Gmsh size is too large for the model (DP-9015); it is filed as
     snappy's is, in `thin_regions`.
     *without* are the spaces the run was started without a region point in
-    (`core/mesh/spaces_left_out`).
+    (`core/mesh/spaces_left_out`). *sheets* are the rows of
+    :func:`shrunken_sheets`.
     """
     empty = spaces_left_out.sentence(list(without))             # DP-9186
     found = []
@@ -305,12 +469,14 @@ def assess(regions, *, boundaries=(), patches=None, empty_zones=(),
             'It lies inside the meshed bodies, belongs to no body, or lies '
             'on the same faces as another surface. Correct the geometry, its '
             'role or its purpose and mesh again; Accept anyway keeps the mesh without it.'))
+    found += map(_shrunk_text, shrunk)
     found += map(_narrow_text, narrow)
     return {'findings': [finding for finding, _text in found],
             'messages': [text for _finding, text in found],
             'missing': [*(row['name'] for row in missing), *lost] + apart,
             'unused': [row['name'] for row in unused] + apart,
             'not_met': apart,
+            **({'sheets': [dict(row) for row in sheets]} if sheets else {}),
             **({'without_cells': said} if (
                 said := empty if missing and not nothing
                 else spaces_left_out.sentence([
@@ -335,6 +501,11 @@ def sentences(assessment) -> list:
         many = len(unused) > 1
         said[0] += (f' If {"they were" if many else "it was"} to be meshed, '
                     f'{FINER[many]} and mesh again.')
+    if sheets := assessment.get('sheets'):
+        lies = 'they lie' if len(sheets) > 1 else 'it lies'
+        said.append(f'{"; ".join(map(_sheet_text, sheets))}. Use smaller '
+                    f'cells there, and check that {lies} wholly in the '
+                    'meshed space.')
     return said + ([without] if without else [])
 
 
@@ -407,7 +578,7 @@ def apply(result, assessment: dict | None) -> None:
 def is_finding(text) -> bool:
     return str(text or '').startswith(
         (REGION_PREFIX, BOUNDARY_PREFIX, ZONE_PREFIX, SHAPE_PREFIX,
-         NARROW_PREFIX, STRAY_PREFIX))
+         NARROW_PREFIX, BODY_PREFIX, STRAY_PREFIX))
 
 
 def may_be_accepted(text) -> bool:
@@ -415,4 +586,4 @@ def may_be_accepted(text) -> bool:
     case."""
     return str(text or '').startswith(
         (BOUNDARY_PREFIX, ZONE_PREFIX, SHAPE_PREFIX, NARROW_PREFIX,
-         STRAY_PREFIX))
+         BODY_PREFIX, STRAY_PREFIX))

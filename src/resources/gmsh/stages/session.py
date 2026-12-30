@@ -174,7 +174,7 @@ class SessionStageOperations:
         run = self._stage_run
         if run is None or not poor_cells.wanted(run.intent):
             return {}
-        return poor_cells.repair(self.gmsh)
+        return poor_cells.repair(self.gmsh, poor_cells.asked_heights(run))
 
     @contextmanager
     def _surface_algorithm_of_retry(self):
@@ -337,6 +337,7 @@ class SessionStageOperations:
         # (What an automatic field held is given back when it is set or off.)
         self._size_tags, self._native_tags, self._growth_tags = [], [], []
         self._user_background, self._combiner_tag = [], None
+        self._held_sizes, self._held_key = [], None
         self._user_aniso, self._growth = False, {}
         # DP-8177. And how they combine: Min is not sent to a new model, and
         # the Max of the model before took the largest size everywhere.
@@ -350,7 +351,7 @@ class SessionStageOperations:
         self._forget_stages()
         self._build_run, self._unmeshed_facets = None, False
         self._elements_split = False
-        self._point_tags = []
+        self._point_tags, self._point_asked = [], {}
         if getattr(self, '_auto', None):
             self._auto = {'field': None, 'held': self._auto['held']}
 
@@ -441,6 +442,8 @@ class SessionStageOperations:
             self._stage_applied.append(name)
             if name == 'volume_controls':
                 self._stage_take_background(run)
+            if name == 'curve_controls' and getattr(self, '_auto', None):
+                self._compose_background()                      # DP-9481
             if name == 'layers':
                 self._mark_layered()
         return self._stage_report(run)

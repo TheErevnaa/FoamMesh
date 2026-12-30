@@ -7,14 +7,16 @@ each opens without a nested event loop.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QLabel, QLineEdit,
+    QLabel, QLineEdit, QMessageBox,
 )
 
 from foammesh.core.gmsh.import_formats import WATCH_EXAMPLE
 from foammesh.view.theming.metrics import CompactDoubleSpinBox, unit_cell
-from widgets import async_dialog
+from widgets import async_dialog, async_message_box as messages
 
 
 def ask_watch(parent, pattern: str = '', interval: float = 1.0, *, then):
@@ -69,10 +71,26 @@ def ask_picture(parent, *, then):
             return
         for row in images.listing():
             if chosen.startswith(row['label'] + ' '):
-                then((name, row['id']))
+                chosen_format(name, row['id'])
                 return
         suffix = name.rsplit('.', 1)[-1] if '.' in name else 'png'
-        then((name, images.format_for(suffix).id))
+        chosen_format(name, images.format_for(suffix).id)
+
+    def chosen_format(name, format_id):
+        # DP-9548. The file window asked about the name it gives back; a file
+        # with the ending of the format may be another one that is there.
+        written = images.file_named(name, format_id)
+        if written == Path(name) or not written.exists():
+            then((str(written), format_id))
+            return
+        yes = QMessageBox.StandardButton.Yes
+        no = QMessageBox.StandardButton.No
+        messages.askQuestion(
+            parent, parent.tr('Save as picture'),
+            parent.tr('{0} is already there. Replace it?').format(
+                written.name), yes | no, no,
+            then=lambda answer: then(
+                (str(written), format_id) if answer == yes else None))
 
     async_dialog.getSaveFileName(
         parent, parent.tr('Save as picture'), 'view.png', picture_filter(),

@@ -497,12 +497,14 @@ def export_surface(controller, run_id: str, path) -> dict:
         points, tris = data['raw_points'], data['raw_tris']
     w = worker()
     normals = w.tri_normals(points, tris)
+    from foammesh.core.geometry.exact_points import digits
+    vertex = '  vertex ' + ' '.join([digits(points)] * 3)       # DP-9467
     lines = ['solid cvt_remesh']
     for tri, n in zip(tris, normals):
         lines.append('facet normal %.9g %.9g %.9g' % tuple(n))
         lines.append(' outer loop')
         for v in tri:
-            lines.append('  vertex %.9g %.9g %.9g' % tuple(points[v]))
+            lines.append(vertex % tuple(points[v]))
         lines.append(' endloop')
         lines.append('endfacet')
     lines.append('endsolid cvt_remesh')

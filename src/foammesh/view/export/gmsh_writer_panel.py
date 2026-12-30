@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QLineEdit, QPushButton, QVBoxLayout, QWidget)
 
 from foammesh.core import display_unit
+from foammesh.core.export import what_is_kept
 from foammesh.core.gmsh import export_writers as writers
 from foammesh.core.gmsh import option_catalogue as catalogue
 from foammesh.core.gmsh.option_catalogue import (
@@ -594,8 +595,17 @@ class GmshWriterPanel(QWidget):
             if not known:
                 reason = self.tr(NO_SESSION_MESH)
             set_item_enabled(self._format, index, not reason)
-            self._format.setItemData(index, reason or None,
+            self._format.setItemData(index, reason or self._keptLine(wid),
                                      Qt.ItemDataRole.ToolTipRole)
+
+    def _keptLine(self, writer_id):
+        """D09-S2. What the format keeps of a mesh, for the list."""
+        item = writers.writer(writer_id)
+        if item.kind == writers.GEOMETRY:
+            return None
+        return what_is_kept.sentence(what_is_kept.by_gmsh(writers.row_id(
+            item, self.effectiveOptions(writer_id) if writer_id == 'msh'
+            else None)), self.tr) or None
 
     def _meshKnown(self) -> bool:
         return bool(self._facts.nodes or self._facts.entities)
@@ -985,7 +995,10 @@ class GmshWriterPanel(QWidget):
             if data['problems']:
                 text = '; '.join(data['problems'])
             elif data['verified']:
-                text += ' ' + self.tr('Read back: counts agree.')
+                text += ' ' + (
+                    self.tr('Read back: counts, volume and areas agree.')
+                    if (data.get('found') or {}).get('measured')
+                    else self.tr('Read back: counts agree.'))
             if data['notes']:
                 text += ' ' + ' '.join(data['notes'])
             self._result.setText(display_unit.in_text(text))
@@ -1248,7 +1261,8 @@ class UnitPinsBox(QWidget):
         return self._store(mapping)
 
     def lock(self) -> bool:
-        return self._store(writers.with_unit_pins(self.stored(), unlock=False))
+        return self._store(writers.with_unit_pins(
+            self.stored(), unlock=False, startup=self.startup()))
 
     def _toggled(self) -> None:
         if self.unlocked():

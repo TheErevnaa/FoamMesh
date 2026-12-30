@@ -516,6 +516,21 @@ class EngineTaskStateStore:
             self.save(graph)
         return marked
 
+    def open_from(self, task_id: str | None = None) -> list[str]:
+        """DP-9524. Mark stale what the mesh stages from *task_id* on (all of
+        them for None or one that is no stage) left, and all judged of it: the
+        mesh of the case is about to be another one."""
+        order = [task.task_id for task in self.descriptor.ordered_tasks()
+                 if task.engine_stage]
+        graph = self.load_result().graph
+        marked: list[str] = []
+        for item in order[order.index(task_id) if task_id in order else 0:]:
+            if graph.state(item) in _PUBLISHED_STATES:
+                marked += graph.invalidate(item, include_self=True)
+        if marked:
+            self.save(graph)
+        return marked
+
     def restore_step(self, tasks_text, completion_text, *,
                      reopened: str | None = None,
                      left_with: str | None = None) -> list[str]:
@@ -1377,6 +1392,22 @@ class EngineTaskStateStore:
             except FileNotFoundError:
                 texts.append(None)
         return texts[0], texts[1]
+
+    def open_after_mesh_of(self, task_id: str) -> None:
+        """DP-9026. The mesh in the case ends at *task_id*: no run locks a
+        later step any more. What is done stays done, and what was finished
+        with Proceed stays locked."""
+        document = self.publications()
+        later = self.descriptor.descendants(task_id)
+        active = [record for step, record in document['publications'].items()
+                  if step in later and isinstance(record, dict)
+                  and record.get('active')]
+        if not active:
+            return
+        for record in active:
+            record['active'] = False
+        document['revision'] = int(document.get('revision') or 0) + 1
+        self._write_publications(document)
 
     def restore_documents(self, tasks_text, publications_text) -> None:
         """Put both files back byte for byte (undo and rollback)."""

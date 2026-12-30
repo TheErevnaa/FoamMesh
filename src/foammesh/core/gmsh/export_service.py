@@ -736,11 +736,29 @@ class MeshExporter:
         return target
 
 
+def _measured_together(parts: list) -> dict:
+    """The sizes of the files of one write as those of one mesh."""
+    some = [part.get('measured') or {} for part in parts]
+    if not all(some):
+        return {}
+    cells, areas = {}, {}
+    for one in some:
+        for kind, held in (one.get('cells') or {}).items():
+            cells[kind] = [a + b for a, b in zip(
+                held, cells.get(kind, (0., 0)))]
+        for name, area in (one.get('areas') or {}).items():
+            areas[name] = areas.get(name, 0.) + area
+    least = [one['least'] for one in some if one.get('least') is not None]
+    return {'cells': cells, 'areas': areas,
+            'least': min(least) if least else None}
+
+
 def _together(parts: list) -> dict:
     """One census of the files of one write (DP-7816: one per partition)."""
     if len(parts) == 1 or any(part.get('error') for part in parts):
         return next((part for part in parts if part.get('error')), parts[0])
-    total = dict(parts[0], by_type={}, nodes=0, elements=0, surface_elements=0)
+    total = dict(parts[0], by_type={}, nodes=0, elements=0, surface_elements=0,
+                 measured=_measured_together(parts))
     for part in parts:
         for name in ('nodes', 'elements', 'surface_elements'):
             total[name] += int(part.get(name) or 0)

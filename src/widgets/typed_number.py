@@ -200,7 +200,10 @@ class _Keys(QObject):
         if event.type() != QEvent.Type.ShortcutOverride:
             return False
         why = box._refusal()
-        if not why or not key_waits(event):
+        if not key_waits(event):
+            return False
+        if not why:
+            box._leaveEmpty()       # what is saved is what the box will show
             return False
         box._tell(why)
         event.accept()          # it comes to the box as a key, which drops it
@@ -215,6 +218,9 @@ class _Telling:
     def _refusal(self) -> str:
         """Why the text would not be taken now, or ``''``."""
         raise NotImplementedError
+
+    def _leaveEmpty(self) -> None:                   # noqa: N802
+        """Typing is over: say what an empty text stands for."""
 
     def _watchKeys(self, watch: bool) -> None:       # noqa: N802
         self.removeEventFilter(_Keys.one())
@@ -251,6 +257,9 @@ class TypedNumber(_Telling):
     asked: it drops keys. A text that is not taken stays while it is typed,
     the value being the one from before the typing, and is gone on Enter or
     on leaving.
+
+    DP-9486/9543. So does an empty text: emptied one key at a time, 250 left
+    a 2 behind. A box with a word for "not set" takes the word on leaving.
     """
 
     #: The value before the person began to type.
@@ -342,11 +351,18 @@ class TypedNumber(_Telling):
 
     def fixup(self, text: str) -> str:
         """Qt asks when typing is over and the text is not accepted."""
+        if self._standing(text)[0] == EMPTY:
+            self._keepFormer()
+            return self.specialValueText() or self._textOf(self.value())
         why = self._refusal(text)
         if not why:
             return text
         self._keepFormer()
         return self._textOf(self.value())
+
+    def _leaveEmpty(self) -> None:                   # noqa: N802
+        if self._standing(self.lineEdit().text())[0] == EMPTY:
+            self.interpretText()
 
     def _refusal(self, text=None) -> str:
         """Why the text is not taken now that typing is over, or ``''``."""
@@ -394,6 +410,8 @@ class TypedNumber(_Telling):
             if self._tellsWhileTyping:
                 self._tell(why)
         else:
+            if standing == EMPTY:
+                self._keepFormer()
             self._untell()
 
     def _over(self, why: str) -> None:
@@ -422,6 +440,7 @@ class TypedNumber(_Telling):
     def focusOutEvent(self, event) -> None:          # noqa: N802
         why = self._refusal()
         self._watchKeys(False)
+        self._leaveEmpty()
         super().focusOutEvent(event)
         if why or event.reason() not in _FOR_A_MOMENT:
             self._over(why)

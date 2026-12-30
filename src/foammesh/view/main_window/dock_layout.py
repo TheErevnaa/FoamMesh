@@ -201,6 +201,12 @@ class DockLayout(QObject):
             flags.DefaultNonOpaqueConfig | flags.HideSingleCentralWidgetTitleBar)
         self._manager = QtAds.CDockManager(parent)
         self._manager.setObjectName('dockManager')
+        # DP-9602. Qt-ADS 5 puts its own sheet back at every change of the
+        # palette, which drew the handle beside the settings in white on the
+        # dark theme. Told the scheme, it leaves the sheet to us.
+        if hasattr(self._manager, 'setColorSchemeMode'):
+            self._manager.setColorSchemeMode(
+                QtAds.CDockManager.ColorSchemeMode.Light)
         # Qt-ADS draws a 1 px rule above every dock's content. That pixel is
         # the difference between the Mesh setup page fitting the settings
         # column of a 700 px window and scrolling by one row.

@@ -187,6 +187,8 @@ class CameraPresetBar(QFrame):
         self._saveAction = menu.addAction(self.tr('Save view…'))
         self._saveAction.triggered.connect(
             lambda _c=False: self.saveViewRequested.emit())
+        self._copyAction.setObjectName('cameraPresetCopy')
+        self._saveAction.setObjectName('cameraPresetSave')
         self._more.setMenu(menu)
         layout.addWidget(self._more)
 

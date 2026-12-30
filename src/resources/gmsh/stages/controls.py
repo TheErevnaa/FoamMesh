@@ -105,11 +105,15 @@ class ControlsStage:
                     if points:
                         self.gmsh.model.mesh.setSize(
                             points, float(row['localSize']))
+                    self.sized_curves[curve] = float(row['localSize'])
                 applied += 1
             note = (f'{count_text(len(mine), "curve")}, '
                     f'{count_text(nodes, "node")} each'
                     if row['mode'] == 'transfinite'
                     else count_text(len(mine), 'curve'))
+            if mine and row['mode'] != 'transfinite':
+                self.asked_sizes.append((str(row['name']), 'curve', mine,
+                                         float(row['localSize'])))
             if kept_by:
                 owners = ', '.join(repr(name)
                                    for name in sorted(set(kept_by.values())))
@@ -417,6 +421,128 @@ class ControlsStage:
                 'scoped to is not in the imported geometry. Choose its volume '
                 'again on the Structure page, or remove the control.')
 
+    def over_the_largest(self, size) -> bool:
+        """DP-9485. Whether *size* is above the largest size of the mesh,
+        which Gmsh cuts every size to."""
+        largest = self.largest_size()
+        return bool(size) and 0.0 < largest < float(size) * (1.0 - 1e-9)
+
+    def largest_size(self) -> float:
+        """The largest size of the mesh: the target size, unless the Options
+        list, which is applied last, has another."""
+        for row in self.intent.get('options') or ():
+            if row.get('name') == 'Mesh.MeshSizeMax':
+                return float(row.get('value') or 0.0)
+        return float(self.gmsh.option.getNumber('Mesh.MeshSizeMax') or 0.0)
+
+    def record_size(self, control, size, note) -> None:
+        """The control row of *size*: with the size Gmsh meshes with."""
+        effective = size
+        if self.over_the_largest(size):
+            effective = self.largest_size()
+            note += (f'; {size:g} m is above the largest size of the mesh, '
+                     f'{effective:g} m, so Gmsh uses {effective:g} m')
+        self.ledger.record(control, size, effective, note=note)
+
+    #: The most elements of one body or surface whose edges are measured:
+    #: the middle of that many is the middle of them all.
+    EDGES_OF = 200_000
+    #: The edges of an element, by its corners, for each family.
+    ELEMENT_EDGES = {
+        'Line': ((0, 1),),
+        'Triangle': ((0, 1), (1, 2), (2, 0)),
+        'Quadrilateral': ((0, 1), (1, 2), (2, 3), (3, 0)),
+        'Tetrahedron': ((0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3)),
+        'Hexahedron': ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6),
+                       (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)),
+        'Prism': ((0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3),
+                  (0, 3), (1, 4), (2, 5)),
+        'Pyramid': ((0, 1), (1, 2), (2, 3), (3, 0), (0, 4), (1, 4),
+                    (2, 4), (3, 4)),
+    }
+
+    def ask_size_of_field(self, name, size, graph, resolved):
+        """Note what a field of a body, surface or curve asks for; one of a
+        box or a formula names no part of the model."""
+        found: dict = {}
+        for node in graph.nodes:
+            if node.row == name:
+                for option, tags in (resolved.get(node.node_id) or {}).items():
+                    found.setdefault(option, set()).update(map(int, tags))
+        for option, on in (('VolumesList', 'volume'),
+                           ('SurfacesList', 'surface'),
+                           ('CurvesList', 'curve'), ('PointsList', 'point')):
+            if found.get(option) and size:
+                self.asked_sizes.append((name, on, sorted(found[option]),
+                                         float(size)))
+                return
+
+    def measure_asked_sizes(self, dimension: int = 3) -> list:
+        """The size each control asked for beside the edges it got.
+
+        One row a control: ``{control, on, asked, measured, ratio, bounds}``,
+        in metres. *measured* is the middle edge length of the elements on
+        the entities of the control; at a point, of the edges that end there.
+        ``None`` where the mesh has nothing on them.
+        """
+        rows = [item for item in self.asked_sizes if item[3] > 0]
+        if not rows:
+            return []
+        import numpy as np
+
+        mesh, model = self.gmsh.model.mesh, self.gmsh.model
+        numbers, places, _params = mesh.getNodes()
+        numbers = np.asarray(numbers, dtype=np.int64)
+        places = np.asarray(places, dtype=float).reshape(-1, 3)
+        order = np.argsort(numbers)
+        numbers = numbers[order]
+        families: dict = {}
+
+        def lengths(dim, tag=-1, ending_at=None):
+            found = []
+            for kind, tags, nodes in zip(*mesh.getElements(dim, tag)):
+                if kind not in families:
+                    said = mesh.getElementProperties(kind)
+                    families[kind] = (said[3], next(
+                        (edges for name, edges in self.ELEMENT_EDGES.items()
+                         if str(said[0]).startswith(name)), ()))
+                each, edges = families[kind]
+                table = np.asarray(nodes, dtype=np.int64).reshape(-1, each)
+                if ending_at is None:
+                    table = table[::max(1, len(table) // self.EDGES_OF)]
+                else:
+                    table = table[np.isin(table, ending_at).any(axis=1)]
+                for a, b in edges:
+                    pair = table[:, (a, b)]
+                    if ending_at is not None:
+                        pair = pair[np.isin(pair, ending_at).any(axis=1)]
+                    at = places[order[np.searchsorted(numbers, pair)]]
+                    found.append(np.linalg.norm(at[:, 0] - at[:, 1], axis=1))
+            return found
+
+        report, present = [], [set(model.getEntities(dim)) for dim in range(4)]
+        for name, on, tags, size in rows:
+            dim = ('point', 'curve', 'surface', 'volume').index(on)
+            tags = [int(tag) for tag in tags
+                    if (dim, int(tag)) in present[dim]]
+            if dim:
+                found = [part for tag in tags for part in lengths(dim, tag)]
+            else:
+                ends = [int(node) for tag in tags
+                        for node in mesh.getNodes(0, tag)[0]]
+                found = lengths(dimension, ending_at=ends) if ends else []
+            found = np.concatenate(found) if found else np.empty(0)
+            boxes = [model.getBoundingBox(dim, tag) for tag in tags]
+            middle = float(np.median(found)) if len(found) else None
+            report.append({
+                'control': name, 'on': on, 'asked': float(size),
+                'measured': middle,
+                'ratio': None if middle is None else middle / float(size),
+                'bounds': [pick(box[at] for box in boxes)
+                           for at, pick in enumerate((min,) * 3 + (max,) * 3)]
+                if boxes else None})
+        return report
+
     def apply_volume_controls(self):
         """Per-volume sizing, structure and exclusion.
 
@@ -473,12 +599,14 @@ class ControlsStage:
                 field.setNumbers(constant, 'VolumesList',
                                  [float(tag) for tag in volumes])
                 self.background_fields.append(constant)
+                self.field_sizes[int(constant)] = (float(size), None)
                 self.field_names[int(constant)] = ('volumeControl', str(name))
                 self.background_sizes.append((str(name), float(size)))
+                self.asked_sizes.append((str(name), 'volume', list(volumes),
+                                         float(size)))
                 applied['sized'] += 1
-                self.ledger.record(f'volumeControl:{name}.targetSize', size,
-                                   size,
-                                   note=count_text(len(volumes), 'volume'))
+                self.record_size(f'volumeControl:{name}.targetSize', size,
+                                 count_text(len(volumes), 'volume'))
 
             if row.get('transfinite'):
                 accepted = 0

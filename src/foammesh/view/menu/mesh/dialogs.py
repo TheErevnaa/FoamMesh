@@ -477,11 +477,7 @@ class MeshInfoDialog(QDialog):
 
 #: Plain words for the repair actions ``repair_recommendations`` names.
 ACTION_WORDS = {
-    'remove_cells': 'remove cells',
-    'collapse_short_edges': 'collapse short edges',
-    'smooth_points': 'smooth points',
-    'remove_faces': 'remove faces',
-    'stitch_patches': 'stitch patches',
+    'collapse_edges': 'collapse short edges',
 }
 
 #: The set kinds the viewport can highlight (a faceSet shows the cells that

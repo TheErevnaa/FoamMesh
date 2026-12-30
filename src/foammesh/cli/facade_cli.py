@@ -13,6 +13,7 @@ import asyncio
 import functools
 import json
 import sys
+from contextvars import ContextVar
 from pathlib import Path
 
 from foammesh.core.facade import (
@@ -21,6 +22,7 @@ from foammesh.core.facade import (
     FoamMeshFacade, ValidationFailedError)
 from foammesh.core.facade import left_work
 from foammesh.core.facade.operations import OperationKind
+from foammesh.core.facade.refusals import refusal_of
 
 
 def _coerce(raw: str):
@@ -46,8 +48,50 @@ def require_folder(path) -> None:
             'path': str(path)})
 
 
-def _open(path, operation: str = '', leftover: str | None = None,
-          **how):
+#: DP-9500. How the command being run opens its case: ``--read-only`` and
+#: ``--take-over``, set by :func:`refusing` for whatever opens it.
+_HOW: ContextVar[dict] = ContextVar('foammesh_cli_opens', default={})
+
+
+def _asked(args) -> dict:
+    return {name: True for name in ('read_only', 'take_over')
+            if getattr(args, name, False)}
+
+
+def _open(path, operation: str = '', leftover: str | None = None):
+    """Open the case at ``path`` as the command line asked for it.
+
+    DP-9500. With ``--read-only`` the session is read-only as a case somebody
+    else has open is, so every operation that would write is refused by the
+    same rule (:mod:`foammesh.core.facade.read_only`).
+    """
+    from foammesh.core.case.project_files import is_project_file_path
+    how = _HOW.get()
+    read_only = bool(how.get('read_only'))
+    if read_only and leftover == left_work.RECOVER:
+        raise ValidationFailedError(
+            '--leftover recover saves the recovered work, so it cannot be '
+            'used with --read-only')
+    if how.get('take_over') and not is_project_file_path(path):
+        raise ValidationFailedError(
+            '--take-over is for a project file (.foammesh); '
+            f'{path} is a case folder')
+    facade, session = _open_as(path, operation, leftover, **how)
+    if read_only and not session.read_only:
+        session.read_only = True
+        session.read_only_reason = _READ_ONLY
+    return facade, session
+
+
+_READ_ONLY = 'it was opened with --read-only'
+
+
+def _close(facade, session, *, save: bool) -> None:
+    facade.detach(session.case_id, save=save and not session.read_only)
+
+
+def _open_as(path, operation: str = '', leftover: str | None = None,
+             **how):
     """Open the case at ``path``, creating a configuration if it has none.
 
     A folder that is not there is made only for an ``operation`` a case can
@@ -78,16 +122,22 @@ def _open(path, operation: str = '', leftover: str | None = None,
         for warning in session.warnings():                      # DP-7797
             print(f'warning: {warning}', file=sys.stderr)
         return facade, session
-    if operation not in _BEGINS_A_CASE and not operation.endswith('.create'):
+    read_only = bool(how.get('read_only'))
+    if (read_only or operation not in _BEGINS_A_CASE
+            and not operation.endswith('.create')):
         require_folder(case_path)
     from foammesh.db.configurations import FILE_NAME
     configured = ((case_path / 'foammesh' / FILE_NAME).is_file()
                   or (case_path / FILE_NAME).is_file())
     from foammesh.core.facade.session import case_path_errors
-    with case_path_errors(case_path, create=not configured):
-        session = CaseSession.open(case_path, create=not configured)
+    create = not configured and not read_only
+    with case_path_errors(case_path, create=create):
+        session = CaseSession.open(
+            case_path, create=create,
+            read_only=_READ_ONLY if read_only else None)
     facade.attach(session)
-    facade.settle_ended_run(session)                            # DP-8947
+    if not session.read_only:
+        facade.settle_ended_run(session)                        # DP-8947
     return facade, session
 
 
@@ -131,21 +181,37 @@ def _answer(result) -> int:
     return 0 if result.status == 'accepted' else 1
 
 
-def _refusing(command):
+def say_refusal(refusal) -> None:
+    """``error: code: reason`` on stderr, then the details."""
+    said = refusal.message
+    for name, option in (('read_only', '--read-only'),
+                         ('take_over', '--take-over')):
+        said = said.replace(f'{name} set to true', option)
+    details = refusal.details
+    print(f'error: {details.get("error") or refusal.code}: {said}',
+          file=sys.stderr)
+    if details:
+        print(json.dumps(details, sort_keys=True, default=str),
+              file=sys.stderr)
+
+
+def refusing(command):
     """DP-7287. A refusal says what it is -- ``error: code: reason`` -- then
-    its details, and exits with 2, so a script can tell it from a failure."""
+    its details, and exits with 2, so a script can tell it from a failure.
+    DP-9552: so is a wrong value or path, as the local API answers it."""
     @functools.wraps(command)
     def run(args) -> int:
+        asked = _HOW.set(_asked(args))
         try:
             return command(args)
-        except FacadeError as error:
-            details = dict(getattr(error, 'details', None) or {})
-            print(f'error: {details.get("error") or error.code}: {error}',
-                  file=sys.stderr)
-            if details:
-                print(json.dumps(details, sort_keys=True, default=str),
-                      file=sys.stderr)
-            return 2
+        except Exception as error:                          # noqa: BLE001
+            refusal = refusal_of(error)
+            if refusal is None:
+                raise                       # a defect: with its traceback
+            say_refusal(refusal)
+            return 2 if refusal.callers else 1
+        finally:
+            _HOW.reset(asked)
     return run
 
 
@@ -174,21 +240,21 @@ def execute_case_operation(case, operation: str, parameters: dict | None = None,
                                           parameters or {})))
     finally:
         # DP-7231. A command that only reads leaves the case file alone.
-        facade.detach(session.case_id, save=facade.operation_kind(operation)
-                      is not OperationKind.QUERY)
+        _close(facade, session, save=facade.operation_kind(operation)
+               is not OperationKind.QUERY)
 
 
-@_refusing
+@refusing
 def cmd_field_get(args) -> int:
     facade, session = _open(args.case, leftover=getattr(args, 'leftover', None))
     try:
         _emit(facade.field(session.case_id, args.field))
     finally:
-        facade.detach(session.case_id, save=False)     # DP-7231: only read
+        _close(facade, session, save=False)     # DP-7231: only read
     return 0
 
 
-@_refusing
+@refusing
 def cmd_field_set(args) -> int:
     facade, session = _open(args.case, 'configuration.patch', getattr(args, 'leftover', None))
     try:
@@ -197,11 +263,11 @@ def cmd_field_set(args) -> int:
             _cli_command(session, 'configuration.patch', {'patch': patch})))
         code = _answer(result)
     finally:
-        facade.detach(session.case_id)
+        _close(facade, session, save=True)
     return code
 
 
-@_refusing
+@refusing
 def cmd_op(args) -> int:
     parameters = _coerce(args.parameters) if args.parameters else {}
     if not isinstance(parameters, dict):
@@ -211,7 +277,7 @@ def cmd_op(args) -> int:
         args.case, args.operation, parameters, getattr(args, 'leftover', None)))
 
 
-@_refusing
+@refusing
 def cmd_fluid_regions(args) -> int:
     """Plan 36 RP7: detect the fluid spaces, then write the chosen ones.
 
@@ -247,29 +313,50 @@ def cmd_fluid_regions(args) -> int:
     return _answer(execute_case_operation(args.case, operation, parameters))
 
 
-@_refusing
+@refusing
 def cmd_snapshot(args) -> int:
     facade, session = _open(args.case, leftover=getattr(args, 'leftover', None))
     try:
         _emit(facade.snapshot(session.case_id))
     finally:
-        facade.detach(session.case_id, save=False)     # DP-7231: only read
+        _close(facade, session, save=False)     # DP-7231: only read
     return 0
 
 
-@_refusing
+@refusing
 def cmd_history(args) -> int:
     facade, session = _open(args.case, leftover=getattr(args, 'leftover', None))
     try:
         _emit(asyncio.run(facade.history(session.case_id, limit=args.limit)))
     finally:
-        facade.detach(session.case_id, save=False)     # DP-7231: only read
+        _close(facade, session, save=False)     # DP-7231: only read
     return 0
 
 
 def cmd_operations(args) -> int:
     _emit(FoamMeshFacade().describe_operations())
     return 0
+
+
+def add_opening_options(parser: argparse.ArgumentParser) -> None:
+    """DP-9500. ``--read-only`` and ``--take-over`` for every command under
+    *parser* that opens a case."""
+    for action in parser._actions:                           # noqa: SLF001
+        if isinstance(action, argparse._SubParsersAction):   # noqa: SLF001
+            for name, command in action.choices.items():
+                if name != 'stages':        # reads the kept snapshots only
+                    add_opening_options(command)
+            return
+    if not any(action.dest == 'case' for action in parser._actions):
+        return
+    parser.add_argument(                                        # DP-9139
+        '--read-only', action='store_true', dest='read_only',
+        help='read the case without changing it, also a project file '
+             'somebody else has open; a command that would change it is '
+             'refused')
+    parser.add_argument(
+        '--take-over', action='store_true', dest='take_over',
+        help='open a project file that another PC left open')
 
 
 def add_facade_commands(sub: argparse._SubParsersAction) -> None:
@@ -318,13 +405,6 @@ def add_facade_commands(sub: argparse._SubParsersAction) -> None:
     hi.set_defaults(func=cmd_history)
 
     for parser in (fg, fs, op, sn, hi):
-        parser.add_argument(                                    # DP-9139
-            '--read-only', action='store_true', dest='read_only',
-            help='open a project file without saving into it, also one '
-                 'somebody else has open')
-        parser.add_argument(
-            '--take-over', action='store_true', dest='take_over',
-            help='open a project file that another PC left open')
         parser.add_argument(
             '--leftover', choices=left_work.CHOICES, default=None,
             help='what to do with unsaved work an earlier session left in '

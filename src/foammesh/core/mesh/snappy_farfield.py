@@ -27,10 +27,12 @@ Patch names, and why they are not Gmsh's
 
 OpenFOAM 13's ``box``, ``sphere`` and ``cylinder`` searchable surfaces each
 have a single region, ``region0``, and ``searchableSurfaceList`` names a
-single-region surface's patch after its geometry key. So on snappy every
-farfield shape publishes exactly one patch, ``far_field``. Gmsh names the
+single-region surface's patch after its geometry key. So a farfield snappy
+cuts publishes exactly one patch, ``far_field``. A box need not be cut: it is
+the base grid itself, and its faces have Gmsh's names, unless one patch was
+asked for or the case has a base grid of its own (:func:`active`). Gmsh names the
 box's six faces ``far_field_xMin`` .. ``far_field_zMax`` and the cylinder's
-``far_field_side`` / ``_inlet`` / ``_outlet``; snappy cannot, and says so
+``far_field_side`` / ``_inlet`` / ``_outlet``; a cut cannot, and says so
 (:func:`naming_note`) instead of claiming parity. The sphere is ``far_field``
 on both engines.
 
@@ -45,7 +47,7 @@ would mesh the body. Both are refused here before snappy runs.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -94,9 +96,36 @@ FEW_CELLS_ACROSS = 8
 # -- the specification ------------------------------------------------------ #
 
 def active(db):
-    """The enabled specification, or ``None`` when there is no farfield."""
+    """The enabled specification, or ``None`` when there is no farfield.
+
+    A padded box is the base grid itself, so that its six sides are patches of
+    their own as on Gmsh; it is cut out of a larger grid, as one patch, when
+    that was asked for or the case has a base grid of its own.
+    """
     spec = farfield_spec.read(db)
-    return spec if spec.enabled else None
+    if not spec.enabled:
+        return None
+    if (spec.shape == 'box' and not spec.each_side and not spec.one_patch
+            and not _own_base_grid(db)):
+        return replace(spec, is_base_grid=True)
+    return spec
+
+
+def _own_base_grid(db) -> bool:
+    """Whether the base grid is a Bounding Hex6 or blocks written by hand."""
+    try:
+        if db.getElements('baseGrid/blocks'):
+            return True
+    except Exception:  # noqa: BLE001 - an older document or a double
+        pass
+    try:
+        chosen = db.getValue('baseGrid/boundingHex6')
+        shape = next((row.value('shape') for key, row
+                      in dict(db.getElements('geometry')).items()
+                      if chosen is not None and str(key) == str(chosen)), '')
+    except Exception:  # noqa: BLE001
+        return False
+    return str(getattr(shape, 'value', shape)) == 'hex6'
 
 
 def gmsh_bounds(bounds) -> list[float]:
@@ -586,16 +615,16 @@ def exact_findings(farfield: Farfield, *, seeds=(), excludes=(),
         if where == OUTSIDE:
             findings.append(Finding(
                 FLUID_OUTSIDE, ERROR,
-                f'region {label} {_fmt(point)} is outside the farfield '
-                f'{farfield.shape}; snappy would keep the ring between the '
-                'farfield and the background block instead of the flow. Move '
-                'the seed inside the farfield', label))
+                f'region {label} {_fmt(point)} is outside the outer domain, '
+                'where there is no flow to mesh. On Regions, move its point '
+                'inside the outer domain', label))
             continue
         if where == ON:
             findings.append(Finding(
                 FLUID_ON_WALL, ERROR,
-                f'region {label} {_fmt(point)} is on the farfield '
-                f'{farfield.shape}; snappy cannot tell which side is meant',
+                f'region {label} {_fmt(point)} is on a side of the outer '
+                'domain, so it is not clear which side is meant. On Regions, '
+                'move its point inside the outer domain',
                 label))
             continue
         if tris is None:
@@ -688,6 +717,18 @@ def patch_names_of(spec) -> tuple[str, ...]:
         return ()
 
 
+def wall_sides(db) -> tuple[str, ...]:
+    """DP-9565. The sides of the outer domain that are walls (the ground)."""
+    spec = active(db)
+    if spec is None or not spec.sided:
+        return ()
+    try:
+        return tuple(name for name, kind in farfield_spec.primitives(
+            ).side_categories(spec.to_values()).items() if kind == 'wall')
+    except ValueError:
+        return ()
+
+
 def naming_note(shape) -> str:
     """How the snappy patch names differ from Gmsh's for *shape*, or ``''``."""
     gmsh = farfield_spec.primitives().patch_names(shape)
@@ -701,8 +742,8 @@ def naming_note(shape) -> str:
 
 def support_text(db, engine='snappy') -> str:
     """One line for a page: whether this engine builds the farfield, and how."""
-    spec = farfield_spec.read(db)
-    if not spec.enabled:
+    spec = active(db)
+    if spec is None:
         return ''
     answer = farfield_spec.support(spec, engine, farfield_spec.TESSELLATED)
     if not answer.supported:

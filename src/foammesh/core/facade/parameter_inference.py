@@ -30,6 +30,9 @@ HELPER_KEYS = {
     '_replacing': ('overwrite', False, None),
     '_mesh_info_result': ('report', False, None),               # DP-8029
     '_compute_size_field': ('reuse', False, None),              # DP-8277
+    '_stage_timeout': ('timeout_seconds', False, None),         # DP-9555
+    '_task_state_store': ('engine_id', False, None),
+    '_canonical_artifact': ('artifact_id', True, None),
 }
 
 

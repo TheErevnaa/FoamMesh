@@ -232,6 +232,13 @@ def _begun(page, source) -> None:
     page._readingFile = source                              # DP-8978
 
 
+def _heldTwice(page, entry) -> None:
+    """Keep, for the end of the import, that the case had this file."""
+    there = (entry or {}).get('already_there')
+    if there:
+        page._twice = [*page._twice, there['message']]
+
+
 def _named(page, said) -> str:
     """DP-8978. *said*, with the file being read in front when it does not
     name it: "geometry contains no readable surface cells" left it out."""
@@ -1698,9 +1705,9 @@ class GeometryPage(StepPage):
             cadEntries = self._cadEntries()
         from foammesh.core.geometry.store import is_cad_entry
         cad = any(is_cad_entry(entry) for entry in cadEntries)
-        meshes = any(not is_cad_entry(entry)
-                     for entry in self._storeEntries())
-        self._convertCad.setVisible(cad and meshes and self._onGmsh())
+        # DP-9221. Also before there is an STL or OBJ: the import refuses it
+        # beside CAD and names this button.
+        self._convertCad.setVisible(cad and self._onGmsh())
 
     @qasync.asyncSlot()
     async def _convertCadClicked(self):
@@ -2396,15 +2403,67 @@ class GeometryPage(StepPage):
             app.facadeClient, self._widget, bounds=self._modelBounds())
         dialog.farfieldChanged.connect(self._farfieldEdited)
         dialog.finished.connect(self._farfieldDialogClosed)
+        dialog.previewChanged.connect(self._drawFarfieldTyped)
+        dialog.sideFocused.connect(self._lightFarfieldSide)
         self._farfieldDialog = dialog
+        self._farfieldFitted = False
         dialog.open()
+        view = self._farfieldView()
+        if isinstance(view, QWidget):
+            dialog.placeBeside(view)
         return dialog
+
+    @staticmethod
+    def _farfieldView():
+        display = getattr(getattr(app, 'window', None), 'displayControl', None)
+        view = getattr(display, 'view', None)
+        return view() if callable(view) else None
+
+    def _drawFarfieldTyped(self, primitive) -> None:
+        """The outer domain as it stands in its open window, before OK."""
+        dialog = self._farfieldDialog
+        if dialog is None:
+            return
+        self._farfieldTyped = primitive
+        self._showFarfieldOverlay(primitive is not None, primitive,
+                                  dialog.isApplied())
+        self._lightFarfieldSide(dialog.side())
+        if primitive is not None and not self._farfieldFitted:
+            # Once: the view must not move while a number is typed.
+            self._farfieldFitted = True
+            fit = getattr(getattr(app.window, 'displayControl', None),
+                          'fitView', None)
+            if fit is not None:
+                fit()
+
+    def _lightFarfieldSide(self, key: str) -> None:
+        """Fill the side whose row has the focus, with its distance."""
+        dialog, view = self._farfieldDialog, self._farfieldView()
+        if view is None:
+            return
+        if self._farfieldLight is None:
+            from foammesh.rendering.side_highlight import SideHighlight
+            self._farfieldLight = SideHighlight(view)
+        primitive, model = self._farfieldTyped, self._modelBounds()
+        if dialog is None or not key or primitive is None or model is None:
+            self._farfieldLight.clear()
+            return
+        self._farfieldLight.show(primitive, model, key, *dialog.sideWords(key))
+
+    def farfieldLight(self):
+        return self._farfieldLight
 
     def farfieldDialog(self):
         return self._farfieldDialog
 
     def _farfieldDialogClosed(self, _result=None):
         dialog, self._farfieldDialog = self._farfieldDialog, None
+        self._farfieldTyped = None
+        if self._farfieldLight is not None:
+            self._farfieldLight.clear()
+            self._farfieldLight = None
+        # What is stored, in place of what was typed.
+        self._showFarfieldOverlay(True)
         if dialog is not None:
             dialog.deleteLater()
 
@@ -2466,12 +2525,20 @@ class GeometryPage(StepPage):
         self._farfieldEdited()
         return True
 
-    def _showFarfieldOverlay(self, shown: bool) -> None:
+    #: The open window of the outer domain: the box last typed in it that can
+    #: be built, the light on one of its sides, and whether the view was fitted.
+    _farfieldTyped = None
+    _farfieldLight = None
+    _farfieldFitted = False
+
+    def _showFarfieldOverlay(self, shown: bool, primitive=None,
+                             applied: bool = True) -> None:
         """Draw the farfield in the viewport while this page is up.
 
         The actors are UF14's (``farfield_actor``), resolved around the
         surfaces' extent the way a run resolves them, and labelled with the
         shape (patch names are an engine's, so they come after the fork).
+        *primitive*: this one, as it is typed, in place of the stored one.
         """
         display = getattr(getattr(app, 'window', None), 'displayControl', None)
         if display is None:
@@ -2487,22 +2554,24 @@ class GeometryPage(StepPage):
             return
         from foammesh.core.mesh import snappy_farfield
         from foammesh.rendering.farfield_actor import (
-            farfieldActor, farfieldLabelActor)
+            farfieldActor, farfieldLabelActors)
 
-        try:
-            spec = snappy_farfield.active(app.facadeClient.checkout())
-        except Exception:                                    # noqa: BLE001
-            return
-        bounds = self._modelBounds()
-        if spec is None or bounds is None:
-            return
-        try:
-            primitive = spec.resolve(bounds)
-        except ValueError:
-            return
+        if primitive is None:
+            try:
+                spec = snappy_farfield.active(app.facadeClient.checkout())
+            except Exception:                                # noqa: BLE001
+                return
+            bounds = self._modelBounds()
+            if spec is None or bounds is None:
+                return
+            try:
+                primitive = spec.resolve(bounds)
+            except ValueError:
+                return
         # No engine yet: the label names the shape, not an engine's patches.
-        self._farfieldActors = (farfieldActor(primitive),
-                                farfieldLabelActor(primitive, ''))
+        self._farfieldActors = (
+            farfieldActor(primitive),
+            *farfieldLabelActors(primitive, '', applied))
         for actor in self._farfieldActors:
             display.addOverlay(actor)
 
@@ -2673,17 +2742,52 @@ class GeometryPage(StepPage):
             dialog.accepted.connect(updateSurfaces)
             dialog.open()
 
+    @staticmethod
+    def _usedInSettings(items) -> str:
+        """The settings that use the rows *items* and what a removal does to
+        them, a body with its surfaces: the last lines of the question."""
+        from foammesh.core.geometry.surface_uses import DELETE
+        from foammesh.view.configuration_read import configuration_view
+        from foammesh.view.geometry.boundary_panel import used_in
+
+        try:
+            chosen = {str(item.gId()) for item in items}
+            rows = configuration_view(app.facadeClient).getElements('geometry')
+            used = used_in(DELETE, [
+                key for key, row in rows.items()
+                if str(key) in chosen or str(row.value('volume')) in chosen])
+        except (AttributeError, KeyError, LookupError, RuntimeError,
+                TypeError, ValueError):
+            return ''
+        return f'\n\n{used}' if used else ''
+
+    async def _saySurfaceStays(self):
+        await AsyncMessageBox().warning(
+            self._widget, self.tr('Delete surfaces'),
+            self.tr('Surfaces contained in a volume cannot be deleted.'))
+
     @qasync.asyncSlot()
     async def _removeGeometry(self):
+        from foammesh.core.facade.errors import FacadeError
+        from foammesh.core.geometry.rows import (
+            VolumeSurfaceError, freed_note, refuse_volume_surface,
+            remove_geometry)
+
+        items = self._list.selectedItems()
+        # DP-9610. What cannot be removed is said before the question, not
+        # after it was answered with Yes.
+        try:
+            refuse_volume_surface(app.facadeClient.checkout(),
+                                  [item.gId() for item in items])
+        except VolumeSurfaceError:
+            await self._saySurfaceStays()
+            return
         if not await AsyncMessageBox().confirm(self._widget, self.tr('Remove geometries'),
-                                               self.tr('Are you sure you want to remove the selected items?')):
+                                               self.tr('Are you sure you want to remove the selected items?')
+                                               + self._usedInSettings(items)):
             return
 
         items = self._list.selectedItems()
-
-        from foammesh.core.facade.errors import FacadeError
-        from foammesh.core.geometry.rows import (
-            VolumeSurfaceError, freed_note, remove_geometry)
 
         freed = []
         db = app.facadeClient.checkout()
@@ -2692,8 +2796,7 @@ class GeometryPage(StepPage):
             removed = remove_geometry(
                 db, [item.gId() for item in items], freed)
         except VolumeSurfaceError:
-            await AsyncMessageBox().warning(self._widget, self.tr('Delete surfaces'),
-                                                self.tr('Surfaces contained in a volume cannot be deleted.'))
+            await self._saySurfaceStays()
             return
 
         for gId in removed:
@@ -2730,6 +2833,7 @@ class GeometryPage(StepPage):
         cadFiles = [f for f in files if f.suffix.lower() in CAD_SUFFIXES]
         surfaceFiles = [f for f in files if f.suffix.lower() not in CAD_SUFFIXES]
         self._toImport = [*cadFiles, *surfaceFiles]
+        self._twice = []
         self._readingFile = None
         # DP-637. The angle is read before anything is imported: a bare
         # float() further down raised out of this slot after the CAD half of
@@ -2839,7 +2943,79 @@ class GeometryPage(StepPage):
             await self._sayImportFailed(ex)
             return False
         await self._sayGmshMix()
+        if self._twice:
+            await modal(messages.warning, self._widget,
+                        self.tr('Import geometry'), '\n\n'.join(self._twice))
+        self._offerSection()
         return True
+
+    #: The view that looks straight at a section flat along each axis.
+    _SECTION_VIEWS = {'x': '+X', 'y': '+Y', 'z': '+Z'}
+    #: The case whose flat import was answered with No: not asked again.
+    _staysSolid = None
+
+    def _offerSection(self) -> None:
+        """Ask once, after an import, whether a flat section is meshed in 2D.
+
+        A flat face has no 3D mesh. It started as a body in open air all the
+        same, with an outer box and layers, and only the run said otherwise.
+        """
+        from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.geometry.store import flat_section_axis
+        from foammesh.view.engine_context import (
+            WHEN_SNAPPY, configured_engine, engine_holds)
+
+        try:
+            if engine_holds(configured_engine(), *WHEN_SNAPPY):
+                return                          # it meshes no section
+            axis = flat_section_axis(
+                GeometryArtifactStore(app.project.path).entries())
+            mode = app.facadeClient.field_values(
+                ('gmsh.dimensionality.mode',)).get('gmsh.dimensionality.mode')
+        except Exception:                        # noqa: BLE001 - only an offer
+            return
+        mode = str(getattr(mode, 'value', mode) or 'three_d').split('.')[-1]
+        case = str(app.project.path)
+        if axis is None or mode != 'three_d' or self._staysSolid == case:
+            return
+
+        def answered(answer):
+            if answer == QMessageBox.StandardButton.Yes:
+                self._meshSection(axis)
+            else:
+                self._staysSolid = case
+
+        messages.askQuestion(
+            self._widget, self.tr('Flat section'),
+            self.tr('The imported geometry is flat. Mesh it with Gmsh as a 2D section?\n\n'
+                    'Yes: Mesh dimension is set to 2D, and the outer domain '
+                    'and the boundary layers are switched off, because a '
+                    'section has neither.\n'
+                    'No: it stays 3D. A flat face needs a solid made of it '
+                    'with Build solid before it can be meshed.'),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+            then=answered)
+
+    @qasync.asyncSlot()
+    async def _meshSection(self, axis):
+        from foammesh.core.facade.errors import FacadeError
+
+        try:
+            await app.facadeClient.apply_fields({
+                'gmsh.dimensionality.mode': 'two_d',
+                'gmsh.describe_geometry.enabled': False,
+                'gmsh.boundary_layers.enabled': False})
+        except FacadeError as error:
+            await modal(messages.warning, self._widget,
+                        self.tr('Flat section'), str(error))
+            return
+        self._showFarfieldOverlay(False)
+        self._reloadFromDatabase()
+        view = getattr(getattr(self._ui, 'renderingView', None),
+                       'frameScene', None)
+        if view is not None:
+            view(self._SECTION_VIEWS[axis])
 
     async def _sayGmshMix(self) -> None:
         """DP-9221. On a Gmsh case, say at import that CAD and surfaces
@@ -2891,6 +3067,9 @@ class GeometryPage(StepPage):
         else:
             await modal(messages.warning, self._widget,
                         self.tr('Geometry loading error'), said)
+
+    #: What is to be said of the files of this import the case had already.
+    _twice = ()
 
     #: DP-8961. The files of this import that were not begun.
     _toImport = ()
@@ -3161,6 +3340,7 @@ class GeometryPage(StepPage):
                 parameters['tessellation'] = dict(tessellation)
             imported = await app.facadeClient.run('geometry.import', parameters)
             entry = imported.payload
+            _heldTwice(self, entry)
 
             def compose(entry=entry, source=source):
                 return _composeEntry(importer, entry, source.stem)
@@ -3208,6 +3388,7 @@ class GeometryPage(StepPage):
                 'geometry.import', {'source': str(source),
                                     'unit': _unitOf(unit, source)})
             entry = imported.payload
+            _heldTwice(self, entry)
             geometryId = entry['geometry_id']
             artifact = Path(entry['artifact'])
             # A surface that stays as it is keeps the names it was recorded
@@ -3279,6 +3460,14 @@ class GeometryPage(StepPage):
         if self._loaded:
             self._list.followBaseBox()
             self._list.followRoles()
+            # DP-9633. The scene is read again just before this: after an Undo
+            # of a move the line held the box of both places.
+            self._updateModelSize()
+            # DP-9634. So is the outer domain: after an Undo, or a move of the
+            # model by a connected program, the old box stood in the view.
+            if self._farfieldDialog is None and self._widget.isVisible():
+                self._updateFarfieldEntry()
+                self._showFarfieldOverlay(True)
 
     def _reloadFromDatabase(self):
         """One authoritative rebuild of the tree and the scene.

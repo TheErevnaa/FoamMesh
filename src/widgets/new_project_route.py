@@ -26,7 +26,7 @@ import threading
 import weakref
 
 from PySide6.QtCore import QObject, QTimer, Signal
-from PySide6.QtWidgets import (QButtonGroup, QFormLayout, QGridLayout,
+from PySide6.QtWidgets import (QButtonGroup, QDialog, QFormLayout, QGridLayout,
                                QHBoxLayout, QLabel, QPushButton, QRadioButton,
                                QSizePolicy, QWidget)
 
@@ -182,9 +182,11 @@ class ProjectRouteRows(QObject):
             reprobe.clicked.connect(
                 lambda _checked=False, engine=mesher: self.reprobe(engine))
             self._reprobeButtons[mesher] = reprobe
-            grid.addWidget(button, index, 0)
-            grid.addWidget(status, index, 1)
-            grid.addWidget(reprobe, index, 2)
+            # DP-9545. The line stands under its mesher on the whole width:
+            # between the two it had 108 px on the Import sheet.
+            grid.addWidget(button, 2 * index, 0)
+            grid.addWidget(reprobe, 2 * index, 2)
+            grid.addWidget(status, 2 * index + 1, 0, 1, 3)
         self._mesherLabel = QLabel(self.tr('Mesher'), host)
         self._mesherLabel.setObjectName('projectMesherLabel')
         self._mesherLabel.setBuddy(
@@ -242,7 +244,7 @@ class ProjectRouteRows(QObject):
         return ''
 
     def statusText(self, engine_id) -> str:
-        """The one line beside the mesher *engine_id*."""
+        """The one line under the mesher *engine_id*."""
         return self._statusLabels[engine_id].text()
 
     def readout(self) -> dict:
@@ -391,6 +393,7 @@ class ProjectRouteRows(QObject):
         """Show *report* as the status of *engine_id* (the probe's answer)."""
         self._reports[engine_id] = dict(report or {})
         self._sync()
+        self._makeRoom()
 
     def _probeTimedOut(self, token):
         if token != self._probeToken:
@@ -406,6 +409,7 @@ class ProjectRouteRows(QObject):
                     'Re-probe to ask again').format(self.PROBE_LIMIT_SECONDS)}
         if late:
             self._sync()
+            self._makeRoom()
 
     def _probeAnswered(self, token, reports):
         if token != self._probeToken:
@@ -413,3 +417,15 @@ class ProjectRouteRows(QObject):
         for mesher, report in reports.items():
             self._reports[mesher] = report
         self._sync()
+        self._makeRoom()
+
+    def _makeRoom(self):
+        """DP-9545. The answer comes after the box took its size; a longer
+        line was cut above and below."""
+        from shiboken6 import isValid
+        from .grow_to_fit import grow_to_fit
+        if not isValid(self._mesherCell):
+            return
+        box = self._mesherCell.window()
+        if isinstance(box, QDialog) and box.isVisible():
+            grow_to_fit(box)

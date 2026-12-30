@@ -325,6 +325,19 @@ def check_budget(shape, params: TessellationParams,
         f'more than the {max_triangles:,} an import allows. {remedy}')
 
 
+def _far(shape) -> bool:
+    from OCC.Core.Bnd import Bnd_Box
+    from OCC.Core.BRepBndLib import brepbndlib
+
+    from ..exact_points import is_far
+    box = Bnd_Box()
+    brepbndlib.Add(shape, box)
+    if box.IsVoid():
+        return False
+    x0, y0, z0, x1, y1, z1 = box.Get()
+    return is_far((x0, x1, y0, y1, z0, z1))
+
+
 def tessellate(shape, params: TessellationParams | None = None, *,
                max_triangles: int = MAX_TRIANGLES, unit_factor: float = 1.0):
     """Tessellate an OCCT shape into a vtkPolyData. Requires OCCT ([cad] extra).
@@ -360,7 +373,10 @@ def tessellate(shape, params: TessellationParams | None = None, *,
         shape, deflection, params.relative,
         math.radians(params.angular_deflection_deg), params.parallel)
 
+    # DP-9467. In double precision when the part is far from the origin.
     points = vtkPoints()
+    if _far(shape):
+        points.SetDataTypeToDouble()
     triangles = vtkCellArray()
     face_ids = vtkIntArray()
     face_ids.SetName('cadFaceId')

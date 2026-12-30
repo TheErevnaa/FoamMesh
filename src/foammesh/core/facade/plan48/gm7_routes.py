@@ -285,10 +285,18 @@ async def _elements(session, command) -> OperationResult:
         entities = ga.dim_tags(parameters.get('entities'))
     except ga.ActionRefusal as error:
         raise ValidationFailedError(str(error)) from error
+    dim, below = parameters.get('dim'), parameters.get('below')
+    if dim is not None and (isinstance(dim, bool) or dim not in (0, 1, 2, 3)):
+        raise ValidationFailedError('dim must be 0, 1, 2 or 3',
+                                    details={'parameter': 'dim'})
+    if below is not None and (isinstance(below, bool)
+                              or not isinstance(below, (int, float))):
+        raise ValidationFailedError('below must be a number',
+                                    details={'parameter': 'below'})
     live = _live(session)
     kwargs = {'entities': entities,
-              'dim': parameters.get('dim'),
-              'below': parameters.get('below'),
+              'dim': dim,
+              'below': below,
               'measure': str(parameters.get('measure') or 'minSICN'),
               'limit': int(parameters.get('limit') or 100000)}
     answer = await asyncio.to_thread(

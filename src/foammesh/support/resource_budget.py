@@ -94,6 +94,9 @@ PEAK_FACTORS: dict[str, dict[str, float]] = {
     # front. 1750 a cell puts that mesh at 30.6 GB, 10% over the measurement.
     'quality.cell_fields': {'file': 6.0, 'faces': 120.0, 'points': 48.0,
                             'cells': 1750.0, 'fixed': 64 * MIB},
+    # The full volume; beside it only the faces of the cells on the walls.
+    'quality.layer_heights': {'file': 6.0, 'faces': 120.0, 'points': 48.0,
+                              'fixed': 64 * MIB},
     # Composes reports already on disk; reads no mesh.
     'quality.summary': {'fixed': 16 * MIB},
     # CR3. The preview: the bounded boundary read, then VTK polydata, the
@@ -158,7 +161,7 @@ FACE_ZONE_FACTORS = {'faces': 120.0, 'points': 48.0}
 #: Operations that hold the single heavy slot.
 HEAVY_OPERATIONS = frozenset({
     'quality.fidelity', 'quality.resolution', 'quality.cell_fields',
-    'mesh.preview', 'mesh.volume', 'mesh.section',
+    'quality.layer_heights', 'mesh.preview', 'mesh.volume', 'mesh.section',
 })
 #: DP-5714 / DP-5715. Operations whose worker runs under the free RAM
 #: (:attr:`MemorySnapshot.budget`: available - GUI reserve, DP-6401), not under

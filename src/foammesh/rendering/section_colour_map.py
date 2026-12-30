@@ -125,7 +125,8 @@ class MapperColouring:
         key = id(mapper)
         if key not in self._saved:
             self._saved[key] = (mapper, mapper.GetScalarVisibility(),
-                                mapper.GetLookupTable())
+                                mapper.GetLookupTable(),
+                                mapper.GetScalarMode(), mapper.GetArrayName())
         drawAnew(mapper)
         mapper.SetLookupTable(lookupTable(mapped))
         mapper.SetScalarModeToUseCellFieldData()
@@ -146,11 +147,15 @@ class MapperColouring:
             saved = self._saved.pop(key, None)
             if saved is None:
                 continue
-            target, visible, table = saved
+            target, visible, table, mode, array = saved
             target.SetScalarVisibility(visible)
             if table is not None:
                 target.SetLookupTable(table)
-            target.SetScalarModeToDefault()
+            # DP-9567. The values it was coloured by before, too: at the
+            # default VTK looks for scalars no mesh here has, and draws grey.
+            if array:
+                target.SelectColorArray(array)
+            target.SetScalarMode(mode)
 
 
 # -- Plan 48 GM12: colouring a section of a Gmsh mesh (plan 4.10.1) ------------- #

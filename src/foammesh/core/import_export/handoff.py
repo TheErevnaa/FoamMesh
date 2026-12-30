@@ -47,8 +47,7 @@ from foammesh.core.quality import asked_for, patch_identity as pid
 from foammesh.core.naming import humanise_option
 from foammesh.core.quantities import names_text
 from foammesh.db.surface_intent import REGION_EACH_SIDE
-from foammesh.support.foam_word import (
-    WORD, WORD_BYTES, named_dictionaries)
+from foammesh.support.foam_word import WORD, named_dictionaries
 from foammesh.support.utils import replace_retrying
 
 SCHEMA_ID = 'foammesh-handoff'
@@ -488,41 +487,21 @@ def parse_region_properties(text: str) -> dict[str, str]:
     return result
 
 
-#: A zone entry: its name on a line of its own, ``{``, then either a
-#: ``type`` line (the zones FoamMesh's own writers add) or straight away its
-#: label list. OpenFOAM 13 writes no ``type`` line, so the face zone
-#: snappyHexMesh made for an internal face was read as no zone at all
-#: (DP-6067).
-_ZONE = re.compile(
-    rb'(?m)^[ \t]*(' + WORD_BYTES + rb')[ \t]*\r?\n[ \t]*\{[ \t]*\r?\n[ \t]*'
-    rb'(?:type[ \t]+(faceZone|cellZone|pointZone)[ \t]*;'
-    rb'|(?:face|cell|point)Labels\b)')
-_ZONE_SIZE = re.compile(rb'(?:faceLabels|cellLabels|pointLabels)\s+'
-                        rb'List<label>\s+(\d+)')
 #: The zone kind a zone file holds, for an entry that does not say.
 _ZONE_KIND = {'faceZones': 'faceZone', 'cellZones': 'cellZone',
               'pointZones': 'pointZone'}
 
 
 def read_zones(poly_mesh: Path, kind: str) -> list[dict]:
-    """``[{'name', 'kind', 'size'}]`` of ``faceZones``/``cellZones``.
+    """``[{'name', 'kind', 'size'}]`` of ``faceZones``/``cellZones``/
+    ``pointZones``, ASCII or binary, without parsing the label lists."""
+    from foammesh.core.mesh.poly_mesh_boundary import zone_sizes
 
-    Read by pattern, so an ASCII or binary zone file of any size is scanned
-    without parsing its label lists.
-    """
-    path = _existing(Path(poly_mesh) / kind)
-    if path is None:
-        return []
-    data = _read_bytes(path)
-    zones = []
-    for match in _ZONE.finditer(data):
-        size = _ZONE_SIZE.search(data, match.start(), match.end() + 400)
-        zone_kind = (match.group(2).decode('ascii') if match.group(2)
-                     else _ZONE_KIND.get(path.name.split('.')[0], kind))
-        zones.append({'name': match.group(1).decode('utf-8', 'replace'),
-                      'kind': zone_kind,
-                      'size': int(size.group(1)) if size else None})
-    return zones
+    # OpenFOAM 13 writes no ``type`` line (DP-6067): the file says it.
+    return [{'name': name, 'kind': said or _ZONE_KIND.get(kind, kind),
+             'size': size}
+            for name, said, size in zone_sizes(Path(poly_mesh), kind)
+            if said or size is not None]
 
 
 def _cell_count(poly_mesh: Path) -> int | None:

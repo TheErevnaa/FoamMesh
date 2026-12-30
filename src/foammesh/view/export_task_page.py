@@ -21,7 +21,7 @@ import html
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton,
@@ -42,13 +42,18 @@ from foammesh.core.import_export.authored import (
 from foammesh.core.import_export.couplings import LAST_EXPORT
 from foammesh.core.quality.level import (
     GOOD, LEVEL_MARKS, LEVEL_STATUS, UNCHECKED)
+from foammesh.core.geometry.boundary_roles import (
+    boundaries_from_manifest, mesh_boundaries)
 from foammesh.support import hosting, shares
 from foammesh.support.tasks import spawn
+from foammesh.view.configuration_read import counting_the_pairs_of_now
 from foammesh.view.export.export_form import (
     MESH_FORMATS, READING_THE_MESH, ExportForm, extrude_payload,
     register_inline_export)
 from foammesh.view.facade_client import query
 from foammesh.view.theming.status_colors import set_status
+from foammesh.view.widgets.only_walls_note import (
+    OnlyWallsNote, outer_domain_on)
 from foammesh.view.workflow_controls.task_page import (
     _STILL_ACCEPTED, EngineTaskPage)
 
@@ -280,6 +285,9 @@ class ExportTaskPage(EngineTaskPage):
         # reader is actually looking at.
         register_inline_export(self)
 
+        self._onlyWalls = OnlyWallsNote(self)
+        layout.addWidget(self._onlyWalls)
+
         # DP-244. Where the mesh went, read out of the export record rather
         # than out of this page's own state.
         self._record = QLabel('', self)
@@ -488,8 +496,24 @@ class ExportTaskPage(EngineTaskPage):
             section = getattr(form, 'setSection', None)
             if section is not None:
                 section(getattr(self, '_section', False))
-            form.setEntries(entries, recommended)
+            # DP-9623. The list is read again while the page is open, and
+            # filling it is no edit of the reader: the reason a press was
+            # refused, and Open folder, stay unless it changed what is asked.
+            asked = self._asksFor(form)
+            self._filling = True
+            try:
+                form.setEntries(entries, recommended)
+            finally:
+                self._filling = False
+            if self._asksFor(form) != asked:
+                self._formWasEdited()
         self._showOpenIn()
+
+    _filling = False
+
+    @staticmethod
+    def _asksFor(form) -> tuple:
+        return form.selectedFormat(), form.operationParameters()
 
     #: DP-8459. What the page knows is of the mesh before this one, or of
     #: none: the cells of the new one are being counted.
@@ -560,6 +584,8 @@ class ExportTaskPage(EngineTaskPage):
             self._entriesFailure = str(error)
             return (), 'openfoam'
         self._entriesFailure = ''
+        if payload.get('checking'):
+            self._askAgain()
         self._openInInfo = dict(payload.get('open_in') or {})
         self._section = bool(payload.get('meshes_a_section'))
         solver = str(payload.get('target_solver') or 'unselected')
@@ -568,6 +594,24 @@ class ExportTaskPage(EngineTaskPage):
         entries = tuple(entry for entry in payload.get('entries', ())
                         if entry.get('entry_id') in MESH_FORMATS)
         return entries, str(payload.get('recommended_entry_id') or 'openfoam')
+
+    #: DP-9491. How often the formats are asked for while OpenFOAM's tools
+    #: are looked for, in milliseconds.
+    ASK_AGAIN = 700
+    _asksAgain = None
+
+    def _askAgain(self) -> None:
+        """Two formats are written by tools of OpenFOAM, and they were still
+        being looked for: read the list again until that has ended."""
+        if self._asksAgain is None:
+            self._asksAgain = QTimer(self)
+            self._asksAgain.setSingleShot(True)
+            self._asksAgain.timeout.connect(self._readAgain)
+        self._asksAgain.start(self.ASK_AGAIN)
+
+    def _readAgain(self) -> None:
+        if self._client.has_case():            # it may be closed by now
+            self._readFormats()
 
     # -- Open in FoamFlow / SU2Flow (DP-7039) ------------------------------- #
 
@@ -983,6 +1027,8 @@ class ExportTaskPage(EngineTaskPage):
             QUrl.fromLocalFile(str(folder_of(target)))))
 
     def _formWasEdited(self, *_args) -> None:
+        if self._filling:
+            return
         # DP-7069. Every change of the destination re-asks the footer, which
         # is not live while the destination is refused.
         if getattr(self, '_writtenTo', ''):
@@ -1314,7 +1360,39 @@ class ExportTaskPage(EngineTaskPage):
         self._showTaskNotes('\n'.join(
             line for line in texts if line not in last) if exportable
                             else '')
+        ExportTaskPage._sayOnlyWalls(self, exportable)
         self._refreshRecord()
+
+    def _sayOnlyWalls(self, exportable: bool) -> None:
+        """A mesh of a flow inside a model that is walls alone.
+
+        Read from the mesh itself: a side of the base grid that is left in it
+        is an opening. A mesh for SU2 has no such file, and its boundaries are
+        those of the model.
+        """
+        note = getattr(self, '_onlyWalls', None)
+        if note is None:
+            return
+        boundaries = ()
+        if exportable and not outer_domain_on(self._client):
+            from foammesh.core.import_export.handoff import read_boundary
+            from foammesh.view.engine_context import WHEN_GMSH, engine_holds
+
+            try:
+                boundaries = mesh_boundaries(read_boundary(
+                    Path(self._client.case_path) / 'constant' / 'polyMesh'))
+                if not boundaries and engine_holds(
+                        self.engine_id, *WHEN_GMSH):
+                    boundaries = self._modelBoundaries()
+            except Exception:                    # noqa: BLE001 - advisory only
+                logger.debug('the boundaries were not read', exc_info=True)
+        note.say(boundaries)
+
+    def _modelBoundaries(self) -> tuple:
+        from foammesh.view.snappy_workflow.layers_page import prepared_manifest
+
+        return boundaries_from_manifest(counting_the_pairs_of_now(
+            self._client, prepared_manifest(self._client)))
 
     def _reportVerdict(self) -> dict:
         """The verdict the strip shows for the case's mesh, or ``{}``.

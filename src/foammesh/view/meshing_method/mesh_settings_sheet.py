@@ -112,13 +112,15 @@ class ResourcesRows(QWidget):
         try:
             index = self._mode.findData(held.mode)
             self._mode.setCurrentIndex(max(index, 0))
-            shown = machine.count(held, self._engine)
+            shown = machine.count(held, self._engine, of_case=self._store)
             self._cores.setValue(float(min(shown, self._cores.maximum())))
             self._cores.setEnabled(held.mode == 'parallel')
         finally:
             self._syncing = False
-        self._basis.setText(machine.basis_line(held, self._engine))
-        self._basis.setToolTip(machine.tooltip(held, self._engine))
+        self._basis.setText(machine.basis_line(
+            held, self._engine, of_case=self._store))
+        self._basis.setToolTip(machine.tooltip(
+            held, self._engine, of_case=self._store))
 
     def _edited(self, *_):
         if self._syncing:

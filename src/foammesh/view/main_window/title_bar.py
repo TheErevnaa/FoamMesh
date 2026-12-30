@@ -43,8 +43,10 @@ the theme; the defaults below are only for a widget shown with no theme.
 from __future__ import annotations
 
 from PySide6.QtCore import (
-    Property, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal)
-from PySide6.QtGui import QColor, QFontMetrics, QGuiApplication, QPainter, QPen
+    Property, QCoreApplication, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt,
+    QTimer, Signal)
+from PySide6.QtGui import (
+    QColor, QFontMetrics, QGuiApplication, QPainter, QPen, QResizeEvent)
 from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QHBoxLayout, QMainWindow, QMenuBar, QSizePolicy,
     QWidget)
@@ -127,6 +129,13 @@ class MenuRowCorner(QWidget):
         done = super().event(event)
         if event.type() == QEvent.Type.LayoutRequest:
             self.arrange()
+            menubar = self._window.menuBar()
+            if self.width() != self.sizeHint().width():
+                # DP-9563. The menu row gives its corner a width when it is
+                # resized itself, from the texts before arrange() chose
+                # longer ones, and gave the longer ones no room.
+                QCoreApplication.sendEvent(
+                    menubar, QResizeEvent(menubar.size(), menubar.size()))
         return done
 
     def arrange(self) -> None:

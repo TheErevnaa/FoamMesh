@@ -82,7 +82,11 @@ _defaults={
         "DebuggerCall_Darwin":"lldb -o run -k bt -- {exe} {args}"
     },
     "CaseBuilder":{
-        "descriptionPath": eval('["'+path.curdir+'","'+path.join(userDirectory(),"caseBuilderDescriptions")+'","'+path.join(globalDirectory(),"caseBuilderDescriptions")+'"]'),
+        # FoamMesh: a list, not text for eval (Windows paths are no escapes);
+        # userDirectory() doubles the backslashes for the text files.
+        "descriptionPath": [path.curdir,
+                            path.join(userDirectory().encode("ascii").decode("unicode_escape"),"caseBuilderDescriptions"),
+                            path.join(globalDirectory(),"caseBuilderDescriptions")],
     },
     "Formats":{
         "error"       : "bold,red,standout",

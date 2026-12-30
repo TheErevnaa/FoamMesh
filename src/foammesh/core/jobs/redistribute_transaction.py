@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import gzip
 import hashlib
 import json
 import logging
@@ -44,7 +43,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from foammesh.support.foam_word import WORD_BYTES
 from foammesh.support.utils import rename_retrying, replace_retrying
 from . import case_lease
 from .run_records import _write_durably
@@ -256,81 +254,11 @@ def _free_bytes(path: Path) -> int:
 # Census: what the processor cases hold, as global invariants
 # --------------------------------------------------------------------------- #
 
-_FOAMFILE = re.compile(rb'FoamFile\s*\{(.*?)\}', re.DOTALL)
-_ZONE_TOKEN = re.compile(
-    rb'(?P<name>' + WORD_BYTES + rb')\s*\{'
-    rb'|(?P<kind>cell|face|point)Labels\s+List<label>\s*(?P<count>\d+)\s*(?P<open>[({])'
-    rb'|flipMap\s+List<bool>\s*(?P<flips>\d+)\s*(?P<fopen>[({])')
-
-
-def _member(mesh: Path, name: str) -> Path | None:
-    for candidate in (mesh / name, mesh / f'{name}.gz'):
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def _read_member(path: Path) -> bytes:
-    if path.suffix == '.gz':
-        with gzip.open(path, 'rb') as stream:
-            return stream.read()
-    return path.read_bytes()
-
-
-def _header(raw: bytes) -> tuple[dict, int]:
-    found = _FOAMFILE.search(raw)
-    if found is None:
-        return {}, 0
-    entries = {}
-    for key, value in re.findall(rb'(\w+)\s+([^;]+);', found.group(1)):
-        entries[key.decode('ascii', 'replace')] = value.strip().strip(b'"').decode(
-            'ascii', 'replace')
-    return entries, found.end()
-
-
 def zone_counts(mesh: Path, name: str) -> dict[str, int]:
-    """``{zone: label count}`` of one zone file, ASCII or binary.
+    """``{zone: label count}`` of one zone file, ASCII or binary."""
+    from foammesh.core.mesh.poly_mesh_boundary import zone_sizes
 
-    Labels are skipped by their declared count, so a binary list cannot be
-    mistaken for a zone name.
-    """
-    path = _member(mesh, name)
-    if path is None:
-        return {}
-    raw = _read_member(path)
-    header, start = _header(raw)
-    binary = header.get('format', 'ascii') == 'binary'
-    width = 4
-    found = re.search(r'label\s*=\s*(\d+)', header.get('arch', ''))
-    if found:
-        width = int(found.group(1)) // 8
-    counts: dict[str, int] = {}
-    current = None
-    position = start
-    while True:
-        token = _ZONE_TOKEN.search(raw, position)
-        if token is None:
-            break
-        if token.group('name') is not None:
-            current = token.group('name').decode('utf-8', 'replace')
-            counts.setdefault(current, 0)
-            position = token.end()
-            continue
-        if token.group('kind') is not None:
-            count, opener, size = int(token.group('count')), token.group('open'), width
-            if current is not None:
-                counts[current] = count
-        else:
-            count, opener, size = int(token.group('flips')), token.group('fopen'), 1
-        if opener == b'{':
-            position = raw.find(b'}', token.end()) + 1
-        elif binary:
-            position = token.end() + count * size + 1
-        else:
-            position = raw.find(b')', token.end()) + 1
-        if position <= 0:
-            break
-    return counts
+    return {zone: count or 0 for zone, _type, count in zone_sizes(mesh, name)}
 
 
 @dataclass

@@ -111,6 +111,13 @@ QTableView QHeaderView::section {
     background: {{background.raised}};
 }
 
+/* DP-9606. The rule under the title of Geometry: Qt draws a sunken line in
+ * the light colour of the palette, which is white in the dark theme. */
+QFrame#line {
+    border: 0;
+    border-top: 1px solid {{border.default}};
+}
+
 /* Single-line editors (Plan 44 MF19) */
 /* The editors used to take their height from the font alone (25 px for a
  * line edit, 27 for a spin box) while a button was 28. 20 px of content +

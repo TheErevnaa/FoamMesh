@@ -1371,7 +1371,9 @@ def _import_label(details: dict) -> str:
     parts = [part for part in source.split('/') if part]
     while len(parts) > 1 and parts[-1] in ('polyMesh', 'constant'):
         parts.pop()
-    return f'Imported from {parts[-1]}' if parts else 'Imported mesh'
+    unit = str(details.get('source_unit') or 'm')
+    read = '' if unit == 'm' else f', read in {unit}'
+    return f'Imported from {parts[-1]}{read}' if parts else 'Imported mesh'
 
 
 def unclaimed_case_mesh(case_path):

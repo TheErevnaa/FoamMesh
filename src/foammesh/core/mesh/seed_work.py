@@ -315,12 +315,13 @@ def run(args: dict) -> dict:
 def _distance_in(path):
     from vtkmodules.vtkIOGeometry import vtkSTLReader
 
+    from foammesh.core.geometry.exact_points import with_exact_points
     from foammesh.core.geometry.facets import distance_to
 
     reader = vtkSTLReader()
     reader.SetFileName(path)
     reader.Update()
-    surface = reader.GetOutput()
+    surface = with_exact_points(reader.GetOutput(), path)       # DP-9467
     return (distance_to(surface).EvaluateFunction
             if surface.GetNumberOfPoints() else None)
 

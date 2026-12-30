@@ -441,6 +441,10 @@ class GmshMeshingEngine:
     keeps_wrap_triangles = True
     empties_nested_zones = False
     in_process_stages = ('publish',)
+    #: A mesh of this engine is that of one run, kept with its settings under
+    #: ``foammesh/runs``; there are no kept stages of it. Read with
+    #: ``getattr(engine, 'keeps_whole_runs', False)``.
+    keeps_whole_runs = True
 
     def __init__(self, *, profile=None, runtime_probe=None):
         self._profile = profile

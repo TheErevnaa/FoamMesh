@@ -92,6 +92,18 @@ class ContextMenu(QMenu):
         self._surfaceEdgeDisplayAction.setCheckable(True)
         self._noCutAction.setCheckable(True)
 
+        for action, name in (
+                (self._showAction, 'partShow'), (self._hideAction, 'partHide'),
+                (self._opacityAction, 'partOpacity'),
+                (self._colorAction, 'partColour'),
+                (self._wireFrameDisplayAction, 'partWireframe'),
+                (self._surfaceDisplayAction, 'partSurface'),
+                (self._surfaceEdgeDisplayAction, 'partSurfaceEdges'),
+                (self._noCutAction, 'partNoCut'),
+                (self._isolateAction, 'partIsolate'),
+                (self._showAllAction, 'partShowAll')):
+            action.setObjectName(name)
+
         self._connectSignalsSlots()
 
     def execute(self, pos, properties: Properties):
@@ -918,6 +930,22 @@ class DisplayControl(QObject):
         self._visibilityChanged()
         return len(visible)
 
+    def drawBoundaryOnly(self, patches, cells) -> None:
+        """DP-9083. Hide *cells*, and draw *patches* with the lines of the
+        mesh. A patch that is hidden stays hidden."""
+        changed = False
+        for key in cells:
+            item = self._items.get(key)
+            if item is not None and item.isActorVisible():
+                item.setActorVisible(False)
+                changed = True
+        for key in patches:
+            item = self._items.get(key)
+            if item is not None:
+                item.actorInfo().setDisplayMode(DisplayMode.SURFACE_EDGE)
+        if changed:
+            self._visibilityChanged()
+
     def selectedActors(self):
         """The rows currently selected, as DisplayItems."""
         return self._displayItems(self._list.selectedItems())
@@ -1002,21 +1030,31 @@ class DisplayControl(QObject):
             setter(translucent)
 
     def _applyCutOption(self, enabled):
+        self._cutItems(self._selectedItems, enabled)
+
+    def setPartsCut(self, keys, enabled) -> bool:
+        """DP-9559. *No cut* of the menu, for these parts. False without a
+        section."""
+        return self._cutItems([self._items[str(key)] for key in keys],
+                              enabled)
+
+    def _cutItems(self, items, enabled) -> bool:
         option = self._cutTool.option()
         if option is None:
-            return
+            return False
         cutType, planes = option
         if cutType == CutType.CLIP:
-            for item in self._selectedItems:
+            for item in items:
                 item.setCutEnabled(enabled)
                 item.actorInfo().clip(planes)
         else:
-            for item in self._selectedItems:
+            for item in items:
                 item.setCutEnabled(enabled)
                 item.actorInfo().slice(planes)
 
         self.followShownParts()
         self._view.refresh()
+        return True
 
     def _displayWireframe(self):
         for item in self._selectedItems:

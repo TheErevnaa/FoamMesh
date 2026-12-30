@@ -1433,7 +1433,12 @@ class GeometryManager(ActorManager):
                 actor_ids = tuple(actor_id for actor_id in actor_ids
                                   if actor_id not in live)
             elif entity.status is SelectionStatus.STALE:
+                # DP-9605. As DP-6117: a preparation older than the geometry
+                # says nothing against the surfaces. A body was turned and
+                # the whole model lost its colours.
                 role = 'stale'
+                actor_ids = tuple(actor_id for actor_id in actor_ids
+                                  if actor_id not in live)
             elif stable_id in snapshot.preview_ids:
                 role = 'preview'
             elif stable_id in snapshot.selected_ids:

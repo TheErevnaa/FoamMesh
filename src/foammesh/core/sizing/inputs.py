@@ -50,6 +50,9 @@ class SizeFieldInputs:
     smoothing: bool = True
     threads: int = 4
     aniso: bool = False
+    #: Not an argument of the tool: ``body_sizes`` holds the field to it for
+    #: Gmsh. 0 leaves the field as the tool made it.
+    cells_across_body: int = 0
 
     def validate(self) -> 'SizeFieldInputs':
         if not (self.hmin > 0 and self.hbulk > 0 and self.hmax > 0):
@@ -65,6 +68,8 @@ class SizeFieldInputs:
             raise SizeFieldInputError('at least 3 nodes per full circle')
         if self.nodes_per_gap < 0:
             raise SizeFieldInputError('nodes per gap cannot be negative')
+        if self.cells_across_body < 0:
+            raise SizeFieldInputError('cells across a body cannot be negative')
         if not 1.0 <= self.feature_angle <= 179.0:
             raise SizeFieldInputError('feature angle lies in 1..179 degrees')
         return self

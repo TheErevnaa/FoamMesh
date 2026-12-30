@@ -3296,6 +3296,13 @@ class LayersStage:
                            'named; prepare the geometry with named groups, or '
                            'name the numbered faces above.')
             self.warnings.append(reason)
+            # DP-9470. For the table of the layers, the verdict and the
+            # answer of the run.
+            before = self.statistics.get('layersUnmatched') or {}
+            self.statistics['layersUnmatched'] = {
+                'patches': sorted({*(before.get('patches') or ()), *missing}),
+                'note': ' '.join(dict.fromkeys(filter(
+                    None, (before.get('note'), reason))))}
         return selected, skipped
 
     @staticmethod

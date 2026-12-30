@@ -110,32 +110,86 @@ def alternatives(pattern: str) -> tuple[str, ...]:
                  if part.strip() and part not in ('|', '(', ')'))
 
 
+def names_now(name, names) -> tuple[str, ...]:
+    """What *name* is called after an edit; *names* is old to new. A surface
+    that was cut has several new names there (DP-9470), a tuple of them."""
+    new = names.get(name, name)
+    return (new,) if isinstance(new, str) else tuple(map(str, new))
+
+
+def renamed_names(held, names) -> list[str]:
+    """The names *held* after an edit, none of them twice."""
+    return list(dict.fromkeys(
+        new for name in held for new in names_now(name, names)))
+
+
+def renamed_rows(rows, names, field: str = 'patch') -> list[dict]:
+    """*rows*, each set for the surface in *field*, after an edit: a row for
+    every piece of one that was cut, one for those that became one."""
+    found, seen = [], set()
+    for row in rows:
+        new = names_now(row.get(field), names) if row.get(field) in names \
+            else (row.get(field),)
+        for name in new:
+            if name and name in seen:
+                continue
+            seen.add(name)
+            found.append({**row, field: name})
+    return found
+
+
+def _renamed(parts, find, joined: str, written=str) -> str:
+    """*parts*, names at the even places and what parts them between, with
+    what *find* gives for a name (``None``: as it is), none twice."""
+    found = [find(part.strip()) if part.strip() else None for part in parts]
+    if not any(found):
+        return ''.join(parts)
+    out, seen = [], set()
+    for at, (part, new) in enumerate(zip(parts, found)):
+        name = part.strip()
+        if at % 2 or not name:
+            out.append(part)
+            continue
+        fresh = [item for item in dict.fromkeys(
+            map(written, new) if new else (name,)) if item not in seen]
+        if not fresh:                   # it is there by another old name
+            while len(out) > 1 and (len(out) % 2 == 0 or not out[-1].strip()):
+                out.pop()
+            continue
+        seen.update(fresh)
+        out.append(part.replace(name, joined.join(fresh)))
+    return ''.join(out)
+
+
 def renamed_pattern(pattern, names) -> str:
     """DP-8522. *pattern* after patches were renamed, *names* old to new.
 
-    An alternative that is the old name takes the new one. A wildcard is left
-    as it is: it was meant for more than one patch.
+    An alternative that is the old name takes the new one, or all of them
+    (:func:`names_now`). A wildcard is left as it is: it was meant for more
+    than one patch.
     """
-    text = str(pattern or '')
-    parts = _parts(text)
-    for at, part in enumerate(parts):
-        old = part.strip()
+    parts = _parts(str(pattern or ''))
+    ends = ('', '')
+    if parts[0] == '(' and len(parts) > 1:
+        ends, parts = ('(', ')'), parts[1:-1]
+
+    def find(old):
         # As typed first: a dot is a sign of the expression and in a name.
-        new = names.get(old, names.get(re.sub(r'\\(\W)', r'\1', old)))
-        if old and new is not None:
-            parts[at] = part.replace(old, re.escape(str(new)))
-    return ''.join(parts)
+        for name in (old, re.sub(r'\\(\W)', r'\1', old)):
+            if name in names:
+                return names_now(name, names)
+        return None
+    return ends[0] + _renamed(parts, find, '|', re.escape) + ends[1]
 
 
 def renamed_list(text, names, separators: str = ',\n') -> str:
     """*text*, a list of names, after a rename; its spacing is kept, so the
     rename taken back gives the text it was."""
-    parts = re.split(f'([{re.escape(separators)}])', str(text or ''))
-    for at, part in enumerate(parts):
-        old = part.strip()
-        if old in names:
-            parts[at] = part.replace(old, str(names[old]))
-    return ''.join(parts)
+    text = str(text or '')
+    return _renamed(
+        re.split(f'([{re.escape(separators)}])', text),
+        lambda old: names_now(old, names) if old in names else None,
+        ' ' if ' ' in separators and ',' not in text else ', ')
 
 
 def unmatched_alternatives(pattern: str, names) -> tuple[str, ...]:

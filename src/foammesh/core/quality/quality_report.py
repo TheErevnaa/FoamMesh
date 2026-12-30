@@ -63,10 +63,11 @@ def _centroid(element: dict) -> str:
 
 
 def worst_rows(elements) -> list:
-    """``[(tag, value, centroid text, zone)]`` for the elements listed."""
+    """``[(tag, value, centroid text, zone, patch)]`` for the elements listed."""
     return [(_text(e.get('tag')),
              _figure(e.get('value'), *shown_as(e.get('metric'))), _centroid(e),
-             _text(e.get('zone'))) for e in (elements or ())]
+             _text(e.get('zone')), _text(e.get('patch')))
+            for e in (elements or ())]
 
 
 def rows_with_layers(metrics) -> list:
@@ -123,6 +124,10 @@ def build_report(*, identity: dict, verdict: dict, metric_label: str,
                  histogram: dict | None = None, metric: str = '',
                  dimension: int = 3) -> tuple:
     """``(html, markdown)`` for the data the Mesh quality tab shows."""
+    if verdict.get('stale'):                                    # DP-9493
+        from foammesh.core.quality.verdict import verdict_of_changed_mesh
+
+        verdict = verdict_of_changed_mesh()
     verdict = verdict if verdict.get('level') else with_level(verdict)
     identity_rows = [(label, _text(identity.get(key)))
                      for key, label in IDENTITY_ROWS if identity.get(key)]
@@ -130,7 +135,8 @@ def build_report(*, identity: dict, verdict: dict, metric_label: str,
     metric_headers = [label for _key, label in METRIC_COLUMNS]
     found = _findings(verdict)
     worst_headers = ['Element', 'Value',
-                     f'Centroid ({display_unit.current()})', 'Zone']
+                     f'Centroid ({display_unit.current()})', 'Zone',
+                     'Patch']
     worst_table = worst_rows(worst)
     headline = display_unit.in_text(_text(verdict.get('levelLine')))
     total = (histogram or {}).get('total')

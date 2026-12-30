@@ -12,6 +12,8 @@ governing control -- ``includedAngle`` -- had no visible effect at all.
 """
 from __future__ import annotations
 
+import math
+
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QAbstractItemView, QFileDialog, QFormLayout, QGroupBox, QHeaderView,
@@ -471,11 +473,19 @@ class _FeatureFilterGroup(FieldGroupPage):
             return
         low, high = bounds[::2], bounds[1::2]
         pad = 0.1 * max(hi - lo for lo, hi in zip(low, high))
+        if not pad > 0:
+            return
+        # DP-9515. Outwards to two figures of the padding: four figures of
+        # the coordinate cut a small model far from the origin.
+        places = 1 - math.floor(math.log10(pad))
         for field, editor in zip(SUBSET_BOX_FIELDS, editors):
             end, axis = field.rsplit('subset_box_', 1)[1].split('.')
             at = 'xyz'.index(axis)
             number = low[at] - pad if end == 'min' else high[at] + pad
-            editor.set_value(float(f'{number:.4g}'))
+            steps = number * 10.0 ** places
+            steps = (math.floor(steps + 1e-6) if end == 'min'
+                     else math.ceil(steps - 1e-6))
+            editor.set_value(round(steps / 10.0 ** places, max(places, 0)))
             self._on_changed(field, editor.value())
 
     def _browse_added_features(self, editor) -> None:

@@ -1031,18 +1031,19 @@ _REFUSAL_KINDS = {'Relation': 'relation', 'Periodic pair': 'periodic pair',
                   'Body': 'body'}
 
 
-def _snappy_refusals(db, prepared) -> list:
-    """The snappy dictionaries' surface-role refusals, written nowhere."""
+def _snappy_refusals(db, prepared, seed=None) -> list:
+    """The snappy dictionaries' surface-role refusals, written nowhere.
+    *seed*: where the run puts the region of a case that has none."""
     from foammesh.core.geometry import BBox
     from foammesh.openfoam.case_builder import CaseBuilder
     builder = CaseBuilder(db, BBox(0, 1, 0, 1, 0, 1))
-    return builder.surface_role_refusals(prepared or None)
+    return builder.surface_role_refusals(prepared or None, seed)
 
 
 def build_issues(db, route, target, *, document=None, prepared=None,
                  dimensionality: str | None = None,
                  known: Iterable[IntentIssue] = (),
-                 castellates: bool = True) -> list[IntentIssue]:
+                 castellates: bool = True, seed=None) -> list[IntentIssue]:
     """DP-6071. What the route's builder would refuse, as blocking issues.
 
     The capability table judges each role on its own; some refusals are
@@ -1074,7 +1075,7 @@ def build_issues(db, route, target, *, document=None, prepared=None,
     found: list[IntentIssue] = []
     if route == ROUTE_SNAPPY:
         try:
-            refusals = _snappy_refusals(db, prepared)
+            refusals = _snappy_refusals(db, prepared, seed)
         except Exception:  # noqa: BLE001 - the run will say it itself
             refusals = []
         for refusal in refusals:
@@ -1381,8 +1382,8 @@ def region_side_issues(document, route, target, *, case_path=None,
 
 def preflight(db, case_path, route, target, *, stage: str, prepared=None,
               geometry: Iterable = (), dimensionality: str | None = None,
-              stale: bool = False,
-              castellates: bool = True) -> list[IntentIssue]:
+              stale: bool = False, castellates: bool = True,
+              seed=None) -> list[IntentIssue]:
     """Every issue the run (or export) pre-flight judges, blocking or not.
 
     :func:`gate` raises on the blocking ones; the stage report lists them
@@ -1411,7 +1412,7 @@ def preflight(db, case_path, route, target, *, stage: str, prepared=None,
         issues.extend(build_issues(
             db, route, target, document=document, prepared=prepared,
             dimensionality=dimensionality, known=issues,
-            castellates=castellates))
+            castellates=castellates, seed=seed))
     if stale and case_path is not None:
         found = stale_issue(case_path, document, route, target)
         if found is not None:
@@ -1421,7 +1422,8 @@ def preflight(db, case_path, route, target, *, stage: str, prepared=None,
 
 def gate(db, case_path, route, target, *, stage: str, prepared=None,
          geometry: Iterable = (), dimensionality: str | None = None,
-         stale: bool = False, castellates: bool = True) -> list[IntentIssue]:
+         stale: bool = False, castellates: bool = True,
+         seed=None) -> list[IntentIssue]:
     """The one check a run (``stage='run'``) or an export (``'export'``)
     makes before it starts. Raises :class:`SurfaceIntentRefused` naming
     every blocking issue; returns the non-blocking ones.
@@ -1432,7 +1434,7 @@ def gate(db, case_path, route, target, *, stage: str, prepared=None,
     issues = preflight(db, case_path, route, target, stage=stage,
                        prepared=prepared, geometry=geometry,
                        dimensionality=dimensionality, stale=stale,
-                       castellates=castellates)
+                       castellates=castellates, seed=seed)
     refused = blocking(issues)
     if refused:
         raise SurfaceIntentRefused(refused, stage=stage)

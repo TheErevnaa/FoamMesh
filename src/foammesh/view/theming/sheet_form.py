@@ -958,6 +958,9 @@ class _ButtonEliser(QObject):
 def shrink_button_text(buttons) -> None:
     """Make every check box / fold header in ``buttons`` shrinkable."""
     for button in buttons:
+        # DP-9547. A heading that takes a second line is never cut.
+        if getattr(button, 'wraps', bool)():
+            continue
         if button.property('foammeshFullText') is None and button.text():
             _ButtonEliser(button)
 

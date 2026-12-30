@@ -19,6 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from foammesh.core.facade import feature_angle as angle_rules
+from foammesh.core.naming import split_words
 from foammesh.core.quantities import count_text
 
 from . import field_runner, gmsh_mapping, snappy_mapping
@@ -38,6 +39,7 @@ _ROW = re.compile(r'^(?P<collection>[^\[\]]+)\[(?P<key>.*)\]\.(?P<element>.+)$')
 #: Plan 47 DP-2865. A body's whole distance ramp, ``volume_bands[<group>]``.
 _RAMP = re.compile(r'^' + re.escape(snappy_mapping.VOLUME_BANDS)
                    + r'\[(?P<key>[^\]]*)\]$')
+_TARGET = re.compile(r'^([^\[\]]+)\[(.*)\](.*)$')
 #: The only geometry rows a field group is created for.
 _TRI_SURFACE = 'triSurfaceMesh'
 RAMP_PREFIX = 'ramp:'
@@ -75,6 +77,8 @@ def stored_inputs(db) -> dict:
         'gradation': float(_get(db, 'sizeField/gradation', 1.1) or 1.1),
         'nodes_per_two_pi': int(_get(db, 'sizeField/nodesPerTwoPi', 20) or 20),
         'nodes_per_gap': int(_get(db, 'sizeField/nodesPerGap', 4) or 0),
+        'cells_across_body': int(
+            _get(db, 'sizeField/cellsAcrossBody', 4) or 0),
         'smoothing': bool(_get(db, 'sizeField/smoothing', True)),
         'aniso': bool(_get(db, 'sizeField/anisotropic', False)),
         'use_as_background': _truthy(_get(db, 'sizeField/useAsBackground',
@@ -88,8 +92,11 @@ def stored_inputs(db) -> dict:
     }
 
 
-def resolve_inputs(db, bounds, overrides=None) -> SizeFieldInputs:
-    """Defaults from the model, then what the case holds, then overrides."""
+def resolve_inputs(db, bounds, overrides=None,
+                   held: bool | None = None) -> SizeFieldInputs:
+    """Defaults from the model, then what the case holds, then overrides.
+    *held*: whether the field itself is held to thin bodies, as for Gmsh;
+    ``None`` asks the mesher of the case."""
     stored = stored_inputs(db)
     typed = {k: v for k, v in stored.items() if k in ('hmin', 'hmax', 'hbulk')
              and v > 0}
@@ -100,6 +107,13 @@ def resolve_inputs(db, bounds, overrides=None) -> SizeFieldInputs:
                          'snappy_layer_proposals')}
     typed.update({k: v for k, v in (overrides or {}).items()
                   if v not in (None, '')})
+    from foammesh.core.engine.registry import configured_engine_id
+    if held is None:
+        held = configured_engine_id(db) == 'gmsh'
+    if not held:
+        # There the levels of the surfaces do it (`with_body_levels`).
+        rest['cells_across_body'] = 0
+        typed.pop('cells_across_body', None)
     return default_inputs(bounds, typed=typed,
                           preset=_get(db, 'mesh/sizePreset'), **rest)
 
@@ -879,14 +893,13 @@ def on_their_own(rows) -> set:
 #: The levels of a surface refinement group.
 _LEVELS = ('surfaceRefinement.minimumLevel', 'surfaceRefinement.maximumLevel',
            'featureEdgeRefinementLevel', 'gapLevelIncrement')
-#: The highest level the controls take.
-MAX_LEVEL = 10
+MAX_LEVEL = snappy_mapping.MAX_LEVEL
 
 
 def with_body_levels(db, case_path, rows, store, aliases=None,
                      categories=None, across: int = 1,
-                     smallest: float = 0.0, largest: float = 0.0
-                     ) -> tuple[list[Proposal], set]:
+                     smallest: float = 0.0, largest: float = 0.0,
+                     round_bodies: int = 0) -> tuple[list[Proposal], set]:
     """*rows* with levels at which a cell zone or a solid has *across* cells
     through its body, and the surfaces that need a group of their own for it.
 
@@ -900,6 +913,10 @@ def with_body_levels(db, case_path, rows, store, aliases=None,
     DP-8245. The surfaces of a fin or a gap narrower than their cells are
     raised in the same way (:func:`narrow_places`), but for one too narrow for
     cells of *smallest*. That and *largest* are the sizes the field may give.
+
+    The surfaces of a body the fluid goes round get levels that put
+    *round_bodies* cells across its smallest side (:func:`thin_obstacles`),
+    0 for none, but none finer than *smallest*.
     """
     from foammesh.core.engine.surface_capabilities import prepared_mapping
     from foammesh.openfoam.case_builder import CaseBuilder
@@ -913,7 +930,8 @@ def with_body_levels(db, case_path, rows, store, aliases=None,
     bodies = bodies_with_cells_of_their_own(db)
     narrow = narrow_places(db, case_path, smallest, max(
         largest, getattr(store, 'base_cell', None) or 0) or math.inf)
-    if not (bodies or narrow):
+    thin_round = thin_obstacles(db, case_path) if round_bodies else {}
+    if not (bodies or narrow or thin_round):
         return raw, apart
     if bodies:
         raw = _without_layers_inside(db, raw, aliases, prepared)
@@ -944,6 +962,17 @@ def with_body_levels(db, case_path, rows, store, aliases=None,
                         prepared, narrow[gid], across, smallest)
                     # Two cells across hold it: then the field has the word.
                     if here is not None and here.least > max(
+                            need.level if need is not None else 0,
+                            int(_get(data, f'{collections[snappy_mapping.SURFACES]}/'
+                                     f'{row.value("castellationGroup")}/'
+                                     'surfaceRefinement/minimumLevel') or 0)):
+                        need = here
+                if gid in thin_round and row.value('castellationGroup') \
+                        not in (None, '', 'None'):
+                    here = builder.level_across(
+                        prepared, thin_round[gid], round_bodies, smallest,
+                        body=True)
+                    if here is not None and here.level > max(
                             need.level if need is not None else 0,
                             int(_get(data, f'{collections[snappy_mapping.SURFACES]}/'
                                      f'{row.value("castellationGroup")}/'
@@ -1021,6 +1050,35 @@ def narrow_places(db, case_path, smallest: float = 0.0,
                 < .999 * largest}
     except Exception:                                       # noqa: BLE001
         logger.info('the narrow places were not measured', exc_info=True)
+        return {}
+
+
+def thin_obstacles(db, case_path) -> dict:
+    """``{surface row key: metres}``: the smallest side of the thinnest body
+    with that surface, of the bodies the fluid goes round.
+
+    A body with flat sides has no curvature and no gap, which is all the
+    field measures: a post of 40 mm was given cells of 57 mm, and nothing but
+    a sheet was left of it.
+    """
+    from foammesh.core.geometry import thin_bodies, thin_spaces
+    from foammesh.core.mesh import snappy_farfield
+    from foammesh.db import surface_intent as model
+    from foammesh.openfoam.surface_roles import effective_intent
+
+    try:
+        seeds = [[float(value) for value in region.vector('point')]
+                 for region in dict(db.getElements('region') or {}).values()]
+        intent = effective_intent(db)
+        walls = {str(key): model._text(row.get('patchUuid'))
+                 for key, row in (intent.document.get('geometry') or {}).items()
+                 if model._is_surface(row) and model._text(row.get('patchUuid'))
+                 and intent.role(str(key)) == model.EXTERNAL}
+        shells = thin_spaces.of_the_case(case_path, walls)
+        return {} if shells is None else thin_bodies.across(
+            shells, walls, seeds, snappy_farfield.active(db) is not None)
+    except Exception:                                       # noqa: BLE001
+        logger.info('the thin bodies were not measured', exc_info=True)
         return {}
 
 
@@ -2152,6 +2210,30 @@ def store_for(case_path) -> ProposalStore:
     return ProposalStore.load(proposals_path(case_path))
 
 
+def follow_group(case_path, collection: str, name, renamed) -> None:
+    """The proposals for the group *name* of *collection* are those for the
+    group *renamed* now: the field still sizes what it sized, and a lock
+    holds. They stayed under the old name, and the levels the field had set
+    were taken for typed ones."""
+    path = proposals_path(case_path)
+    if not path.is_file():
+        return
+    store = ProposalStore.load(path)
+    old, new = _safe(name or ''), _safe(renamed or '')
+    collections = {collection, *{
+        snappy_mapping.VOLUMES: (snappy_mapping.VOLUME_BANDS,),
+        snappy_mapping.SURFACES: (snappy_mapping.FEATURE_BANDS,)}.get(
+            collection, ())}
+    moved = [store.rename(target, f'{base}[{new}]{rest}')
+             for target in list(store.entries)
+             for base, key, rest in [_TARGET.match(target).groups()
+                                     if _TARGET.match(target)
+                                     else ('', '', '')]
+             if base in collections and key == old != new]
+    if moved:
+        store.save()
+
+
 # -- target resolution -------------------------------------------------------- #
 
 @lru_cache(maxsize=1)
@@ -2293,6 +2375,51 @@ def merge_shared(db, writes: dict, current: dict) -> tuple[dict, dict]:
             continue
         out[targets[0]] = value
     return out, merged
+
+
+def levels_in_order(db, writes: dict) -> dict:
+    """*writes* with no surface minimum level above its maximum.
+
+    One of the two may be a person's and stay as it is: the other then goes
+    no further than that one.
+    """
+    out = dict(writes)
+    lowest, highest = _LEVELS[:2]
+    for target, value in writes.items():
+        match = _ROW.match(target)
+        if match is None or match.group('element') not in (lowest, highest):
+            continue
+        low = match.group('element') == lowest
+        path, _reason = resolve_target(db, target)
+        if path is None:
+            continue
+        own, other = [(lowest, highest), (highest, lowest)][not low]
+        # One group may hold several surfaces: its other level is written
+        # under the name of any of them.
+        beside = path[:-len(own.replace('.', '/'))] + other.replace('.', '/')
+        limit = next((given for name, given in writes.items()
+                      if resolve_target(db, name)[0] == beside),
+                     _get(db, beside))
+        try:
+            out[target] = (min if low else max)(int(value), int(limit))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def refused_notes(failed: dict) -> list[str]:
+    """One line for each proposal its control did not take, by name. One of
+    a group that is not there has no control, and is no news."""
+    out = []
+    for target, reason in failed.items():
+        if reason in (NOT_STORED, NO_ROW):
+            continue
+        ramp, row = _RAMP.match(target), _ROW.match(target)
+        control = 'distance bands' if ramp else ' '.join(split_words(
+            target.rpartition('.')[2])).lower()
+        group = (ramp or row).group('key') + ', ' if ramp or row else ''
+        out.append(f'Not set: {group}{control} ({str(reason).rstrip(".")}).')
+    return out
 
 
 def _same_value(left, right) -> bool:

@@ -187,7 +187,7 @@ def surface_bounds(path):
     or ``None`` where no size can be read."""
     from pathlib import Path
 
-    from vtkmodules.vtkIOGeometry import vtkOBJReader, vtkSTLReader
+    from vtkmodules.vtkIOGeometry import vtkSTLReader
 
     from foammesh.core.geometry.importers.stl_importer import readable_stl
 
@@ -200,11 +200,11 @@ def surface_bounds(path):
             with readable_stl(path) as readable:                   # DP-7431
                 reader.SetFileName(str(readable))
                 reader.Update()
+            data = reader.GetOutput()
         else:
-            reader = vtkOBJReader()
-            reader.SetFileName(str(path))
-            reader.Update()
-        data = reader.GetOutput()
+            from foammesh.core.geometry.importers.obj_importer import (
+                obj_polydata)
+            data = obj_polydata(path)                              # DP-9581
         if data is None or data.GetNumberOfPoints() == 0:
             return None
         box = tuple(float(value) for value in data.GetBounds())

@@ -295,6 +295,10 @@ class SizeFieldPanel(ChildControlPanel):
             editor.valueChanged.connect(
                 lambda *_args, key=key: self._rowEdited(key))
         self._kindShown = ''
+        #: DP-9549. The direction Near a plane was given Z in place of, until
+        #: the person sets one; and whether a plane of theirs faces X.
+        self._turnedFrom = None
+        self._planeFacesX = False
 
     def client(self):
         return self._client
@@ -411,14 +415,28 @@ class SizeFieldPanel(ChildControlPanel):
             return
         if key == 'field_type':
             kind = self.patternKind()
+            turned, self._turnedFrom = self._turnedFrom, None
+            if self._kindShown == 'near_plane' != kind:
+                self._planeFacesX = self._direction() == (1.0, 0.0, 0.0)
+            if turned and kind != 'near_plane' \
+                    and self._direction() == (0.0, 0.0, 1.0):
+                # DP-9549. Only looked at: the direction it had comes back.
+                for axis, value in zip('xyz', turned):
+                    self._write(f'direction.{axis}', value)
+                self._showDirection()
             if kind == 'near_plane' and self._kindShown != kind \
+                    and not self._planeFacesX \
                     and self._direction() == (1.0, 0.0, 0.0):
                 # A ground is the plane people mean; X is the flow's default.
                 self._kindShown = kind
+                turned = self._direction()
                 for axis, value in zip('xyz', (0.0, 0.0, 1.0)):
                     self._write(f'direction.{axis}', value)
+                self._turnedFrom = turned
                 self._showDirection()
             self._kindShown = kind
+        elif key.startswith('direction.'):
+            self._turnedFrom = None
         tools.followRow()
 
     def _direction(self) -> tuple:
@@ -442,6 +460,7 @@ class SizeFieldPanel(ChildControlPanel):
     def refreshRowNotes(self) -> None:
         if self._patternTools is not None:
             self._kindShown = self.patternKind()
+            self._turnedFrom, self._planeFacesX = None, False
             self._showDirection()
             self._patternTools.fitRow.reload()
         super().refreshRowNotes()

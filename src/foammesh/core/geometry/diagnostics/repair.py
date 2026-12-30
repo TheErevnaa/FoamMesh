@@ -14,6 +14,8 @@ from vtkmodules.vtkFiltersModeling import vtkFillHolesFilter
 
 from foammesh.core.geometry.facets import facets_only
 
+from .checks import STRAY_AREA, STRAY_CELLS, UNNAMED_PIECES, stray_pieces
+
 
 @dataclass(frozen=True)
 class TessellatedAction:
@@ -86,6 +88,8 @@ def _polydata_from_triangles(polydata, points, triangles, source_cell_ids,
     """Build a triangle surface while preserving point/cell array schemas."""
     from vtkmodules.vtkCommonCore import vtkPoints
     output, vtk_points, cells = vtkPolyData(), vtkPoints(), vtkCellArray()
+    if polydata.GetPoints() is not None:                        # DP-9467
+        vtk_points.SetDataType(polydata.GetPoints().GetDataType())
     vtk_points.SetNumberOfPoints(len(points))
     for point_id, point in enumerate(points):
         vtk_points.SetPoint(point_id, point)
@@ -126,7 +130,9 @@ def _boundary_loops(polydata):
                         for i in range(len(points)))
         size = math.sqrt(sum((max(p[a] for p in points) - min(p[a] for p in points)) ** 2
                              for a in range(3)))
-        result.append({'loop': cell_id, 'perimeter': perimeter, 'size': size})
+        result.append({'loop': cell_id, 'perimeter': perimeter, 'size': size,
+                       'edges': {frozenset(pair)
+                                 for pair in zip(points, points[1:])}})
     return result
 
 
@@ -200,6 +206,75 @@ def _carry_face_ids(source, output) -> None:
     output.GetCellData().AddArray(carried)
 
 
+def _boundary_edges(polydata) -> set:
+    """The open edges of *polydata*, each as the places of its two ends."""
+    edges = vtkFeatureEdges()
+    edges.SetInputData(polydata)
+    edges.BoundaryEdgesOn()
+    edges.FeatureEdgesOff()
+    edges.ManifoldEdgesOff()
+    edges.NonManifoldEdgesOff()
+    edges.Update()
+    output = edges.GetOutput()
+    return {frozenset(output.GetPoint(output.GetCell(i).GetPointId(end))
+                      for end in range(2))
+            for i in range(output.GetNumberOfCells())}
+
+
+#: The page shows the size of a hole rounded; a hole that is larger than the
+#: limit by the rounding alone is within it.
+_LIMIT_ROUNDING = 1e-3
+
+
+def _fits(size, hole_size) -> bool:
+    return size <= hole_size * (1 + _LIMIT_ROUNDING)
+
+
+def _without_large_fills(filled, first_new: int, hole_size: float):
+    """*filled* without the fills of holes larger than *hole_size*.
+
+    DP-9469. vtkFillHolesFilter compares its limit with the radius of a sphere
+    around the hole, so it fills holes up to twice the size the page shows.
+    Points keep their numbers: the caller matches cells by them.
+    """
+    owners, parent = {}, list(range(filled.GetNumberOfCells()))
+
+    def root(cell_id):
+        while parent[cell_id] != cell_id:
+            cell_id = parent[cell_id]
+        return cell_id
+
+    for cell_id in range(first_new, filled.GetNumberOfCells()):
+        ids = [filled.GetCell(cell_id).GetPointId(i) for i in range(3)]
+        for edge in zip(ids, ids[1:] + ids[:1]):
+            other = owners.setdefault(frozenset(edge), cell_id)
+            low, high = sorted((root(other), root(cell_id)))
+            parent[high] = low
+    fills = defaultdict(list)
+    for cell_id in range(first_new, filled.GetNumberOfCells()):
+        fills[root(cell_id)].append(cell_id)
+    large = set()
+    for cells in fills.values():
+        points = [filled.GetPoint(filled.GetCell(cell_id).GetPointId(i))
+                  for cell_id in cells for i in range(3)]
+        size = math.dist([min(axis) for axis in zip(*points)],
+                         [max(axis) for axis in zip(*points)])
+        if not _fits(size, hole_size):
+            large.update(cells)
+    if not large:
+        return filled
+    output, cells = vtkPolyData(), vtkCellArray()
+    output.SetPoints(filled.GetPoints())
+    output.GetPointData().ShallowCopy(filled.GetPointData())
+    keep = [i for i in range(filled.GetNumberOfCells()) if i not in large]
+    output.GetCellData().CopyAllocate(filled.GetCellData(), len(keep))
+    for new_id, old_id in enumerate(keep):
+        cells.InsertNextCell(filled.GetCell(old_id).GetPointIds())
+        output.GetCellData().CopyData(filled.GetCellData(), old_id, new_id)
+    output.SetPolys(cells)
+    return output
+
+
 def fill_holes(polydata, hole_size: float = 1e6, smooth_fill: bool = True):
     """Fill bounded boundary loops and report every loop's threshold outcome."""
     if hole_size <= 0:
@@ -213,6 +288,9 @@ def fill_holes(polydata, hole_size: float = 1e6, smooth_fill: bool = True):
     tri.SetInputData(f.GetOutput())
     tri.Update()
     out = _copy(tri.GetOutput())
+    if loops:
+        out = _without_large_fills(out, polydata.GetNumberOfCells(),
+                                   float(hole_size))
     new_cells = max(0, out.GetNumberOfCells() - polydata.GetNumberOfCells())
     _carry_face_ids(polydata, out)
     face_ids = out.GetCellData().GetArray('cadFaceId')
@@ -262,9 +340,15 @@ def fill_holes(polydata, hole_size: float = 1e6, smooth_fill: bool = True):
     if new_cells:
         out, oriented = consistent_normals(out)
         orientation = {'status': 'recomputed', **oriented}
-    outcomes = [{**loop, 'filled': loop['size'] <= hole_size,
-                 'reason': 'within threshold' if loop['size'] <= hole_size
-                 else 'larger than max_hole_size'} for loop in loops]
+    # DP-9469. What was filled is read from the surface that came out.
+    still_open = _boundary_edges(out) if loops else set()
+    outcomes = []
+    for loop in loops:
+        filled = not (loop.pop('edges') & still_open)
+        outcomes.append({**loop, 'filled': filled, 'reason': (
+            'within threshold' if filled
+            else 'not a closed loop' if _fits(loop['size'], hole_size)
+            else 'larger than max_hole_size')})
     return out, {'holes': outcomes, 'new_cells': new_cells,
                  'created_patch': 'repair_fill_1' if new_cells else None,
                  'smooth_fill': bool(smooth_fill),
@@ -320,26 +404,38 @@ def _cell_components(polydata):
     return components
 
 
-def drop_fragments(polydata, min_area_frac: float = 1e-6, min_cells: int = 10):
+def drop_fragments(polydata, min_area_frac: float = STRAY_AREA,
+                   min_cells: int = STRAY_CELLS):
     components = _cell_components(polydata)
-    total_area = sum(_area(polydata, i) for i in range(polydata.GetNumberOfCells()))
+    areas = [sum(_area(polydata, i) for i in ids) for ids in components]
+    owner = [0] * polydata.GetNumberOfCells()
+    for region, ids in enumerate(components):
+        for cell_id in ids:
+            owner[cell_id] = region
+    stray = set(stray_pieces(
+        polydata, [len(ids) for ids in components], areas, owner,
+        min_cells=min_cells, min_area_frac=min_area_frac))
+    faces = polydata.GetCellData().GetArray('cadFaceId')
     kept, dropped, retained = [], [], []
     for region, ids in enumerate(components):
-        area = sum(_area(polydata, i) for i in ids)
-        record = {'region': region, 'cells': len(ids), 'area': area,
+        record = {'region': region, 'cells': len(ids), 'area': areas[region],
                   'cell_ids': ids[:50_000]}
-        if len(ids) < int(min_cells) or area < total_area * float(min_area_frac):
-            dropped.append(record)
-        else:
+        if region not in stray:
             kept.extend(ids)
             retained.append(record)
-    if dropped and not retained:
-        # DP-8389. The largest piece is the surface, however small it is.
-        main = max(dropped, key=lambda record: (record['area'],
-                                                record['cells']))
-        dropped.remove(main)
-        retained.append(main)
-        kept.extend(components[main['region']])
+            continue
+        # DP-9466. What the page needs to say which piece goes.
+        corners = list(zip(*(polydata.GetPoint(polydata.GetCell(cell_id)
+                                               .GetPointId(i))
+                             for cell_id in ids for i in range(
+                                 polydata.GetCell(cell_id)
+                                 .GetNumberOfPoints()))))
+        low, high = [min(v) for v in corners], [max(v) for v in corners]
+        dropped.append({
+            **record, 'size': math.dist(low, high),
+            'center': [(a + b) / 2 for a, b in zip(low, high)],
+            'faces': (sorted({int(faces.GetTuple1(i)) for i in ids})
+                      if faces is not None else [])})
     return _subset(polydata, sorted(kept)), {
         'regions_dropped': dropped, 'regions_kept': retained}
 
@@ -569,7 +665,8 @@ TESSELLATED_ACTIONS = {
     'tess.orient': TessellatedAction(consistent_normals,
         ('inconsistent_orientation',), {}, 'low', band=1),
     'tess.drop_fragments': TessellatedAction(drop_fragments,
-        ('small_fragments',), {'min_area_frac': 1e-6, 'min_cells': 10},
+        ('small_fragments',), {'min_area_frac': STRAY_AREA,
+                               'min_cells': STRAY_CELLS},
         'medium', band=2),
     'tess.fill_holes': TessellatedAction(fill_holes,
         ('open_edges',), {'max_hole_size': 1e6, 'smooth_fill': True},
@@ -597,7 +694,11 @@ def execute_action(polydata, action: str, params: dict | None = None):
         values['max_hole_size'] = values.pop('hole_size')
     if action == 'tess.fill_holes':
         values['hole_size'] = values.pop('max_hole_size')
-    return spec.operation(polydata, **values)
+    output, changes = spec.operation(polydata, **values)
+    marked = polydata.GetFieldData().GetAbstractArray(UNNAMED_PIECES)
+    if marked is not None and output is not None:
+        output.GetFieldData().AddArray(marked)
+    return output, changes
 
 
 #: Plan 26 WP7.1. The three operation names ``core/mesh/surface_repair.py``
@@ -692,6 +793,12 @@ def write_surface(polydata, destination, *, solid_name: str | None = None) -> Pa
     path = Path(destination)
     path.parent.mkdir(parents=True, exist_ok=True)
     suffix = path.suffix.lower()
+    from ..exact_points import far_and_exact
+    if suffix == '.stl' and far_and_exact(polydata):
+        from ..store import GeometryArtifactStore
+        GeometryArtifactStore._write_named_solid_stl(
+            polydata, path, names={0: solid_name or path.stem})
+        return path
     if suffix == '.stl':
         writer = vtkSTLWriter()
         if solid_name:

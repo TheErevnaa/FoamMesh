@@ -401,6 +401,12 @@ def shown(mapped) -> dict:
                 range=(low * factor, high * factor))
 
 
+def legendTitle(mapped) -> str:
+    """DP-9577. What stands over the legend in the view: name and unit."""
+    title = str(shown(mapped).get('label', ''))
+    return f'{title} (°)' if mapped.get('array') == 'nonOrthoAngle' else title
+
+
 def legendText(mapped) -> str:
     mapped = shown(mapped)
     kind = mapped.get('kind')

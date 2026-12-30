@@ -57,6 +57,22 @@ _GMSH = ('build_steps.json', 'build_replaced.json', 'boundary_roles.json',
 _ALONE = (*(f'gmsh/{name}' for name in _GMSH), 'sizing/proposals.json',
           'region_places.json')
 _TREES = ('geometry', 'sizing/field')
+#: DP-9498. What a copy without a mesh is given: ``couplings.json`` speaks of
+#: a mesh, and the proposals are copied beside these.
+_OF_THE_MODEL = (*(f'gmsh/{name}' for name in _GMSH
+                   if name != 'couplings.json'), 'region_places.json')
+#: DP-9497. The records a person makes, each with the part of a project file
+#: a question names it as. The rest are written by the program as well (the
+#: logs of the session, the names it takes from the geometry).
+OWN_RECORDS = {
+    'gmsh/build_steps.json': 'geometry',
+    'gmsh/boundary_roles.json': 'settings',
+    'gmsh/own_groups.json': 'settings',
+    'gmsh/selections.json': 'settings',
+    'gmsh/geometry_kernel.json': 'settings',
+    'sizing/proposals.json': 'settings',
+    'region_places.json': 'settings',
+    'workflow/completion-locks.json': 'settings'}
 _STEPS = re.compile(
     r'^workflow/([^/]+-(tasks|publications)|completion-locks)\.json$')
 _PUBLISHED = re.compile(r'^workflow/[^/]+-publications\.json$')
@@ -67,6 +83,33 @@ _NAMES = {'workflow': 'the finished steps',
           'gmsh': 'the build steps, groups and selections of the model',
           'sizing': 'the size field',
           'region_places.json': 'the place of the region point'}
+
+
+def what_it_says(name: str, content: bytes):
+    """What the record *name* of :data:`OWN_RECORDS` says, to be compared;
+    None when that is nothing, as when there is no such file."""
+    try:
+        document = json.loads(content)
+    except ValueError:
+        return content
+    if isinstance(document, dict):
+        if name.endswith('completion-locks.json'):
+            # Which steps are finished, not when and how often.
+            document = {'locked': sorted(document.get('locked') or ())}
+        document = {key: value for key, value in document.items()
+                    if key != 'schema_version' and value}
+    return json.dumps(document, sort_keys=True) if document else None
+
+
+def copy_model_records(case_path, target_case) -> None:
+    """DP-9498. What a person built, named and picked in the model of a case
+    goes into a copy of it that has no mesh."""
+    source, target = (Path(case) / 'foammesh'
+                      for case in (case_path, target_case))
+    for name in _OF_THE_MODEL:
+        if (source / name).is_file():
+            (target / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source / name, target / name)
 
 
 def _signature(path: Path):
@@ -142,6 +185,8 @@ class SavedRecords:
         #: DP-8169. The records in the case are the last ones a person left
         #: there, and none of them were declined.
         self.stands = False
+        #: DP-9525. The mesh in the case is not the one these were saved with.
+        self.other_mesh = False
 
     @classmethod
     def attach(cls, db, case_path, storage_path) -> 'tuple[SavedRecords, bool]':
@@ -314,6 +359,7 @@ class SavedRecords:
                 if not waiting and not never_saved():
                     self.keep()
                 return
+            self.other_mesh = state.get('mesh') != self._mesh()
             whole = True
             if (self.folder / UNFINISHED).is_file():
                 whole = self._put_back(state)
@@ -530,4 +576,5 @@ class SavedRecords:
                 self._sweep()
 
 
-__all__ = ['SavedRecords', 'merged']
+__all__ = ['OWN_RECORDS', 'SavedRecords', 'copy_model_records', 'merged',
+           'what_it_says']

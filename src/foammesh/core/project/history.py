@@ -97,6 +97,13 @@ class History:
         """The steps taken since *mark*, oldest first."""
         return [entry for entry in self._undo if entry.entry_id > mark]
 
+    def labels_after(self, when: float) -> list[str]:
+        """The names of the steps taken after the time *when* (seconds, as
+        ``time.time`` gives them), oldest first."""
+        return [entry.label for entry in self._undo
+                if datetime.fromisoformat(entry.at.replace('Z', '+00:00'))
+                .timestamp() > when]
+
     def last_steps(self, wanted) -> tuple[int, list]:
         """The last steps that are all *wanted*, oldest first, and the mark
         before them; none while there is something to redo.

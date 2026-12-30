@@ -288,6 +288,13 @@ def interior_point(triangles, coordinates, *, volume=None):
 # Writing the pieces back out
 # --------------------------------------------------------------------------- #
 
+def _vertex_line(coordinates) -> str:
+    from .exact_points import digits
+    if isinstance(coordinates, dict):
+        coordinates = list(coordinates.values())
+    return '      vertex ' + ' '.join([digits(coordinates)] * 3)  # DP-9467
+
+
 def write_stl(path, name, triangles, coordinates) -> str:
     """One ASCII STL holding one named solid, with computed facet normals.
 
@@ -299,13 +306,13 @@ def write_stl(path, name, triangles, coordinates) -> str:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [f'solid {name}']
+    vertex = _vertex_line(coordinates)
     for triangle in triangles:
         normal, _area = _normal(triangle, coordinates)
         lines.append('  facet normal {0:.9g} {1:.9g} {2:.9g}'.format(*normal))
         lines.append('    outer loop')
         for node in triangle:
-            lines.append('      vertex {0:.9g} {1:.9g} {2:.9g}'.format(
-                *coordinates[node]))
+            lines.append(vertex % tuple(coordinates[node]))
         lines.append('    endloop')
         lines.append('  endfacet')
     lines.append(f'endsolid {name}')
@@ -323,6 +330,7 @@ def write_solids_stl(path, solids, coordinates) -> str:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = []
+    vertex = _vertex_line(coordinates)
     for name, triangles in solids:
         lines.append(f'solid {name}')
         for triangle in triangles:
@@ -330,8 +338,7 @@ def write_solids_stl(path, solids, coordinates) -> str:
             lines.append('  facet normal {0:.9g} {1:.9g} {2:.9g}'.format(*normal))
             lines.append('    outer loop')
             for node in triangle:
-                lines.append('      vertex {0:.9g} {1:.9g} {2:.9g}'.format(
-                    *coordinates[node]))
+                lines.append(vertex % tuple(coordinates[node]))
             lines.append('    endloop')
             lines.append('  endfacet')
         lines.append(f'endsolid {name}')
@@ -367,7 +374,8 @@ def source_solids(path) -> list:
         words = line.split()
         if not words:
             continue
-        if words[0].lower() == 'solid':
+        keyword = words[0].lower()                              # DP-9503
+        if keyword == 'solid':
             name = (_SOLID_LINE.match(line).group(1).strip()
                     or f'solid_{len(solids) + 1}')
             if name in seen:
@@ -375,9 +383,9 @@ def source_solids(path) -> list:
                 name = f'{name}_{seen[name]}'
             seen.setdefault(name, 1)
             solids.append((name, set()))
-        elif words[0] == 'vertex' and solids:
+        elif keyword == 'vertex' and solids:
             corners.append(_weld_key(words[1:4]))
-        elif words[0] == 'endfacet' and solids:
+        elif keyword == 'endfacet' and solids:
             if len(corners) == 3:
                 solids[-1][1].add(tuple(sorted(corners)))
             corners = []

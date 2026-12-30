@@ -5,6 +5,7 @@ import asyncio
 import functools
 import logging
 import weakref
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +31,7 @@ from foammesh.core.mesh.poly_mesh_reader import MeshPreviewLoader
 from foammesh.core.run_result import GMSH_MSH, GMSH_SURFACE_MSH, POLY_MESH
 from foammesh.rendering.actor_info import ActorInfo, BoundaryActor, DisplayMode, MeshActor, MeshQualityIndex
 from foammesh.rendering.actor_info import ActorType
+from foammesh.core import display_unit
 from foammesh.rendering import layers_grown
 from foammesh.rendering.cut_cells import cells_in
 from foammesh.rendering.patch_skin import PatchSkin
@@ -668,7 +670,62 @@ class MeshManager(ActorManager):
             found = element_quality.attach_quality_by_tag(data, arrays)
             if found['attached'] and found['missing'] < data.GetNumberOfCells():
                 attached += 1
+        if attached:
+            await self.ensureCellPatches()
         return 'ready' if attached else 'mismatch'
+
+    def cellPatches(self):
+        """``(names, ids)``: the patch each cell of the volume is at, or None
+        while that is not known."""
+        volume = self._actorInfos.get('internalMesh')
+        return (volume.cellPatches() if isinstance(volume, MeshActor)
+                else None)
+
+    async def ensureCellPatches(self) -> None:
+        """The patch of each cell of a Gmsh mesh, from what is drawn. A
+        polyMesh brings it with the measures of its cells."""
+        from vtkmodules.util.numpy_support import vtk_to_numpy
+
+        from foammesh.core.quality.cell_patches import patches_of_nodes
+
+        volume = self._actorInfos.get('internalMesh')
+        if (self._nativePath is None or not isinstance(volume, MeshActor)
+                or volume.cellPatches() is not None):
+            return
+        data = volume.dataSet()
+        numbers = data.GetPointData().GetArray('gmshNodeTag')
+        if numbers is None or not data.GetNumberOfCells():
+            return
+        numbers = vtk_to_numpy(numbers)
+        cells = data.GetCells()
+        offsets = vtk_to_numpy(cells.GetOffsetsArray())
+        nodes = vtk_to_numpy(cells.GetConnectivityArray())
+        parts = {}
+        for key in self._patchIds:
+            drawn = self._actorInfos.get(key)
+            surface = drawn.dataSet() if drawn is not None else None
+            tags = (surface.GetPointData().GetArray('gmshNodeTag')
+                    if surface is not None else None)
+            if tags is not None:
+                parts[key] = (vtk_to_numpy(tags), vtk_to_numpy(
+                    surface.GetPolys().GetConnectivityArray()))
+        if not parts:
+            return
+
+        def find():
+            known, place = np.unique(numbers, return_inverse=True)
+            on = []
+            for tags, corners in parts.values():
+                held = np.unique(tags[corners])
+                at = np.minimum(np.searchsorted(known, held), known.size - 1)
+                on.append(at[known[at] == held])
+            return patches_of_nodes(offsets, place.ravel()[nodes], on,
+                                    known.size)
+
+        generation = self._load_generation
+        ids = await asyncio.to_thread(find)
+        if generation == self._load_generation:
+            volume.setCellPatches(parts, ids)
 
     # -- DP-8850: the cells of the volume parts ---------------------------- #
 
@@ -787,6 +844,11 @@ class MeshManager(ActorManager):
             for name, series in values.items():
                 if actorInfo.attachQualityField(name, series):
                     attached += 1
+        volume = self._actorInfos.get('internalMesh')
+        at = (result.payload or {}).get('patch_of_cell')
+        if at and isinstance(volume, MeshActor):
+            volume.setCellPatches([item['name'] for item in (
+                result.payload.get('patches') or ())], at)
 
         # A cell-zone actor holds a subset and a second region a different
         # mesh, so both decline on count and only the whole volume takes the
@@ -3249,20 +3311,28 @@ class MeshManager(ActorManager):
 
     # -- Plan 39 VI16 (I6): Colour mesh by > Layers grown ------------------- #
 
-    def showLayersGrown(self, rows) -> int:
+    def showLayersGrown(self, rows, key=layers_grown.LAYERS_GROWN) -> int:
         """Paint each patch with the layers the run achieved on it.
 
         *rows* are the stored layer report's rows. A patch that asked for
         layers takes the count it got on one table (0 to the largest request);
         a patch that asked for none, or that the report does not name, is
         grey. Returns how many patches were painted by count.
+
+        *key* ``first_cell_height``: by the height of the cells on it, in the
+        unit lengths are shown in.
         """
         if (getattr(self, '_layersGrown', None) is not None
                 or getattr(self, '_deviation', None) is not None):
             self.clearFidelityColouring()
-        painted = layers_grown.plan(rows, self._patchIds)
-        high = layers_grown.top(painted)
-        table = layers_grown.lookup_table(high)
+        painted = layers_grown.plan(rows, self._patchIds, key)
+        heights = key == layers_grown.FIRST_HEIGHT
+        if heights:
+            painted = {actorId: replace(paint, achieved=None if (
+                paint.achieved is None) else display_unit.to_display(
+                    paint.achieved)) for actorId, paint in painted.items()}
+        low, high = layers_grown.span(painted, key)
+        table = layers_grown.lookup_table(high, low if heights else None)
         grey = QColor.fromRgbF(*layers_grown.GREY)
         counted = 0
         for actorId, paint in painted.items():
@@ -3278,10 +3348,10 @@ class MeshManager(ActorManager):
             if actor.setFaceScalars(
                     layers_grown.LEGEND_KEY, None,
                     np.full(cells, paint.achieved, dtype=np.float64),
-                    value_range=(0.0, high), lookup_table=table):
+                    value_range=(low, high), lookup_table=table):
                 counted += 1
         self._layersGrown = {
-            'table': table, 'range': (0.0, high),
+            'key': key, 'table': table, 'range': (low, high),
             'patches': {a: p.achieved for a, p in painted.items()}}
         self.applyToDisplay()
         return counted

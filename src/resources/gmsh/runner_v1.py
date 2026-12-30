@@ -58,7 +58,8 @@ try:
         BodiesWithin, ShellTopologyError, cut_out_flush_bodies,
         bodies_of_a_solid, body_of_each, free_edges, plan_interface_sheets,
         resolve_topology)
-    from field_graph import FieldGraphError, build_graph
+    from field_graph import (
+        FieldGraphError, build_graph, over_the_target)
     from layer_targets import (
         MODE_ALL_WALLS, eligible_wall_names, normalise_mode,
         requested_walls)
@@ -99,7 +100,8 @@ except ImportError:  # pragma: no cover - exercised only by the module loader
         BodiesWithin, ShellTopologyError, cut_out_flush_bodies,
         bodies_of_a_solid, body_of_each, free_edges, plan_interface_sheets,
         resolve_topology)
-    from field_graph import FieldGraphError, build_graph
+    from field_graph import (
+        FieldGraphError, build_graph, over_the_target)
     from layer_targets import (
         MODE_ALL_WALLS, eligible_wall_names, normalise_mode,
         requested_walls)
@@ -3149,11 +3151,25 @@ class GmshRun(StageRun):
             name = str(row.get('name') or '')
             if name in dropped:
                 continue
-            self.ledger.record(f'sizeField:{name}', row.get('fieldType'),
-                               row.get('fieldType'), note='field created')
-            self.background_sizes.append(
-                (name, None if row.get('fieldType') == 'math_eval'
-                 else float(row.get('sizeInside') or 0.0)))
+            size = (None if row.get('fieldType') == 'math_eval'
+                    else float(row.get('sizeInside') or 0.0))
+            if self.over_the_largest(size):                     # DP-9485
+                self.record_size(f'sizeField:{name}', size, 'field created')
+            else:
+                self.ledger.record(f'sizeField:{name}', row.get('fieldType'),
+                                   row.get('fieldType'), note='field created')
+            self.background_sizes.append((name, size))
+            self.ask_size_of_field(name, size, graph, resolved)
+        # DP-9484: the size of each row, and the one it gives elsewhere.
+        rows = {str(row.get('name') or ''): row for row in plan}
+        for node_id, tag in tags.items():
+            row = rows.get(index[node_id].row) or {}
+            if tag in created:
+                everywhere = row.get('fieldType') == 'math_eval'
+                self.field_sizes[int(tag)] = (
+                    float(row.get('sizeInside') or 0.0),
+                    None if everywhere or row.get('fieldType') == 'restrict'
+                    else float(row.get('sizeOutside') or 0.0) or None)
 
         self.background_fields.extend(created)
         # DP-501. The graph's `scopes` carry the tags a row named itself and
@@ -3189,6 +3205,9 @@ class GmshRun(StageRun):
             return
         result = point_sizes_v1.apply(self.gmsh, rows)
         for item in result['applied']:
+            self.sized_points[int(item['tag'])] = float(item['requested'])
+            self.asked_sizes.append((str(item['name']), 'point', [item['tag']],
+                                     float(item['requested'])))
             self.ledger.record(
                 f'pointSize:{item["name"]}', item['requested'],
                 item['effective'], note='; '.join(filter(None, (
@@ -3395,6 +3414,35 @@ class GmshRun(StageRun):
             'held': {name: 0.0 for name in held},
             'was': dict(held)}
 
+    def apply_held_sizes(self):
+        """DP-9481. The sizes on curves and at points as fields, while the
+        automatic size field holds off the option Gmsh reads them with."""
+        if not getattr(self, 'automatic_field', None):
+            return
+        largest = self.gmsh.option.getNumber('Mesh.MeshSizeMax')
+        if not 0 < largest < native_fields_v1.NOWHERE / 10:
+            largest = self.automatic_field['built']['sizeMax']
+        curves = {tag: size for tag, size in self.sized_curves.items()
+                  if size < largest}
+        points = {tag: size for tag, size in self.sized_points.items()
+                  if size < largest}
+        made = native_fields_v1.sizes_as_fields(
+            self.gmsh, curves, points, largest)
+        if not made:
+            return
+        for tag, size, outside, distance in made:
+            self.background_fields.append(tag)
+            self.field_sizes[int(tag)] = (size, outside)
+            self.field_names[int(distance)] = (
+                'gmsh/sizeField/sizes', f'{size:g} m')
+        self.ledger.record(
+            'gmsh/sizeField/curvesAndPoints', len(made), len(made),
+            note='the sizes on '
+                 + names_text(filter(None, (
+                     count_text(len(curves), 'curve') if curves else '',
+                     count_text(len(points), 'point') if points else '')))
+                 + ' are size fields beside the automatic size field')
+
     def domain_growth(self) -> dict:
         """DP-7715. How cells grow to the outer domain; ``{}`` when not."""
         return self.intent.get('domainGrowth') or {}
@@ -3468,12 +3516,21 @@ class GmshRun(StageRun):
         field = self.gmsh.model.mesh.field
         # Plan 30 WP12. Which way the combination runs is a control now. Min
         # means the finest request at any point wins, which is what shipped;
-        # Max is the Gmsh Max field, and it is what a row asking to *coarsen*
-        # a region needs -- under Min every other field outvoted it.
+        # Max means the largest of those that speak for the place (DP-9484).
+        # Neither goes above the target size (DP-9485).
         sizing = self.intent.get('sizing') or {}
         combiner = str(sizing.get('fieldCombiner') or 'min').lower()
         native = FIELD_COMBINERS.get(combiner, 'Min')
-        if sources:
+        if native == 'Max' and len(sources) > 1:
+            combined, _made = native_fields_v1.largest_that_speaks(
+                self.gmsh, [(tag, *self.field_sizes.get(tag, (None, None)))
+                            for tag in sources],
+                float(sizing.get('targetSize') or 0.0))
+            if limit is not None:
+                inner, limit = limit, field.add('Min')
+                field.setNumbers(limit, 'FieldsList',
+                                 [float(combined), float(inner)])
+        elif sources:
             combined = field.add(native)
             field.setNumbers(combined, 'FieldsList',
                              [float(tag) for tag in sources])
@@ -3511,9 +3568,16 @@ class GmshRun(StageRun):
         # and was told a "size field" might look ignored.
         target = float(sizing.get('targetSize') or 0.0)
         floor, finer = self.competing_size_floor(target)
+        # DP-9485. One larger than the target is held by that, not by these.
         outvotable = [name for name, size in self.background_sizes
-                      if size is None or floor <= 0
-                      or size > floor * (1.0 + 1e-9)]
+                      if not self.over_the_largest(size) and (
+                          size is None or floor <= 0
+                          or size > floor * (1.0 + 1e-9))]
+        over = [name for name, size in self.background_sizes
+                if self.over_the_largest(size)]
+        if over:
+            self.warnings.append(over_the_target(
+                over, self.largest_size(), bool(self.domain_growth())))
         if outvoting and outvotable:
             reason = (f' ({"; ".join(finer)})' if finer else '')
             self.warnings.append(
@@ -5820,6 +5884,15 @@ class GmshRun(StageRun):
             # a reader should not have to infer that.
             'dimension': dimension,
         }
+        try:
+            asked = self.measure_asked_sizes(dimension)
+        except Exception as error:      # the mesh is made: keep it
+            asked = []
+            self.warnings.append(
+                'the sizes in the mesh could not be measured for the size '
+                f'controls: {error}')
+        if asked:
+            self.statistics['askedSizes'] = asked
         # The achieved block is measured from the mesh, never read back from
         # the request. Reporting the request is defect 7 of section 10. The
         # primary metric stays at the top level so every existing reader keeps
@@ -5854,16 +5927,18 @@ class GmshRun(StageRun):
         from stages import poor_cells
         if not poor_cells.wanted(self.intent):
             return ''
-        done = poor_cells.repair(self.gmsh)
+        done = poor_cells.repair(self.gmsh, poor_cells.asked_heights(self))
+        self.statistics.pop('mendedCells', None)
         if not done:
-            self.statistics.pop('mendedCells', None)
             return ''
         note = done.pop('note')
-        self.statistics['mendedCells'] = done
-        if done['layerColumns'] and self.statistics.get('layers'):
+        if done:
+            self.statistics['mendedCells'] = done
+        if done.get('layerColumns') and self.statistics.get('layers'):
             self.statistics['layers']['columnsRefitted'] = {
                 'columns': done['layerColumns'],
-                'leastHeightFactor': done['thinnestLayer']}
+                'leastHeightFactor': done['thinnestLayer'],
+                'greatestHeightFactor': done['thickestLayer']}
         self.warnings.append(note)
         return note
 
@@ -7892,6 +7967,7 @@ class GmshRun(StageRun):
             # outranks the end-point size a curve control gave it.
             self.apply_point_sizes()
             self.apply_volume_controls()
+            self.apply_held_sizes()
             self.carry_fields()     # DP-8109: without what was left out
             self.apply_entity_controls()
             self.apply_structure()
@@ -8104,6 +8180,8 @@ def refitted_job(job, factor):
     """A copy of the job whose layer stack is scaled to what will fit."""
     document = copy.deepcopy(job)
     layers = (document.get('intent') or {}).get('layers') or {}
+    # DP-9527. The share of the first request, when it is cut more than once.
+    layers['fitShare'] = float(layers.get('fitShare') or 1.) * factor
     # DP-76. Keep what the user asked for beside what is about to replace it.
     # A refitted run cannot otherwise tell the two apart -- every number it
     # can see has already been scaled -- and a refusal raised inside it has
@@ -8176,11 +8254,14 @@ def record_layer_refit(document, asked, first, factor, note):
     """Say in the receipt what was asked for and what was grown instead."""
     record = (document.get('statistics') or {}).get('layers')
     if isinstance(record, dict):
-        record['fittedTotalThickness'] = record.get('requestedTotalThickness')
-        record['fittedFirstHeight'] = record.get('requestedFirstHeight')
+        # DP-9527. A run cut twice keeps what was grown in the end.
+        record.setdefault('fittedTotalThickness',
+                          record.get('requestedTotalThickness'))
+        record.setdefault('fittedFirstHeight',
+                          record.get('requestedFirstHeight'))
         record['requestedTotalThickness'] = asked
         record['requestedFirstHeight'] = first
-        record['fitScale'] = factor
+        record['fitScale'] = float(record.get('fitScale') or 1.) * factor
         restore_refit_requests(document, record, factor)
     document.setdefault('warnings', []).insert(0, note)
 
@@ -8214,9 +8295,11 @@ def restore_refit_requests(document, record, factor):
             continue
         row['requested'] = float(row['requested']) / factor
         row['matched'] = False
-        row['note'] = '; '.join(filter(None, (
-            row.get('note'), f'grown at {factor:.1%} of what was asked, to '
-                             'fit this geometry')))
+        kept = [part for part in str(row.get('note') or '').split('; ')
+                if part and not part.startswith('grown at ')]
+        row['note'] = '; '.join(kept + [
+            f'grown at {record["fitScale"]:.1%} of what was asked, to '
+            'fit this geometry'])
     document['controlMismatches'] = [
         row for row in controls if row.get('matched') is False]
 
@@ -8259,6 +8342,8 @@ class LayerFitLadder:
             if depth > self.asked:
                 self.asked, self.where = depth, f' on {row.get("patch")}'
         self.factor = 1.0
+        # DP-9527. What this job already is of the stack first asked for.
+        self.share = float(layers.get('fitShare') or 1.)
         self.attempt = 0
         self.tried = []
         self.note = ''
@@ -8274,6 +8359,7 @@ class LayerFitLadder:
         to try; *error* is raised when no thinner layer would answer it."""
         attempt, self.attempt = self.attempt, self.attempt + 1
         asked, factor = self.asked, self.factor
+        first = asked / self.share
         self.tried.append(asked * factor)
         try:
             raise error
@@ -8292,7 +8378,7 @@ class LayerFitLadder:
             if local:
                 thinnest = min(spot[3] for spot in fold.spots)
                 self.note = (
-                    f'the boundary layer asked for reaches {asked:.6g} m'
+                    f'the boundary layer asked for reaches {first:.6g} m'
                     f'{self.where}, '
                     f'which this geometry cannot carry everywhere: '
                     f'{fold_words(fold)}, first on {fold.patch} at '
@@ -8301,7 +8387,9 @@ class LayerFitLadder:
                     f'{"place" if len(self.spots) == 1 else "places"} only, '
                     f'to as little as {thinnest:.6g} m, blending back to the '
                     f'full stack within {self.radius:.6g} m; the rest of the '
-                    f'wall keeps the thickness asked for.')
+                    f'wall keeps '
+                    + ('' if self.share == 1. else f'{self.share:.1%} of ')
+                    + 'the thickness asked for.')
                 say('thinning the boundary layer where it folded')
                 return mark_retry(
                     locally_refitted_job(refitted_job(self.job, factor),
@@ -8310,7 +8398,7 @@ class LayerFitLadder:
                     'found it folding')
             following = fold.carries * LAYER_FIT_MARGIN / asked
             note = (
-                f'the boundary layer asked for reaches {asked:.6g} m'
+                f'the boundary layer asked for reaches {first:.6g} m'
                 f'{self.where}, which '
                 f'this geometry cannot carry: {fold_words(fold)}, first on '
                 f'{fold.patch} '
@@ -8347,7 +8435,8 @@ class LayerFitLadder:
         self.factor = factor = following
         self.note += (
             f' The layer was regrown at {asked * factor:.6g} m{self.where}, '
-            f'{factor:.1%} of what was asked, keeping the layer count '
+            f'{factor * self.share:.1%} of what was asked, keeping the '
+            f'layer count '
             f'and the growth ratio.')
         deeper = [spot[3] for spot in self.spots if spot[3] < asked * factor]
         if deeper:
@@ -8362,8 +8451,9 @@ class LayerFitLadder:
             job = locally_refitted_job(job, self.spots, self.radius)
         return mark_retry(
             job,
-            f'the boundary layer was regrown at {factor:.1%} of the '
-            f'{asked:.6g} m asked for{self.where}: the run before refused it')
+            f'the boundary layer was regrown at {factor * self.share:.1%} of '
+            f'the {first:.6g} m asked for{self.where}: the run before refused '
+            'it')
 
     def without(self, tip, say):
         """DP-8514. No thickness answers a pointed tip: its walls go without
@@ -9088,6 +9178,17 @@ def refused_for_its_layers(job, error) -> bool:
             or 'could not find extruded vertex' in str(error).lower())
 
 
+def between_sides(job, error) -> str:
+    """The periodic pairs of a run that lost the nodes its layers stand on;
+    ``''`` where it was refused for another reason, or has no pair."""
+    names = [repr(str(pair.get('name'))) for pair in (
+        (job.get('intent') or {}).get('periodic') or {}).get('pairs') or ()]
+    if not names or 'could not find extruded vertex' not in str(error).lower():
+        return ''
+    return ('the periodic pair ' if len(names) == 1
+            else 'the periodic pairs ') + ', '.join(names)
+
+
 def stack_words(layers) -> str:
     """``3 layers, first 0.001 m, 0.004 m in all``."""
     stack = layers.get('cumulativeHeights') or ()
@@ -9122,11 +9223,14 @@ def meshed_without_refused_layers(job, error, reporter, attempts):
             pass
         else:
             if not inverted_elements(document):
+                grown = thinner * float(
+                    ((document.get('statistics') or {}).get('layers') or {})
+                    .get('fitScale') or 1.)
                 record_layer_refit(
                     document, abs(float(stack[-1])), abs(float(stack[0])),
                     thinner,
                     f'the boundary layers asked for ({asked}) do not fit '
-                    f'this geometry. They were regrown at {thinner:.0%} of '
+                    f'this geometry. They were regrown at {grown:.0%} of '
                     f'that thickness.')
                 return document
     document = meshed_without_refused_walls(job, error, wanted, asked,
@@ -9147,6 +9251,12 @@ def meshed_without_refused_layers(job, error, reporter, attempts):
             f'geometry and were left out: the mesh has no boundary layer.')
     if isinstance(error, LayerPlanRefusal):
         note += f' Why: {error}'
+    elif between_sides(job, error):
+        # DP-9489. The walls carry them: it is the pair that does not.
+        note = (f'The boundary layers asked for ({asked}) could not be joined '
+                f'to the two sides of {between_sides(job, error)}, and were '
+                'left out: the mesh has no boundary layer. Another target '
+                'size or a mesh without the pair may have them.')
     else:
         note += (' Layers may fit on some walls only: choose those walls on '
                  'the Layers page.')

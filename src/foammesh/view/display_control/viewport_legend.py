@@ -616,6 +616,12 @@ class ViewportLegend(QFrame):
         self.setAutoFillBackground(True)
         self._spec: lm.LegendSpec | None = None
         self._folded = False
+        #: DP-9578. Folded because the view is too low for it, until there
+        #: is room again; ``_openedLow``: opened by hand in such a view.
+        self._foldedLow = False
+        self._openedLow = False
+        #: The tool bar over the top of the view: ``() -> QRect`` or None.
+        self._topBar = None
         self._chipState = None
         self._clearProvider = None
         #: FX1 (DP-2621). ``avoider(rect) -> QRect``: the clear area's rule
@@ -975,13 +981,15 @@ class ViewportLegend(QFrame):
         self._range.hide()
 
     def isFolded(self) -> bool:
-        return self._folded
+        return self._folded or self._foldedLow
 
     def setFolded(self, folded: bool):
         folded = bool(folded)
-        if folded == self._folded:
+        if folded == self.isFolded():
             return
         self._folded = folded
+        self._openedLow = not folded and self._foldedLow
+        self._foldedLow = False
         self._applyFold()
         self.adjustSize()
         self._place()
@@ -992,7 +1000,7 @@ class ViewportLegend(QFrame):
         self._tolerance.typeMm(abs(float(value)))
 
     def _chipOnly(self) -> bool:
-        return self._folded or (
+        return self.isFolded() or (
             self._spec is not None and self._spec.mode == lm.PATCHES)
 
     def _applyFold(self):
@@ -1021,7 +1029,7 @@ class ViewportLegend(QFrame):
         self._remask()
 
     def _chipClicked(self):
-        if self._folded:
+        if self.isFolded():
             self.setFolded(False)
         elif self._spec is not None and self._spec.mode == lm.PATCHES:
             self.modeRequested.emit(lm.QUALITY)
@@ -1101,8 +1109,59 @@ class ViewportLegend(QFrame):
             except Exception:                         # noqa: BLE001
                 rect = None
             if rect is not None and rect.isValid() and not rect.isEmpty():
-                return QRect(rect)
-        return parent.rect()
+                return self._underTopBar(QRect(rect))
+        return self._underTopBar(parent.rect())
+
+    def setTopBar(self, provider) -> None:
+        """DP-9578. ``provider()`` is the place of the tool bar along the top
+        of the view, or None: the legend stands under it."""
+        self._topBar = provider
+
+    def _underTopBar(self, clear: QRect) -> QRect:
+        try:
+            bar = self._topBar() if callable(self._topBar) else None
+        except (RuntimeError, AttributeError):
+            bar = None
+        if bar is None or bar.isEmpty():
+            return clear
+        # Beside the bar the legend keeps the full height. Folded or not, the
+        # column is that of the open legend: the answer decides the folding.
+        width = max(self.width(), self._userWidth or LEGEND_WIDTH)
+        if self._spot is None:
+            right = clear.x() + clear.width() - RAIL_CLEARANCE
+            left = right - width
+        else:
+            left = clear.x() + self._spot[0] * max(0, clear.width() - width)
+            right = left + width
+        if left > bar.right() or right < bar.x():
+            return clear
+        top = min(max(clear.y(), bar.y() + bar.height()),
+                  clear.y() + clear.height() - CHIP_HEIGHT)
+        clear.setTop(max(clear.y(), top))
+        return clear
+
+    def _foldForRoom(self) -> None:
+        """DP-9578. In a view too low for it the legend is its chip; it opens
+        again with the room."""
+        if self._folded or self._drag is not None or self._widen is not None \
+                or self._spec is None or self._spec.mode == lm.PATCHES:
+            return
+        low = self._openHeight() > self.clearRect().height()
+        if not low:
+            self._openedLow = False
+        folded = low and not self._openedLow
+        if folded != self._foldedLow:
+            self._foldedLow = folded
+            self._applyFold()
+            self.foldedChanged.emit(folded)
+
+    def _openHeight(self) -> int:
+        """The height the open legend asks for, folded or not."""
+        if not self._chipOnly():
+            self._body.layout().activate()
+            self._body.updateGeometry()
+        margins = 2 * FORM_MARGIN - 1
+        return self._body.sizeHint().height() + margins
 
     def place(self):
         """Put the legend where the clear area says (see :meth:`_place`)."""
@@ -1223,6 +1282,7 @@ class ViewportLegend(QFrame):
             return
         self._placing = True
         try:
+            self._foldForRoom()
             if not self._chipOnly() and self.width() != self._legendWidth():
                 self.setFixedWidth(self._legendWidth())
             # The head and the picker row change their height with the mode;

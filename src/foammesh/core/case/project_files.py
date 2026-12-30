@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 
+from foammesh.core.project.saved_records import OWN_RECORDS, what_it_says
 from foammesh.support import shares
 from foammesh.support.utils import (
     on_loop_thread, put_back_retrying, replace_retrying)
@@ -100,8 +101,12 @@ _SHARE_ANSWERS_IN = 5.0
 
 def work_folder_problem(folder) -> str:
     """DP-7792. Why *folder* cannot be the working folder: it cannot be made,
-    or no file can be written into it. '' when it can; it is made then."""
+    or no file can be written into it. '' when it can; it is made then.
+    DP-9519. Nor a folder with a network name: no mesh can be made there."""
+    from foammesh.core.wsl_paths import share_refusal
     folder = Path(str(folder)).expanduser()
+    if share_refusal(folder):
+        return share_refusal(folder)
     found = []
 
     def look() -> None:
@@ -377,6 +382,37 @@ class _Moment:
     #: had no mesh when they did, so that the file is to have none either.
     asked: bool = False
     without_mesh: bool = False
+    #: DP-9477. How often the mesh of the case had been replaced by then.
+    replacements: int = 0
+
+    def keep_mesh(self, working: Path) -> None:
+        """DP-9477. Keep the mesh of a Save under second names of its files,
+        which takes no time and no room: an unlock or a restore made before
+        the pack was over took the mesh away, and what was saved with it."""
+        kept = []
+        try:
+            for name, _size, _mtime in self.signature.get(pf.PART_MESH) or ():
+                target = self.folder.joinpath(*name.split('/'))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.link(working.joinpath(*name.split('/')), target)
+                kept.append((name, target))
+        except OSError:                             # no links on this drive
+            return
+        self.files[pf.PART_MESH] = kept
+
+    def holds_its_mesh(self) -> bool:
+        """Whether that mesh is here as it was. A file that was written where
+        it stands is another one under both names."""
+        kept = self.files.get(pf.PART_MESH)
+        if kept is None:
+            return False
+        try:
+            return tuple(
+                (name, stat.st_size, stat.st_mtime_ns) for name, path in kept
+                for stat in (path.stat(),)) == tuple(
+                    tuple(row) for row in self.signature.get(pf.PART_MESH) or ())
+        except OSError:
+            return False
 
     def discard(self) -> None:
         shutil.rmtree(self.folder, ignore_errors=True)
@@ -441,7 +477,16 @@ class FileSession:
         self.names = {shares.same_text(project.path)}
         if not project.reading_only:                        # DP-9139
             open_note.claim(project.path)
+        #: What the window says of the file. Asked of the disk at the open and
+        #: with every :meth:`refusal`, not at each repaint.
+        self.read_only = project.read_only
         self._packed = pf.signatures(project.working, project.layout)
+        #: DP-9497. ``{(record, size, time): what it said}``, read now, while
+        #: the folder is as the file holds it.
+        self._said: dict = {}
+        for name in OWN_RECORDS:
+            self._says(f'foammesh/{name}',
+                       self._record_row(f'foammesh/{name}'))
         #: DP-7037. The mesh the hand-off in the folder was exported from:
         #: the opened file's mesh, then the mesh of each FoamMesh export.
         self._handoff_mesh = _mesh_identity(
@@ -638,6 +683,7 @@ class FileSession:
     def refusal(self) -> pf.ProjectFileError | None:
         """Why Save cannot write into the file as it is now, to be asked of
         the person first: :meth:`project_file.OpenProject.refusal`."""
+        self.read_only = self.project.read_only
         return self.project.refusal(mesh_may_go=self._mesh_may_go)
 
     def save_over(self) -> dict:
@@ -690,6 +736,7 @@ class FileSession:
             coming = self._moment or self._writing
         # DP-8142. Its mesh went before it was packed: it is not written.
         if (coming is not None and not coming.without_mesh
+                and not coming.holds_its_mesh()
                 and (self._mesh_went_since(coming.signature)
                      or self._earlier_than({**self._packed,
                                             **coming.signature}))):
@@ -704,10 +751,11 @@ class FileSession:
         coming = self._coming()
         return self._saved_at if coming is None else coming.at
 
-    def unsaved(self) -> tuple[str, ...]:
+    def unsaved(self, *, records: bool = True) -> tuple[str, ...]:
         """What the project file does not hold, so what a Close that does not
         save loses: ``settings``, ``geometry``, ``mesh``. Cheap enough to ask
-        on every repaint."""
+        on every repaint. *records*: the records a person makes count too
+        (DP-9497): bodies built, groups, roles, selections, finished steps."""
         coming = self._coming()
         with self._state:
             held = dict(self._elsewhere or self._packed)
@@ -728,11 +776,55 @@ class FileSession:
                 now[relative] = (stat.st_size, stat.st_mtime_ns)
             if now != packed:
                 lacks.append(name)
+        if records:
+            lacks = [name for name in ('settings', 'geometry')
+                     if name in {*lacks, *self._records_changed(held)}]
         if (_mesh_rows(self.working) != _plain_mesh_rows(
                 held.get(pf.PART_MESH)) or _newest_run_mesh(self.working)
                 != _run_mesh_in(held.get(pf.PART_RUNS))):
             lacks.append('mesh')
         return tuple(lacks)
+
+    def _records_changed(self, held) -> set:
+        """DP-9497. The parts in which a record a person makes says another
+        thing than the one *held* (signatures) names."""
+        packed = {row[0]: tuple(row[1:])
+                  for row in held.get(pf.PART_STATE) or ()}
+        found = set()
+        for relative, part in OWN_RECORDS.items():
+            name = f'foammesh/{relative}'
+            before, now = packed.get(name), self._record_row(name)
+            if before != now and part not in found and (
+                    self._says(name, before) != self._says(name, now)):
+                found.add(part)
+        return found
+
+    def _record_row(self, name: str) -> tuple | None:
+        try:
+            stat = (self.working / name).stat()
+        except OSError:
+            return None
+        return stat.st_size, stat.st_mtime_ns
+
+    def _says(self, name: str, row: tuple | None):
+        """What the record *name* said when its size and time were *row*. Each
+        is read once: from the folder, or from the file when the folder has
+        a later one."""
+        if row is None:
+            return None
+        key = (name, *row)
+        if key not in self._said:
+            try:
+                if row == self._record_row(name):
+                    content = (self.working / name).read_bytes()
+                    if row != self._record_row(name):
+                        return key                  # being written right now
+                else:
+                    content = self.project.read(pf.PART_STATE, name)
+            except (pf.ProjectFileError, OSError, KeyError):
+                return key                          # another one, then
+            self._said[key] = what_it_says(name, content)
+        return self._said[key]
 
     def _only_looked_at(self) -> bool:
         """DP-7987. Whether nothing of the case changed since it was packed
@@ -805,7 +897,8 @@ class FileSession:
         _checkpoint_journal(self.working)
         moment = _Moment(self._moments / secrets.token_hex(8),
                          self._next_turn(), time.time(),
-                         pf.signatures(self.working, self.project.layout))
+                         pf.signatures(self.working, self.project.layout),
+                         replacements=self._replacements)
         with self._state:
             # What the file holds, and what a pack that runs leaves there.
             held = [dict(self._packed)]
@@ -844,6 +937,8 @@ class FileSession:
     def _put_moment(self, moment: _Moment, done=None) -> None:
         """Ask for a background pack of *moment* and the mesh it belongs to,
         in place of the one that was waiting."""
+        if moment.asked and not self._replacing:
+            moment.keep_mesh(self.working)
         with self._state:
             old, self._moment = self._moment, moment
             self._unsettled = False
@@ -957,7 +1052,8 @@ class FileSession:
                     or self._replacing or self._moment is not None):
                 return False
             saved_at = self._saved_at
-        if (self._elsewhere is not None or self.notice or self.unsaved()
+        if (self._elsewhere is not None or self.notice
+                or self.unsaved(records=False)
                 or self._waits_for_save or self._holds_unanswered_offer()
                 or self.refusal() is not None or self._only_looked_at()):
             return False
@@ -994,7 +1090,8 @@ class FileSession:
     def _write(self, moment: _Moment, *, background: bool,
                replacements: int | None = None) -> None:
         known_at = self._replacements if replacements is None else replacements
-        parts = [part for part in pf.PARTS if part in moment.files]
+        parts = [part for part in pf.PARTS
+                 if part in moment.files and part != pf.PART_MESH]
         if moment.signature.get(pf.PART_MESH) != self._packed.get(
                 pf.PART_MESH):
             parts.append(pf.PART_MESH)
@@ -1026,6 +1123,13 @@ class FileSession:
                 pf.PART_MESH)
             if moment is None and not self._mesh_differs(self._packed):
                 return False
+            if moment is not None and moment.holds_its_mesh():
+                # DP-9477. A Save, whatever became of the mesh since.
+                self._write(moment, background=True, replacements=replacements)
+                self._mesh_known_at = moment.replacements
+                return True
+            if moment is not None:
+                moment.files.pop(pf.PART_MESH, None)
             if moment is None or _mesh_files(now) != _mesh_files(
                     moment.signature.get(pf.PART_MESH)):
                 with self._state:
@@ -1389,8 +1493,8 @@ class FileSession:
                 f'{destination.name} is already there, so it was not '
                 f'written over.')
         refused = self.refusal()
-        if refused is not None and refused.code in ('file_missing',
-                                                    'opened_read_only'):
+        if refused is not None and refused.code in (
+                'file_missing', 'opened_read_only', 'not_written'):
             self.wait_for_pack()                     # DP-8920, DP-9139
             self.drop_stale_handoff()
             return self.save_beside(destination)
@@ -1883,10 +1987,9 @@ def _classify_foammesh(path: Path) -> OpenTarget:
                 f'it was not opened.'),
         }.get(error.code, error.message))
     if described['target'] != 'openfoam':
-        return OpenTarget('other', path, (
-            f'{path.name} holds only an SU2 mesh, with no geometry or '
-            f'settings. FoamMesh cannot turn an SU2 mesh into a case; open '
-            f'it in SU2Flow.'))
+        from foammesh.core.import_export.foammesh_export import (
+            su2_pipeline_text)
+        return OpenTarget('other', path, su2_pipeline_text(path.name))
     return OpenTarget('handoff', path)
 
 

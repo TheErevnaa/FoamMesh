@@ -21,7 +21,7 @@ from shiboken6 import isValid
 
 from PySide6.QtWidgets import (
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QPushButton,
-    QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
 from widgets.fit_to_text import FlowLayout, fit_to_text
@@ -766,14 +766,14 @@ class NativeFidelityPage(QualificationTaskPage):
     """
 
     task_id_default = 'gmsh.fidelity_native'
-    evidence_title = 'Native boundary against the reference'
+    evidence_title = 'Native boundary vs reference'
 
 
 class GeometryFidelityPage(QualificationTaskPage):
     """GF2. Fidelity of the published mesh, on both engines."""
 
     task_id_default = 'common.fidelity'
-    evidence_title = 'Published mesh against the reference'
+    evidence_title = 'Published mesh vs reference'
 
 
 class ResolutionAdequacyPage(QualificationTaskPage):
@@ -788,7 +788,130 @@ class ResolutionAdequacyPage(QualificationTaskPage):
     evidence_title = 'Cells across the geometry'
 
 
-class QualificationSummaryPage(QualificationTaskPage):
+class LayerRecord:
+    """The table of the layers of the mesh, for a page that shows it: what was
+    asked for on each patch, and what the run grew there."""
+
+    #: The layer grid. Two of these columns carry numbers of different kinds
+    #: -- one is a length, one is a share of a request -- and each names its
+    #: own unit rather than leaving the heading to carry it.
+    _LAYER_COLUMNS = ('Patch', 'Faces', 'Requested', 'Achieved',
+                      'Overall thickness', 'Of requested thickness',
+                      'First height asked', 'First height in the mesh',
+                      'Verdict')
+
+    _FIRST_COLUMN = _LAYER_COLUMNS.index('First height in the mesh')
+
+    def _buildLayerBox(self) -> QGroupBox:
+        box = QGroupBox(self.tr('Layers'))
+        inner = QVBoxLayout(box)
+        self._layerNote = QLabel()
+        self._layerNote.setObjectName('qualificationLayerNote')
+        self._layerNote.setWordWrap(True)
+        inner.addWidget(self._layerNote)
+
+        self._layerTable = QTableWidget(0, len(self._LAYER_COLUMNS))
+        self._layerTable.setObjectName('qualificationLayers')
+        self._layerTable.setHorizontalHeaderLabels(
+            tuple(self.tr(column) for column in self._LAYER_COLUMNS))
+        self._layerTable.setAccessibleName(
+            self.tr('Layers requested against layers achieved, per patch'))
+        self._layerTable.setEditTriggers(QTableWidget.NoEditTriggers)
+        self._layerTable.setTabKeyNavigation(False)
+        self._layerTable.verticalHeader().setVisible(False)
+        self._layerTable.setWordWrap(True)
+        header = self._layerTable.horizontalHeader()
+        last = len(self._LAYER_COLUMNS) - 1
+        for column in range(last):
+            header.setSectionResizeMode(
+                column, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(last, QHeaderView.ResizeMode.Stretch)
+        inner.addWidget(self._layerTable)
+        self._layerBox = box
+        return box
+
+    def layerCoverage(self) -> dict:
+        """What the run recorded per patch, out of the run artifact."""
+        try:
+            payload = query(self._client, 'mesh.layer_coverage').payload or {}
+        except Exception:                                    # noqa: BLE001
+            return {}
+        return dict(payload)
+
+    def refreshLayers(self) -> None:
+        """Requested against achieved, per patch, with both units named.
+
+        The projection is :func:`core.quality.layer_report.coverage_rows`,
+        which the HTML mesh report reads as well. Two surfaces describing one
+        run in two ways is the shape of defect this page exists to close, so
+        neither of them keeps a second opinion about what the numbers mean.
+        """
+        table = getattr(self, '_layerTable', None)
+        note = getattr(self, '_layerNote', None)
+        if table is None or note is None:
+            return
+        document = self.layerCoverage()
+        rows = coverage_rows(document)
+        if not rows:
+            table.setRowCount(0)
+            table.setVisible(False)
+            note.setText(self.tr(
+                'This run recorded no per-patch layer measurement, so there '
+                'is nothing to hold a request against. Either no boundary '
+                'layers were asked for, or the run that produced this mesh '
+                'wrote no layer coverage.'))
+            # W-O1. Off the form. There is no measurement to annotate, so
+            # this is the state of the case; it goes on the box, which still
+            # names itself Layers (DP-2812), and the empty grid beside it.
+            note.setVisible(False)
+            box = getattr(self, '_layerBox', None)
+            if box is not None:
+                box.setToolTip(note.text())
+                box.setAccessibleDescription(note.text())
+            return
+        with filling(table):
+            table.setRowCount(len(rows))
+            for index, row in enumerate(rows):
+                values = (row['patch'], str(row['faces']), row['requested_text'],
+                          row['achieved_text'],
+                          display_unit.in_text(row['thickness_text']),
+                          row['coverage_text'],
+                          display_unit.in_text(row['first_requested_text']),
+                          display_unit.in_text(row['first_text']),
+                          row['verdict'])
+                spread = display_unit.in_text(row['first_range_text'])
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(str(value))
+                    item.setToolTip(str(value))
+                    if spread and column == self._FIRST_COLUMN:
+                        item.setToolTip(self.tr(
+                            'Half of the wall is under {0}; the cells on it '
+                            'are {1} high.').format(value, spread))
+                    table.setItem(index, column, item)
+        table.resizeRowsToContents()
+        table.setVisible(True)
+        warnings = [str(line) for line in (document.get('warnings') or ())]
+        measured = self.tr(
+            'Read from the layer coverage this run wrote. Overall thickness '
+            'is a length; the share beside it is a percentage of '
+            'the thickness that was asked for.')
+        # W-O1. The sentence about where the numbers come from and what
+        # their units are describes the grid, so it goes on the grid's box.
+        # What is left on the form is what the run itself recorded -- a
+        # warning is a measured finding, and Plan 33 keeps those.
+        box = getattr(self, '_layerBox', None)
+        if box is not None:
+            box.setToolTip(measured)
+            box.setAccessibleDescription(measured)
+        # DP-7885. A wall that carries no layer for a reason of its own is a
+        # note of the run, not a warning, and is said here too.
+        said = [display_unit.in_text(line) for line in
+                (*warnings, *(document.get('notes') or ()))]
+        note.setText(' '.join(said) if said else measured)
+        note.setVisible(bool(said))
+
+
+class QualificationSummaryPage(LayerRecord, QualificationTaskPage):
     """Q. The three verdicts, and the one disposition they compose to.
 
     The only page where `qualified` appears, and it is never green on its own
@@ -837,13 +960,6 @@ class QualificationSummaryPage(QualificationTaskPage):
     #: One check's detail grid, with the same three columns the per-task
     #: pages use, so a row means the same thing in both places.
     _DETAIL_COLUMNS = ('Section', 'Verdict', 'Measured')
-
-    #: The layer grid. Two of these columns carry numbers of different kinds
-    #: -- one is a length, one is a share of a request -- and each names its
-    #: own unit rather than leaving the heading to carry it.
-    _LAYER_COLUMNS = ('Patch', 'Faces', 'Requested', 'Achieved',
-                      'Overall thickness', 'Of requested thickness',
-                      'Verdict')
 
     # -- construction ------------------------------------------------------ #
 
@@ -897,6 +1013,9 @@ class QualificationSummaryPage(QualificationTaskPage):
 
         folder = FolderHeader(self.tr('Details'), self)
         folder.setObjectName('qualificationDetails_' + name)
+        folder.setSizePolicy(QSizePolicy.Policy.Ignored,
+                             QSizePolicy.Policy.Preferred)
+        folder.setWrapping(True)                              # DP-9547
         # Not a settings fold: what is behind it is the measured evidence
         # table, which section 1.1 puts in an on-demand view. A fold opens
         # open where it holds editors (W-O2, `FolderHeader`); this one holds
@@ -925,34 +1044,6 @@ class QualificationSummaryPage(QualificationTaskPage):
         folder.setContents(table)
         return {'headline': headline, 'caveat': caveat, 'folder': folder,
                 'table': table}
-
-    def _buildLayerBox(self) -> QGroupBox:
-        box = QGroupBox(self.tr('Layers'), self)
-        inner = QVBoxLayout(box)
-        self._layerNote = QLabel(self)
-        self._layerNote.setObjectName('qualificationLayerNote')
-        self._layerNote.setWordWrap(True)
-        inner.addWidget(self._layerNote)
-
-        self._layerTable = QTableWidget(0, len(self._LAYER_COLUMNS), self)
-        self._layerTable.setObjectName('qualificationLayers')
-        self._layerTable.setHorizontalHeaderLabels(
-            tuple(self.tr(column) for column in self._LAYER_COLUMNS))
-        self._layerTable.setAccessibleName(
-            self.tr('Layers requested against layers achieved, per patch'))
-        self._layerTable.setEditTriggers(QTableWidget.NoEditTriggers)
-        self._layerTable.setTabKeyNavigation(False)
-        self._layerTable.verticalHeader().setVisible(False)
-        self._layerTable.setWordWrap(True)
-        header = self._layerTable.horizontalHeader()
-        last = len(self._LAYER_COLUMNS) - 1
-        for column in range(last):
-            header.setSectionResizeMode(
-                column, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(last, QHeaderView.ResizeMode.Stretch)
-        inner.addWidget(self._layerTable)
-        self._layerBox = box
-        return box
 
     # -- the three checks, read together ----------------------------------- #
 
@@ -1011,7 +1102,8 @@ class QualificationSummaryPage(QualificationTaskPage):
             # asked 329 px in the 326 px the compact settings column leaves
             # it, so its last word was cut. The whole sentence is the
             # tooltip below; the header only has to say which row is empty.
-            folder.setText(
+            # DP-9547. In a narrower column it still was, so it wraps.
+            folder.setWrappedText(
                 self.tr('{0} — details').format(title) if rows
                 else self.tr('{0} — not measured').format(title))
             folder.setEnabled(bool(rows))
@@ -1028,80 +1120,6 @@ class QualificationSummaryPage(QualificationTaskPage):
                     item.setToolTip(str(value or ''))
                     table.setItem(index, column, item)
             table.resizeRowsToContents()
-
-    # -- layers ------------------------------------------------------------ #
-
-    def layerCoverage(self) -> dict:
-        """What the run recorded per patch, out of the run artifact."""
-        try:
-            payload = query(self._client, 'mesh.layer_coverage').payload or {}
-        except Exception:                                    # noqa: BLE001
-            return {}
-        return dict(payload)
-
-    def refreshLayers(self) -> None:
-        """Requested against achieved, per patch, with both units named.
-
-        The projection is :func:`core.quality.layer_report.coverage_rows`,
-        which the HTML mesh report reads as well. Two surfaces describing one
-        run in two ways is the shape of defect this page exists to close, so
-        neither of them keeps a second opinion about what the numbers mean.
-        """
-        table = getattr(self, '_layerTable', None)
-        note = getattr(self, '_layerNote', None)
-        if table is None or note is None:
-            return
-        document = self.layerCoverage()
-        rows = coverage_rows(document)
-        if not rows:
-            table.setRowCount(0)
-            table.setVisible(False)
-            note.setText(self.tr(
-                'This run recorded no per-patch layer measurement, so there '
-                'is nothing to hold a request against. Either no boundary '
-                'layers were asked for, or the run that produced this mesh '
-                'wrote no layer coverage.'))
-            # W-O1. Off the form. There is no measurement to annotate, so
-            # this is the state of the case; it goes on the box, which still
-            # names itself Layers (DP-2812), and the empty grid beside it.
-            note.setVisible(False)
-            box = getattr(self, '_layerBox', None)
-            if box is not None:
-                box.setToolTip(note.text())
-                box.setAccessibleDescription(note.text())
-            return
-        with filling(table):
-            table.setRowCount(len(rows))
-            for index, row in enumerate(rows):
-                values = (row['patch'], str(row['faces']), row['requested_text'],
-                          row['achieved_text'],
-                          display_unit.in_text(row['thickness_text']),
-                          row['coverage_text'], row['verdict'])
-                for column, value in enumerate(values):
-                    item = QTableWidgetItem(str(value))
-                    item.setToolTip(str(value))
-                    table.setItem(index, column, item)
-        table.resizeRowsToContents()
-        table.setVisible(True)
-        warnings = [str(line) for line in (document.get('warnings') or ())]
-        measured = self.tr(
-            'Read from the layer coverage this run wrote. Overall thickness '
-            'is a length; the share beside it is a percentage of '
-            'the thickness that was asked for.')
-        # W-O1. The sentence about where the numbers come from and what
-        # their units are describes the grid, so it goes on the grid's box.
-        # What is left on the form is what the run itself recorded -- a
-        # warning is a measured finding, and Plan 33 keeps those.
-        box = getattr(self, '_layerBox', None)
-        if box is not None:
-            box.setToolTip(measured)
-            box.setAccessibleDescription(measured)
-        # DP-7885. A wall that carries no layer for a reason of its own is a
-        # note of the run, not a warning, and is said here too.
-        said = [display_unit.in_text(line) for line in
-                (*warnings, *(document.get('notes') or ()))]
-        note.setText(' '.join(said) if said else measured)
-        note.setVisible(bool(said))
 
     def refresh_status(self) -> None:
         super().refresh_status()

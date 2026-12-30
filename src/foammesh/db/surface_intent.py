@@ -1229,6 +1229,37 @@ def prepared_surface_intent(document, entries: Iterable[Mapping]) -> dict:
     return intent
 
 
+def with_periodic_pairs_of_now(manifest: Mapping, document) -> dict:
+    """DP-9608. *manifest* with the periodic pairs *document* holds now.
+
+    The prepared geometry knows the pairs of the moment it was made, and it
+    is made again only at the start of a run. A page that tells the walls
+    from the surfaces of a pair counts a pair made or removed since then at
+    once, as the run will read it.
+    """
+    sides = set()
+    for relation in dict((document or {}).get('surfaceRelations')
+                         or {}).values():
+        if _text(relation.get('kind')) == PERIODIC:
+            sides |= {_text(relation.get('ownerPatchUuid')),
+                      _text(relation.get('neighbourPatchUuid'))}
+    groups = []
+    for group in (manifest or {}).get('groups') or ():
+        token = _text(group.get('patch_uuid')) \
+            if isinstance(group, Mapping) else ''
+        if token:
+            intent = dict(group.get('intent') or {})
+            relations = [item for item in intent.get('relations') or ()
+                         if _text(item.get('kind')) != PERIODIC]
+            if token in sides:
+                relations.append({'kind': PERIODIC})
+            if intent or relations:
+                group = {**group, 'intent': {**intent,
+                                             'relations': relations}}
+        groups.append(group)
+    return {**(manifest or {}), 'groups': groups}
+
+
 def intent_digest(intent: Mapping) -> str:
     """A stable digest of a ``prepared_surface_intent`` mapping."""
     encoded = json.dumps(intent, sort_keys=True, separators=(',', ':'),

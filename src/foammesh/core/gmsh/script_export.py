@@ -47,6 +47,14 @@ READ_SURFACES_GAP = (
     'the 3D pass below keeps the surface mesh of the read body in FoamMesh; '
     'Gmsh alone makes that surface again in it, as other elements')
 
+#: DP-9482. The row of the automatic size field: the field, the search tree
+#: over it, and the folder of its arrays ('' when it is taken off the model).
+SIZE_FIELD = '#size_field'
+SIZE_FIELD_GAP = (
+    'the automatic size field is not in this script: a .geo script cannot '
+    'read it, so its sizes are missing. Save the Python script for the same '
+    'mesh')
+
 #: DP-8800. The row of ``.geo`` lines or a merged file that failed half way.
 FAILED = '#failed'
 FAILED_GAP = ('lines or a file that stopped at an error; what they had made '
@@ -194,6 +202,52 @@ def _view_data(tag, path):
 '''
 
 
+_SIZE_FIELD = '''\
+def _size_field(field, tree, nodes, sizes, hexes):
+    """The automatic size field: a view on a model of its own, as a field."""
+    import numpy as np
+    nodes, sizes, hexes = np.load(nodes), np.load(sizes), np.load(hexes)
+    main = gmsh.model.getCurrent()
+    gmsh.model.add('foammesh_sizefield')
+    gmsh.model.addDiscreteEntity(3, 1)
+    tags = np.arange(1, len(nodes) + 1, dtype=np.uint64)
+    gmsh.model.mesh.addNodes(3, 1, tags, nodes.astype(np.float64).ravel())
+    gmsh.model.mesh.addElementsByType(
+        1, 5, np.arange(1, len(hexes) + 1, dtype=np.uint64),
+        (hexes.astype(np.uint64) + 1).ravel())
+    view = gmsh.view.add('foammesh size field')
+    gmsh.view.addHomogeneousModelData(
+        view, 0, 'foammesh_sizefield', 'NodeData', tags,
+        sizes.astype(np.float64))
+    gmsh.model.setCurrent(main)
+    gmsh.model.mesh.field.add('PostView', field)
+    gmsh.model.mesh.field.setNumber(field, 'ViewTag', view)
+    if tree is not None:
+        gmsh.model.mesh.field.add('Octree', tree)
+        gmsh.model.mesh.field.setNumber(tree, 'InField', field)
+
+
+def _no_size_field(field, tree):
+    for tag in (tree, field):
+        if tag is not None:
+            gmsh.model.mesh.field.remove(tag)
+    main = gmsh.model.getCurrent()
+    gmsh.model.setCurrent('foammesh_sizefield')
+    gmsh.model.remove()
+    gmsh.model.setCurrent(main)
+
+'''
+
+
+def _size_field_text(row: dict) -> str:
+    field, tree, folder = row['a']
+    if not folder:
+        return '_no_size_field(%r, %r)' % (field, tree)
+    return '_size_field(%r, %r, %s)' % (field, tree, ', '.join(
+        _literal('%s/%s.npy' % (folder, name))
+        for name in ('nodes_xyz', 'nodes_size', 'hexes')))
+
+
 def _call_text(row: dict) -> str:
     if row.get('file'):
         return '_view_data(%d, %s)' % (row['a'][0], _literal(row['file']))
@@ -216,6 +270,8 @@ def to_python(calls: list, *, write: str = '') -> Script:
     living = _living(calls)
     if any(row.get('file') for row in living):
         lines.append(_VIEW_DATA)
+    if any(row['f'] == SIZE_FIELD for row in living):
+        lines.append(_SIZE_FIELD)
     for row in living:
         if row.get('omitted'):
             gaps.append('%s carried %d bytes of data, more than the call '
@@ -229,6 +285,8 @@ def to_python(calls: list, *, write: str = '') -> Script:
             gaps.append(FAILED_GAP)
             lines += ['# NOT IN THIS SCRIPT (%s):' % FAILED_GAP,
                       *('#   ' + text for text in row['a'][0].splitlines())]
+        elif row['f'] == SIZE_FIELD:
+            lines.append(_size_field_text(row))
         elif row['f'] == '#geo':
             lines.append('_geo_text(%s)' % _literal(row['a'][0]))
         else:
@@ -502,12 +560,25 @@ def to_geo(calls: list) -> Script:
         out.append('// NOT IN THIS SCRIPT (%s): %s' % (
             why, text if len(text) <= 400 else text[:400] + ' ...'))
 
-    skip = -1
+    skip, missing = -1, set()
     for position, row in enumerate(calls):
         if position == skip:
             continue
         f = row['f']
         a = row.get('a', [])
+        if f == SIZE_FIELD:
+            fields = {tag for tag in a[:2] if tag is not None}
+            if a[2]:
+                missing |= fields
+                gaps.append(SIZE_FIELD_GAP)
+                out.append('// NOT IN THIS SCRIPT: ' + SIZE_FIELD_GAP)
+            else:
+                missing -= fields
+            continue
+        if f.startswith('model.mesh.field.') and missing:
+            row, a = _without_fields(row, missing)
+            if row is None:
+                continue
         if f == ON_READ_SURFACES:
             gaps.append(READ_SURFACES_GAP)
             out.append('// NOT THE SAME: ' + READ_SURFACES_GAP)
@@ -605,7 +676,11 @@ def to_geo(calls: list) -> Script:
             out.append(_creation(last, row))
         elif kernel == 'occ' and last in _BOOLEANS:
             use('occ')
-            objects, tools = a[0], a[1]
+            # DP-9483. In a statement the faces of a body beside the body are
+            # surfaces of their own, and the bodies are then not joined.
+            bounds = {tuple(pair) for pair in row.get('bounds') or ()}
+            objects, tools = ([pair for pair in part
+                               if tuple(pair) not in bounds] for part in a[:2])
             remove_object = _arg(row, 3, 'removeObject', True)
             remove_tool = _arg(row, 4, 'removeTool', True)
             out.append('%s{ %s%s }{ %s%s }' % (
@@ -791,6 +866,8 @@ def to_geo(calls: list) -> Script:
             out.append('Field[%d].%s = %s;' % (a[0], a[1], _list(a[2])))
         elif f == 'model.mesh.field.setAsBackgroundMesh':
             out.append('Background Field = %d;' % a[0])
+        elif f == 'model.mesh.field.remove':
+            out.append('Delete Field[%d];' % a[0])
         elif f == 'model.mesh.field.setAsBoundaryLayer':
             out.append('BoundaryLayer Field = %d;' % a[0])
         elif f == 'model.mesh.generate':
@@ -820,6 +897,30 @@ def to_geo(calls: list) -> Script:
                       f'statement and {agreeing(count, "is", "are")} '
                       f'{agreeing(count, "a comment", "comments")} below.')
     return Script('\n'.join(out) + '\n', not gaps, gaps, total)
+
+
+def _without_fields(row: dict, missing: set) -> tuple:
+    """``(row, its arguments)`` without the fields *missing* in the script;
+    ``(None, [])`` for a call that has nothing left to say. A field that reads
+    only such fields is missing too, and *missing* then holds it."""
+    last, a = row['f'].rsplit('.', 1)[-1], list(row.get('a', []))
+    if last == 'add':
+        missing.discard(_tag(row, 1))
+        return row, a
+    if last == 'remove' and a[0] in missing:
+        missing.discard(a[0])
+        return row, a                       # its own statement is there
+    if last == 'setNumber' and str(a[1]).startswith('InField') \
+            and int(a[2]) in missing:
+        missing.add(a[0])
+    elif last == 'setNumbers' and a[1] == 'FieldsList':
+        left = [tag for tag in a[2] if int(tag) not in missing]
+        if not left:
+            missing.add(a[0])
+        a[2] = left
+    if a and a[0] in missing:
+        return None, []
+    return dict(row, a=a), a
 
 
 # -- files ------------------------------------------------------------------- #
@@ -880,7 +981,8 @@ def _copy_beside(source: Path, script: Path) -> Path:
     """A copy of *source* beside *script*; a file that is there already and
     holds something else is left alone."""
     count, wanted = 1, source.read_bytes()
-    what = 'layers' if source.suffix == '.pos' else 'geometry'
+    what = {'.pos': 'layers', '.npy': source.stem.replace('_', '-')}.get(
+        source.suffix, 'geometry')
     while True:
         target = script.with_name(
             f'{script.stem}-{what}{"" if count == 1 else f"-{count}"}'

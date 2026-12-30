@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from foammesh.core import display_unit
+from foammesh.view.widgets.row_buttons import offer_with_row
 
 #: What each of the four collections is called to the reader, and which
 #: groups a band belongs under.
@@ -110,6 +111,7 @@ class RefinementOutline(QGroupBox):
         self._actions = {}
         for kind, label, tip in CHOICES:
             action = self.menu.addAction(self.tr(label))
+            action.setObjectName(f'refinementAdd_{kind}')
             action.setToolTip(self.tr(tip))
             action.triggered.connect(
                 lambda _checked=False, kind=kind: self.add(kind))
@@ -312,8 +314,8 @@ class RefinementOutline(QGroupBox):
 
     def _sync_buttons(self) -> None:
         has = self.selected() is not None
-        self.edit_button.setEnabled(has)
-        self.remove_button.setEnabled(has)
+        for button in (self.edit_button, self.remove_button):   # DP-9546
+            offer_with_row(button, has)
 
     def _group_of_selection(self, owner_kind: str):
         """The name of the group a new band should go under, or ''."""

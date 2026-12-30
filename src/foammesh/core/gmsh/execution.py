@@ -1852,6 +1852,22 @@ def _with_automatic_field(intent, db, case_path, profile):
     return replace(intent, automatic_field=block)
 
 
+def _not_without_the_field(intent):
+    """DP-9609. Gmsh cannot run the row of the automatic size field, and the
+    run said the mesh is made without it, also while the field FoamMesh
+    computed is the background of that mesh."""
+    from dataclasses import replace
+
+    from .field_catalogue import with_the_field_of_foammesh as kept
+
+    if not intent.automatic_field:
+        return intent
+    fields = intent.native_fields
+    return replace(intent, warnings=kept(intent.warnings),
+                   native_fields=replace(fields,
+                                         warnings=kept(fields.warnings)))
+
+
 def _domain_sizes(db, case_path) -> dict:
     """DP-7715. What the growth of cells to an outer domain needs to know,
     and how much the bodies hold when it is asked for (DP-8875)."""
@@ -1934,7 +1950,8 @@ def derive_page_intent(db, bbox, case_path, *, prepared_geometry=None,
     # reason, rather than meshing without it.
     if only is not None:
         return intent
-    return _with_automatic_field(intent, db, case_path, profile)
+    return _not_without_the_field(
+        _with_automatic_field(intent, db, case_path, profile))
 
 
 def _outer_domain_on(db) -> bool:

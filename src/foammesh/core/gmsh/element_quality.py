@@ -180,8 +180,9 @@ def histogram(values, name: str, bins: int = HISTOGRAM_BINS) -> dict:
         low, high = min(0.0, float(values.min())), max(1.0, float(values.max()))
     else:
         low, high = float(values.min()), float(values.max())
-    if high <= low:
-        high = low + 1.0
+    if high - low <= 1.0e-9 * max(abs(low), abs(high)):
+        # Equal but for rounding: no bars can be drawn in so small a range.
+        high = low + (abs(low) or 1.0)
     counts, edges = np.histogram(values, bins=bins, range=(low, high))
     return {'edges': [float(item) for item in edges],
             'counts': [int(item) for item in counts]}
@@ -636,14 +637,58 @@ VIEWPORT_ARRAYS = tuple(name for name, _key in QUALITY_ARRAYS)
 _WORST_IS_HIGH = ('gmshMaxEdge', 'gmshOuterRadius', 'gmshMaxDetJac')
 
 
-def rank_worst(arrays: dict, count: int = 50, *, dimension=None) -> dict:
+def patches_of_arrays(arrays: dict, tags) -> tuple:
+    """``(names, ids)``: the surface group each element of *tags* is at, as
+    ``core.quality.cell_patches`` says it; ``([], None)`` where the arrays do
+    not hold the nodes of the elements."""
+    from foammesh.core.quality.cell_patches import patches_of_nodes
+
+    volumes, surfaces = [], {}
+    names = arrays.get('__names') or {}
+    for held in (arrays.get('__connectivity') or {}).values():
+        dims = np.asarray(held['dim'])
+        nodes = np.asarray(held['nodes'])
+        if nodes.ndim != 2 or len(nodes) != len(dims):
+            return [], None
+        if (dims == 3).any():
+            volumes.append((np.asarray(held['tags'])[dims == 3],
+                            nodes[dims == 3]))
+        physical = np.asarray(held['physical'])
+        for group in np.unique(physical[dims == 2]):
+            if group:
+                name = str(names.get('2:%d' % group) or 'surface%d' % group)
+                surfaces.setdefault(name, []).append(
+                    nodes[(dims == 2) & (physical == group)].ravel())
+    if not volumes or not surfaces:
+        return [], None
+    flat = np.concatenate([nodes.ravel() for _tags, nodes in volumes])
+    known, flat = np.unique(flat, return_inverse=True)
+    offsets = np.concatenate([[0], np.cumsum(np.concatenate(
+        [np.full(len(nodes), nodes.shape[1]) for _tags, nodes in volumes]))])
+    on = []
+    for held in surfaces.values():
+        held = np.unique(np.concatenate(held))
+        place = np.minimum(np.searchsorted(known, held), known.size - 1)
+        on.append(place[known[place] == held])
+    ids = patches_of_nodes(offsets, flat.ravel(), on, known.size)
+    order = np.concatenate([held for held, _nodes in volumes])
+    by = np.argsort(order, kind='stable')
+    tags = np.asarray(tags)
+    place = np.minimum(np.searchsorted(order[by], tags), order.size - 1)
+    found = np.where(order[by][place] == tags, ids[by[place]], -1)
+    return list(surfaces), found
+
+
+def rank_worst(arrays: dict, count: int = 50, *, dimension=None,
+               patch: str = '') -> dict:
     """The worst *count* elements of every measure, as the ranking table shows.
 
     The same shape ``quality.cell_fields`` answers with for an OpenFOAM case
     (``{metric: [{'tag', 'cell', 'metric', 'value', 'centroid', 'size',
     'zone'}]}``), built from a file's own arrays so a bare ``.msh`` can be
     ranked without a case.  The highest-dimension elements are ranked unless
-    *dimension* says otherwise.
+    *dimension* says otherwise.  Each row names the surface group the element
+    is at; with *patch* only the elements at that one are ranked.
     """
     dims = np.asarray(arrays.get('gmshEntityDim', ()))
     if not len(dims):
@@ -655,13 +700,17 @@ def rank_worst(arrays: dict, count: int = 50, *, dimension=None) -> dict:
     volume = np.abs(np.asarray(arrays.get('gmshVolume', np.zeros(len(dims)))))[rows]
     physical = np.asarray(arrays.get('gmshPhysical', np.zeros(len(dims))))[rows]
     names = arrays.get('__names') or {}
+    groups, at = patches_of_arrays(arrays, tags)
+    here = ((np.asarray(at) == groups.index(patch)) if patch in groups
+            else np.zeros(len(rows), dtype=bool)) if patch else None
     out: dict = {}
     for name in VIEWPORT_ARRAYS:
         values = arrays.get(name)
         if values is None:
             continue
         values = np.asarray(values, dtype=np.float64)[rows]
-        finite = np.nonzero(np.isfinite(values))[0]
+        finite = np.nonzero(np.isfinite(values) if here is None
+                            else np.isfinite(values) & here)[0]
         order = finite[np.argsort(
             -values[finite] if name in _WORST_IS_HIGH else values[finite],
             kind='stable')][:int(count)]
@@ -671,7 +720,9 @@ def rank_worst(arrays: dict, count: int = 50, *, dimension=None) -> dict:
              'centroid': [float(x) for x in centres[i]],
              'size': float(np.cbrt(volume[i])) if volume.size else 0.0,
              'zone': (str(names.get('%d:%d' % (wanted, int(physical[i])), '')
-                          or '') if int(physical[i]) else '')}
+                          or '') if int(physical[i]) else ''),
+             'patch': (groups[at[i]] if at is not None and at[i] >= 0
+                       else '')}
             for i in order]
     return out
 

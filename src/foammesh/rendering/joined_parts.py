@@ -20,6 +20,8 @@ import logging
 
 from vtkmodules.vtkCommonCore import reference
 
+from foammesh.rendering.depth_step import as_set
+
 logger = logging.getLogger(__name__)
 
 #: Fewer parts than this are drawn as they are: joining saves nothing.
@@ -88,7 +90,7 @@ def _look(actor, mapper, data, paint):
         return None
     planes = mapper.GetClippingPlanes()
     return (
-        paint, actor.GetForceOpaque(), _offsets(mapper),
+        paint, actor.GetForceOpaque(), as_set(mapper),
         mapper.GetResolveCoincidentTopology(),
         tuple(planes.GetItemAsObject(at).__this__
               for at in range(planes.GetNumberOfItems())) if planes else (),
@@ -145,18 +147,6 @@ def _coloured(mapper, data) -> bool:
     return bool(mapper.GetScalarVisibility()) and mapper.GetAbstractScalars(
         data, mapper.GetScalarMode(), mapper.GetArrayAccessMode(),
         mapper.GetArrayId(), mapper.GetArrayName(), reference(0)) is not None
-
-
-def _offsets(mapper) -> tuple:
-    found = []
-    for name in ('Polygon', 'Line'):
-        factor, units = reference(0.0), reference(0.0)
-        getattr(mapper, f'GetRelativeCoincidentTopology{name}'
-                        'OffsetParameters')(factor, units)
-        found.append((factor.get(), units.get()))
-    units = reference(0.0)
-    mapper.GetRelativeCoincidentTopologyPointOffsetParameter(units)
-    return (*found, (units.get(),))
 
 
 def _view(actor, data):
@@ -219,11 +209,11 @@ def _join(parts):
     planes = source.GetClippingPlanes()
     for at in range(planes.GetNumberOfItems() if planes else 0):
         mapper.AddClippingPlane(planes.GetItemAsObject(at))
-    for name, offsets in zip(('Polygon', 'Line'), _offsets(source)):
+    for name, offsets in zip(('Polygon', 'Line'), as_set(source)):
         getattr(mapper, f'SetRelativeCoincidentTopology{name}'
                         'OffsetParameters')(*offsets)
     mapper.SetRelativeCoincidentTopologyPointOffsetParameter(
-        *_offsets(source)[2])
+        *as_set(source)[2])
     joined = vtkActor()
     joined.SetMapper(mapper)
     joined.GetProperty().DeepCopy(first.GetProperty())

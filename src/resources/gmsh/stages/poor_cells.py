@@ -13,8 +13,10 @@ only:
   of 15 mm got three of them, and the layer cells on it were 80 times smaller
   than their neighbours;
 * a column of layer nodes gets another height: less where the layers of two
-  walls leave a gap of 0.15 mm for cells of 6 mm (finned_plate), more along a
-  sharp corner, where the first layer was 0.9 mm high and 18 mm wide (wedge);
+  walls leave a gap of 0.15 mm for cells of 6 mm (finned_plate), more where it
+  was cut short in a sharp corner (wedge). Never more than was asked for, and
+  at a few wall points only (DP-9463): the height of the first cell is what a
+  person asks for to resolve the flow at the wall;
 * the tetrahedra are made anew: a node is moved, or a few cells that hang
   together are filled again from one node.
 
@@ -29,6 +31,8 @@ import itertools
 import time
 
 import numpy as np
+
+from .one_cell import any_swept_once
 
 TET, HEX, PRISM, PYRAMID = 4, 5, 6, 7
 #: The sides of each cell, seen from outside; -1 where a side has three nodes.
@@ -63,6 +67,10 @@ LIMITS = {
     #: checkMesh counts the cells below the second one.
     'cell determinant': (.01, .001, False, False),
 }
+#: The cells of a boundary layer. Their determinant is small because they are
+#: thin, as they were asked to be, so it is not judged (DP-9463): a first cell
+#: of 0.1 mm below cells of 6 mm has 0.0003.
+LAYER_KINDS = (PRISM, HEX)
 #: As ``core.quality.level.SMALL_SHARE``.
 SMALL_SHARE = .01
 
@@ -200,6 +208,8 @@ class Mesh:
         }
         self.folded = self.volume <= 0
         for (kind, rows), first in zip(self.groups, self.first):
+            if kind in LAYER_KINDS:
+                self.found['cell determinant'][first:first + len(rows)] = 1.
             # Gmsh calls a layer cell inverted where one corner of it is.
             for corner, i, j, k in TURNS.get(kind, ()):
                 here = points[rows[:, corner]]
@@ -816,6 +826,11 @@ class _Near:
 #: An edge so much shorter than those beside it is taken out.
 SHORT = .08
 
+#: The share of its area that a face of the model may lose where two of its
+#: corners become one. MEASURED (DP-9488, a plate 0.8 mm thick, target 10 mm):
+#: every thickness was one edge long, and the ends of the plate lost half.
+FACE_LOSS = .001
+
 
 def _pairs(rows):
     """The edges of triangles."""
@@ -836,8 +851,16 @@ class Skin:
     """The elements on surfaces and curves: ``[(dim, entity, kind, rows,
     element tags)]``, and the nodes no step may take or move."""
 
-    def __init__(self, parts, fixed, named=()):
+    def __init__(self, parts, fixed, named=(), asked=None):
         self.parts, self.fixed, self.named = parts, fixed, set(named)
+        #: Wall -> the height of all its layers that was asked for.
+        self.asked = asked or {}
+        #: Wall node -> the height of the layers on it as they were grown.
+        self.grown = {}
+        #: More wall points wanted another height than may get one.
+        self.crowded = False
+        #: Short edges of the model that stayed: ``[(length, place)]``.
+        self.kept = []
 
     def sets(self):
         faces, edges = set(), set()
@@ -869,7 +892,60 @@ class Skin:
             for one, made in fresh.items():
                 parts.append((dim, entity, one, np.array(made),
                               np.full(len(made), -1)))
-        return Skin(parts, self.fixed, self.named)
+        made = Skin(parts, self.fixed, self.named, self.asked)
+        made.grown, made.kept = self.grown, self.kept
+        return made
+
+
+class _Faces:
+    """The areas of the faces of the model while corners become one."""
+
+    def __init__(self, points, skin):
+        self.points, self.rows, self.of, self.at = points, [], [], {}
+        self.area, self.change = {}, {}
+        for _dim, entity, kind, rows, _tags in skin.parts:
+            if kind not in (2, 3):
+                continue
+            self.area[entity] = self.area.get(entity, 0.) \
+                + self._size(rows).sum()
+            for at, row in enumerate(rows.tolist(), len(self.rows)):
+                self.rows.append(row)
+                self.of.append(entity)
+                for node in row:
+                    self.at.setdefault(node, set()).add(at)
+
+    def _size(self, rows):
+        corners = self.points[np.asarray(rows)]
+        across = np.zeros((len(corners), 3))
+        for at in range(1, corners.shape[1] - 1):
+            across += np.cross(corners[:, at] - corners[:, 0],
+                               corners[:, at + 1] - corners[:, 0]) / 2
+        return np.linalg.norm(across, axis=1)
+
+    def _changes(self, one, two, into):
+        def now(node):
+            while node in into:
+                node = into[node]
+            return node
+        found = {}
+        for at in self.at.get(one, ()):
+            row = [now(node) for node in self.rows[at]]
+            new = [two if node == one else node for node in row]
+            found[self.of[at]] = found.get(self.of[at], 0.) + float(
+                self._size([new])[0] - self._size([row])[0])
+        return found
+
+    def lost(self, one, two, into) -> float:
+        """The largest share of its area any face would have changed by."""
+        return max((abs(self.change.get(entity, 0.) + more)
+                    / max(self.area[entity], 1e-300)
+                    for entity, more in self._changes(one, two, into).items()),
+                   default=0.)
+
+    def join(self, one, two, into):
+        for entity, more in self._changes(one, two, into).items():
+            self.change[entity] = self.change.get(entity, 0.) + more
+        self.at.setdefault(two, set()).update(self.at.pop(one, ()))
 
 
 def without_short_edges(mesh, tags, skin):
@@ -901,6 +977,7 @@ def without_short_edges(mesh, tags, skin):
     if not len(short):
         return None
     curves, surfaces, lines = {}, {}, {}
+    faces = _Faces(mesh.points, skin)
     some = set(pairs[short].ravel().tolist())
     wanted = np.array(sorted(some))
     for _dim, entity, kind, rows, _tags in skin.parts:
@@ -982,8 +1059,14 @@ def without_short_edges(mesh, tags, skin):
             return False
         if mine <= {line}:
             return True
-        # Two corners of the model: only where no more is left between them.
-        return count[line] == 1
+        # Two corners of the model: only where no more is left between them,
+        # and where that takes no face of the model away (DP-9488).
+        if count[line] != 1:
+            return False
+        if faces.lost(one, two, into) > FACE_LOSS:
+            refused[line] = one, two
+            return False
+        return True
 
     def cost(some, about, names):
         local = {node: at for at, node in enumerate(names)}
@@ -1070,6 +1153,7 @@ def without_short_edges(mesh, tags, skin):
             next_cell += 1
         for cell in both:
             del cells[cell]
+        faces.join(one, two, into)
         into.update(pairs)
         # The curves and surfaces the two were on.
         line = lines.pop(frozenset((one, two)), None)
@@ -1085,15 +1169,24 @@ def without_short_edges(mesh, tags, skin):
             lines[frozenset((two, other))] = lines.pop(key)
         return True
 
-    changed = 0
+    changed, corners, refused = 0, [], {}
     for at in short[np.argsort(long[short], kind='stable')].tolist():
         one, two = (now(node) for node in pairs[at].tolist())
         if one == two:
             continue
         for first, second in ((one, two), (two, one)):
+            corner = curves.get(first, set()) - {
+                lines.get(frozenset((first, second)))}
             if may(first, second) and attempt(first, second):
                 changed += 1
+                if corner:
+                    corners.append(float(np.linalg.norm(
+                        mesh.points[first] - mesh.points[second])))
                 break
+    skin.kept = [
+        (float(np.linalg.norm(np.subtract(*mesh.points[list(ends)]))),
+         mesh.points[list(ends)].mean(axis=0).tolist())
+        for line, ends in refused.items() if count[line]]
     if not changed:
         return None
     mask = np.zeros(mesh.count, dtype=bool)
@@ -1103,7 +1196,8 @@ def without_short_edges(mesh, tags, skin):
         if cell >= mesh.count:
             fresh.setdefault((zone_of[cell], kind), []).append(row)
     mesh, tags = _changed(mesh, tags, mesh.points, mask, fresh)
-    return mesh, tags, skin.merged({one: now(one) for one in into}), changed
+    return (mesh, tags, skin.merged({one: now(one) for one in into}), changed,
+            corners)
 
 
 def _changed(mesh, tags, points, gone, fresh):
@@ -1192,6 +1286,22 @@ class Columns:
             self.free[np.isin(self.chain, list(skin.fixed)).any(axis=1)] \
                 = False
 
+    def asked(self, skin):
+        """The height that was asked for each column, 0 where none is known.
+        """
+        most = {}
+        for dim, entity, _kind, rows, _tags in skin.parts:
+            if dim == 2 and entity in skin.asked:
+                for node in np.unique(rows).tolist():
+                    most[node] = max(most.get(node, 0.), skin.asked[entity])
+        return np.array([most.get(foot, 0.) for foot in self.foot.tolist()])
+
+    def first(self, points):
+        """How high the first layer of each column is."""
+        rows = np.arange(len(self.tops))
+        return np.linalg.norm(points[self.chain[rows, self.levels - 2]]
+                              - points[self.foot], axis=1)
+
     def places(self, points, which, scales):
         """``(nodes, points)`` of some columns made longer or shorter."""
         chain = self.chain[which]
@@ -1206,13 +1316,19 @@ class Columns:
 
 #: How much longer or shorter one column alone may get in one step.
 STRETCH = (.4, .6, .8, .9, 1.25, 1.6, 2., 2.6)
-#: And in all: no less than a third, no more than three times.
-WIDEST = np.log(3.2)
+#: And in all: no less than a third of what was grown.
+LEAST = 1 / 3.2
+#: The share of the wall points whose layers may get another height.
+FITTED = .05
 
 
 def with_fitted_columns(mesh, tags, skin):
     """The mesh with single columns made longer or shorter beside the cells
-    that are bad still; ``None`` where that helps nowhere."""
+    that are bad still, the worst first; ``None`` where that helps nowhere.
+
+    DP-9463. No column gets higher than was asked for, and no more than
+    :data:`FITTED` of them another height, all the times this runs together.
+    """
     columns = Columns(mesh, skin)
     if not columns.free.any():
         return None
@@ -1220,20 +1336,38 @@ def with_fitted_columns(mesh, tags, skin):
     mesh = mesh.moved(mesh.points.copy())
     near.mesh = mesh
     mesh.measure()
+    high = np.linalg.norm(mesh.points[columns.tops]
+                          - mesh.points[columns.foot], axis=1)
+    grown = np.array([skin.grown.setdefault(foot, float(one)) for foot, one
+                      in zip(columns.foot.tolist(), high)])
+    most = np.maximum(columns.asked(skin), grown)
     factor = np.ones(len(columns.tops))
+    fitted = np.abs(high / grown - 1) > 1e-6
+    room = int(FITTED * len(columns.tops)) - int(fitted.sum())
 
-    def fit(which):
-        """Give some columns the height that costs least; whether it did."""
-        scales = [one for one in STRETCH
-                  if (np.abs(np.log(one * factor[which])) < WIDEST).all()]
-        places = [columns.places(mesh.points, which, np.full(len(which), one))
-                  for one in (1., *scales)]
+    def fit(one):
+        """Give a column the height that costs least; whether it did."""
+        nonlocal room
+        if not fitted[one] and room < 1:
+            skin.crowded = True
+            return False
+        now = high[one] * factor[one]
+        up = most[one] / now
+        scales = [scale for scale in STRETCH
+                  if scale < up and now * scale >= LEAST * grown[one]]
+        if 1.02 < up < STRETCH[-1]:
+            scales.append(up)
+        which = np.array([one])
+        places = [columns.places(mesh.points, which, np.array([scale]))
+                  for scale in (1., *scales)]
         costs = near.costs(near.star(places[0][0]), places)
         at = int(np.argmin(costs))
         if not at or costs[at] >= costs[0] - .05:
             return False
         mesh.points[places[at][0]] = places[at][1]
-        factor[which] *= scales[at - 1]
+        factor[one] *= scales[at - 1]
+        room -= not fitted[one]
+        fitted[one] = True
         return True
 
     for _round in range(3):
@@ -1242,16 +1376,20 @@ def with_fitted_columns(mesh, tags, skin):
             nodes = near.rows[cell]
             some = np.unique(columns.of[nodes[nodes >= 0]])
             some = some[some >= 0]
-            some = some[columns.free[some]].tolist()
-            for one in some:
+            for one in some[columns.free[some]].tolist():
                 if one not in done:
                     done.add(one)
-                    changed |= fit(np.array([one]))
+                    changed |= fit(one)
         if not changed:
             break
         mesh.measure()
-    many = int((factor != 1).sum())
-    return (mesh, tags, skin, many, float(factor.min())) if many else None
+    if not (factor != 1).any():
+        return None
+    share = (high * factor / most)[fitted]
+    first = columns.first(mesh.points)[fitted]
+    return (mesh, tags, skin, int(fitted.sum()),
+            (float(share.min()), float(share.max())),
+            (float(first.min()), float(first.max())))
 
 
 #: The steps, in turn; the last two again while the mesh is still Poor.
@@ -1264,27 +1402,103 @@ STEPS = (('edges', without_short_edges), ('columns', with_fitted_columns),
 FEW = 10_000
 
 
-#: The share of the wall points whose layers may get another height in a mesh
-#: that stays Poor all the same. MEASURED (DP-9210, a cube with cells of 0.6 m
-#: and a first layer of 11 mm): 99 of its wall points got layers up to three
-#: times as high, and the worst non-orthogonality stayed 179.
-FITTED = .05
-
-
 def repaired(mesh, tags, skin):
     """``(mesh, element tags, skin, what was done, figures before, after)``
     or ``None``: the mesh is not Poor, or nothing makes it better.
 
-    Where it stays Poor with new heights at many wall points, the layers keep
-    the heights that were asked for."""
+    Where it stays Poor because more wall points would need a new height than
+    may get one, the layers keep the heights they had."""
+    skin.crowded = False
     made = _through(STEPS, mesh, tags, skin)
-    if made is None or 'columns' not in made[3] or not made[0].poor(made[5]):
-        return made
-    many = max(row[0] for row in made[3]['columns'])
-    if many <= FITTED * len(Columns(mesh, skin).tops):
+    if made is None or 'columns' not in made[3] or not (
+            skin.crowded and made[0].poor(made[5])):
         return made
     return _through([step for step in STEPS if step[0] != 'columns'],
                     mesh, tags, skin)
+
+
+def _squeezed(mesh) -> bool:
+    """Whether most of the bad cells are flat ones between layers: every
+    corner of them is a corner of a layer cell."""
+    near = np.zeros(len(mesh.points), dtype=bool)
+    for kind, rows in mesh.groups:
+        if kind in LAYER_KINDS:
+            near[rows] = True
+    if not near.any():
+        return False
+    bad = np.isin(np.arange(mesh.count), bad_cells(mesh))
+    between = flat = 0
+    for (kind, rows), first in zip(mesh.groups, mesh.first):
+        if kind not in LAYER_KINDS:
+            mine = rows[bad[first:first + len(rows)]]
+            flat += len(mine)
+            between += int(near[mine].all(axis=1).sum())
+    return between * 2 > flat
+
+
+def cure(mesh, skin) -> str:
+    """What puts right a mesh that is Poor because its last layer is thin
+    beside the cells above it, or because the layers of two walls almost
+    meet; ``''`` where that is not why. DP-9463: such layers are asked for, so
+    they are left as they are."""
+    mesh.measure()
+    if 'non-orthogonality' in mesh.poor(mesh.figures()):
+        if not _squeezed(mesh):
+            return ''
+        return ('The boundary layers of two walls leave almost no room '
+                'between them, and they were left as asked for. Thinner '
+                'layers or fewer of them would make this mesh better.')
+    kinds = np.repeat([kind for kind, _rows in mesh.groups],
+                      [len(rows) for _kind, rows in mesh.groups])
+    layer = np.isin(kinds, LAYER_KINDS)
+    one, two = mesh.own[:mesh.inner], mesh.nei
+    top = layer[one] != layer[two]
+    thinner, bad = 1., 0
+    for name in ('face interpolation weight', 'face volume ratio'):
+        preferred, poor, _most, _of = LIMITS[name]
+        values = np.maximum(mesh.found[name], 1e-12)
+        below = values < preferred
+        if not (values <= poor).any() and below.sum() \
+                <= SMALL_SHARE * len(mesh.faces):
+            continue
+        bad += int((below & top).sum())
+        if (below & top).sum() * 2 < below.sum():
+            return ''
+        least = values[below & top].min()
+        thinner = max(thinner, preferred / (1 - preferred) * (1 - least)
+                      / least if 'weight' in name else preferred / least)
+    if not bad:
+        return ''
+    columns = Columns(mesh, skin)
+    said = [f'cells {thinner:.2g} times smaller on the walls']
+    deep = columns.levels > 2
+    if deep.any():
+        chain, points = columns.chain[deep], mesh.points
+        last, before = (np.linalg.norm(points[chain[:, at]]
+                                       - points[chain[:, at + 1]], axis=1)
+                        for at in (0, 1))
+        ratio = float(np.median(last / (before + TINY)))
+        count = int(np.median(columns.levels[deep])) - 1
+        if ratio > 1.02:
+            more = int(np.ceil(np.log(thinner) / np.log(ratio)))
+            said.insert(0, f'{count + more} layers instead of {count}')
+    said = ' or '.join(said)
+    return ('The last boundary layer is very thin beside the cells above it, '
+            'and the layers were left as asked for. '
+            f'{said[0].upper()}{said[1:]} would make this mesh better.')
+
+
+def _advice(mesh, skin) -> str:
+    """What a person can set for a mesh that stays Poor."""
+    said = [cure(mesh, skin)]
+    if skin.kept:
+        long, place = min(skin.kept)
+        said.append(
+            f'The model has an edge of only {long:.3g} m near '
+            f'({", ".join(f"{one:.4g}" for one in place)}), and it was kept. '
+            f'Cells of at most {8 * long:.2g} m on the faces beside it would '
+            'make this mesh better.')
+    return ' '.join(filter(None, said))
 
 
 def _through(steps, mesh, tags, skin):
@@ -1296,6 +1510,8 @@ def _through(steps, mesh, tags, skin):
     for name, step in (*steps, *steps[1:], *steps[1:]):
         if name in done and not mesh.poor(now):
             break
+        if name == 'cells' and skin.crowded and _squeezed(mesh):
+            continue    # no other cells fit between those layers
         made = step(mesh, tags, skin)
         if made is None:
             continue
@@ -1348,6 +1564,20 @@ def _write(gmsh, before, after, names):
         api.reclassifyNodes()
 
 
+def _heights(rows) -> str:
+    """Of the last row of heights: ``; the first layer is 0.02 to 0.04 m high
+    there, 46 to 90% of what was asked for``."""
+    if len(rows[-1]) < 3:
+        return ''
+    (low, high), (least, most) = rows[-1][1:3]
+    first = f'{least:.3g}' + (f' to {most:.3g}' if f'{most:.3g}'
+                              != f'{least:.3g}' else '')
+    share = f'{low:.0%}' if f'{low:.0%}' == f'{high:.0%}' else \
+        f'{low:.0%}'[:-1] + f' to {high:.0%}'
+    return (f' (the first layer is {first} m high there, {share} of what was '
+            'asked for)')
+
+
 def _said(done, before, after, still) -> str:
     """One line for the person: what was done, and to which figures."""
     parts = []
@@ -1356,10 +1586,16 @@ def _said(done, before, after, still) -> str:
         parts.append(f'{many} very short '
                      f'{"edge was" if many == 1 else "edges were"} joined '
                      'into one point')
+        moved = [one for row in done['edges'] for one in row[1]]
+        if moved:
+            many = len(moved)
+            parts[-1] += (f' ({many} {"corner" if many == 1 else "corners"} '
+                          f'of the model moved, by up to {max(moved):.3g} m)')
     if 'columns' in done:
         many = max(row[0] for row in done['columns'])
         parts.append(f'the layer height was changed at {many:,} wall '
-                     f'{"point" if many == 1 else "points"}')
+                     f'{"point" if many == 1 else "points"}'
+                     + _heights(done['columns']))
     if 'cells' in done:
         many = sum(row[0] for row in done['cells'])
         parts.append(f'cells were made again at {many:,} '
@@ -1392,29 +1628,58 @@ def wanted(intent) -> bool:
         and int(export.get('elementOrder') or 1) == 1
 
 
-def repair(gmsh) -> dict:
+def asked_heights(run) -> dict:
+    """Wall -> the height of all its layers as the person asked for it."""
+    asked = (run.statistics.get('layers') or {}).get('requestedByPatch') or {}
+    layers = (run.intent or {}).get('layers') or {}
+    stack = layers.get('cumulativeHeights') or ()
+    # A stack that was cut back to fit keeps what was asked beside it.
+    share = float(layers.get('originalTotalThickness') or 0) / abs(
+        float(stack[-1])) if stack and float(stack[-1]) else 1.
+    out = {}
+    for tag in getattr(run, 'layer_bases', None) or () if asked else ():
+        row = asked.get(run.surface_patch_name(tag)[0]) or {}
+        if row.get('totalThickness'):
+            out[int(tag)] = float(row['totalThickness']) * max(share, 1.)
+    return out
+
+
+def repair(gmsh, asked=None) -> dict:
     """Repair the few bad cells of a Poor volume mesh. What was done, or
-    ``{}`` where the mesh stays as it is, to the byte."""
+    ``{}`` where the mesh stays as it is, to the byte; only a ``note`` where
+    nothing was changed and a setting would put it right.
+
+    *asked*: wall -> the height of its layers that was asked for."""
     gmsh = getattr(gmsh, '_t', gmsh)            # no line of the script
     started = time.perf_counter()
+    if any_swept_once(gmsh):
+        return {}       # DP-9487: a cell made again is no longer one thick
     with np.errstate(all='ignore'):
         found = read(gmsh)
         if found is None:
             return {}
         *was, names = found
+        was[2].asked = asked or {}
         made = repaired(*was)
         if made is None:
-            return {}
+            advice = _advice(was[0], was[2]) \
+                if was[0].poor(was[0].figures()) else ''
+            return {'note': advice} if advice else {}
         *now, done, before, after = made
         _write(gmsh, was, now, names)
+        still = now[0].poor(after)
+        advice = _advice(now[0], now[2]) if still else ''
     return {
-        'note': _said(done, before, after, now[0].poor(after)),
+        'note': ' '.join(filter(None, (
+            _said(done, before, after, still), advice))),
         'seconds': round(time.perf_counter() - started, 3),
         'shortEdges': sum(row[0] for row in done.get('edges', ())),
         'layerColumns': max((row[0] for row in done.get('columns', ())),
                             default=0),
-        'thinnestLayer': min((row[1] for row in done.get('columns', ())),
-                             default=1.),
+        'thinnestLayer': min((row[1][0] for row in done.get(
+            'columns', ())[-1:]), default=1.),
+        'thickestLayer': max((row[1][1] for row in done.get(
+            'columns', ())[-1:]), default=1.),
         'cellsMadeAgain': sum(row[0] for row in done.get('cells', ())),
         'before': {name: row[0] for name, row in before.items()},
         'after': {name: row[0] for name, row in after.items()},

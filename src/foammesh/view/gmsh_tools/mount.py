@@ -486,8 +486,9 @@ class GmshToolsMount(QObject):
         menu.clear()
         rows = self.recent.files()
         if not rows:
-            menu.addAction(self.window.tr('No recent Gmsh files')).setEnabled(
-                False)
+            empty = menu.addAction(self.window.tr('No recent Gmsh files'))
+            empty.setObjectName('gmshNoRecentFiles')
+            empty.setEnabled(False)
             return
         for name in rows:
             action = menu.addAction(Path(name).name)

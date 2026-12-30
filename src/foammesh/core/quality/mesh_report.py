@@ -179,6 +179,29 @@ def _tag(item: dict) -> str:
             f'{_e(LEVEL_MARKS[level])} {_e(level_word(level))}</span>')
 
 
+#: What a size control is set on, as the pages call it.
+SIZED_ON = {'volume': 'Body', 'surface': 'Surface', 'curve': 'Curve',
+            'point': 'Point'}
+
+
+def asked_size_headings() -> tuple:
+    unit = display_unit.current()
+    return ('Size control', 'Set on', f'Asked ({unit})', f'Measured ({unit})',
+            'Measured / asked')
+
+
+def asked_size_cells(row: dict) -> tuple:
+    """One size control as the report and the Quality tab say it."""
+    measured, ratio = row.get('measured'), row.get('ratio')
+    return (
+        str(row.get('control') or ''),
+        SIZED_ON.get(str(row.get('on')), str(row.get('on') or '')),
+        f'{display_unit.to_display(row.get("asked") or 0.0):.4g}',
+        'no mesh there' if measured is None
+        else f'{display_unit.to_display(measured):.4g}',
+        '' if ratio is None else f'{ratio:.2f}')
+
+
 class MeshReport:
     """Everything a reader needs about one mesh, composed from what exists."""
 
@@ -266,6 +289,15 @@ class MeshReport:
         return (counts + '<table><thead><tr><th>Cell type</th><th>Count</th>'
                 f'</tr></thead><tbody>{rows}</tbody></table>')
 
+    def sizes(self) -> str:
+        rows = ''.join(
+            '<tr>' + ''.join(f'<td>{_e(cell)}</td>' for cell in cells)
+            + '</tr>' for cells in map(asked_size_cells,
+                                       self.document.get('sizes') or ()))
+        return ('<table><thead><tr>' + ''.join(
+            f'<th>{_e(name)}</th>' for name in asked_size_headings())
+            + f'</tr></thead><tbody>{rows}</tbody></table>')
+
     def quality(self) -> str:
         quality = self.document.get('quality') or {}
         checks = quality.get('checks') or ()
@@ -332,12 +364,19 @@ class MeshReport:
                 f'<td class="num">'
                 f'{_e(display_unit.in_text(row["thickness_text"]))}</td>'
                 f'<td class="num">{_e(row["coverage_text"])}</td>'
+                f'<td class="num">'
+                f'{_e(display_unit.in_text(row["first_requested_text"]))}</td>'
+                f'<td class="num">'
+                f'{_e(display_unit.in_text(row["first_text"]))}'
+                + (f'<br>({_e(display_unit.in_text(row["first_range_text"]))})'
+                   if row['first_range_text'] else '') + '</td>'
                 f'<td><span class="tag '
                 f'{self._LAYER_TAG.get(verdict, "muted")}">'
                 f'{_e(verdict)}</span></td></tr>')
         return ('<table><thead><tr><th>Patch</th><th>Requested</th>'
                 '<th>Achieved</th><th>Overall thickness</th>'
-                '<th>Of requested thickness</th><th></th></tr></thead>'
+                '<th>Of requested thickness</th><th>First height asked</th>'
+                '<th>First height in the mesh</th><th></th></tr></thead>'
                 f'<tbody>{body}</tbody></table>')
 
     def warnings(self) -> str:
@@ -383,6 +422,8 @@ class MeshReport:
             ('Repair history', self.repair_history()),
             ('Settings', self.settings()),
             ('Result', self.result()),
+            *([('Sizes asked and measured', self.sizes())]
+              if self.document.get('sizes') else []),
             ('Quality', self.quality()),
             ('Layers', self.layers()),
             ('Warnings', self.warnings()),
@@ -418,7 +459,8 @@ class MeshReport:
 
 def compose(*, header=None, geometry=None, repair_history=(), settings=None,
             result=None, quality=None, layers=None, warnings=(), views=(),
-            verdict='unrated', reason='', level='', notes=()) -> MeshReport:
+            verdict='unrated', reason='', level='', notes=(),
+            sizes=()) -> MeshReport:
     """Assemble the report document. Composition only -- nothing is measured here."""
     return MeshReport({
         'schema_version': REPORT_SCHEMA_VERSION,
@@ -429,6 +471,7 @@ def compose(*, header=None, geometry=None, repair_history=(), settings=None,
         'result': dict(result or {}),
         'quality': dict(quality or {}),
         'layers': dict(layers or {}),
+        'sizes': list(sizes or ()),
         'warnings': list(warnings or ()),
         'views': list(views or ()),
         'verdict': verdict,

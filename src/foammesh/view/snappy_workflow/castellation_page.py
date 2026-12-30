@@ -8,7 +8,6 @@ here, which is the same editor the Gmsh size fields and curve controls use.
 """
 from __future__ import annotations
 
-import math
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QLabel
@@ -33,15 +32,11 @@ from .walls_default import ensure_walls_group, prepared_manifest
 
 
 def model_distance() -> float:
-    """A refinement distance the size of the model suggests (DP-7717), or 0.
-
-    One figure of a twentieth of its diagonal; 0 with no geometry.
-    """
+    """A refinement distance the size of the model suggests (DP-7717), or 0."""
+    from foammesh.db.volume_bands import start_distance
     from foammesh.view.workflow_controls.effective_values import model_bounds
 
-    bounds = model_bounds()
-    size = 0.0 if bounds is None else math.dist(bounds[::2], bounds[1::2])
-    return float(f'{size / 20:.1g}') if size > 0 else 0.0
+    return start_distance(model_bounds())
 
 
 class RefinementGroupPanel(ChildControlPanel):

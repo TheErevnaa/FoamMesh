@@ -19,6 +19,8 @@ from foammesh.core.project import Event, ProjectState, history_files
 from foammesh.core.case.conflict import CaseConflictError, CaseExternalSnapshot
 from foammesh.core.case.model import CaseMetadata, save_case_metadata
 from foammesh.core.case.artifact_history import ArtifactHistoryStore
+from foammesh.core.case.moved_case import settle
+from foammesh.core.project.saved_records import copy_model_records
 from foammesh.support.utils import replace_retrying
 
 logger = logging.getLogger(__name__)
@@ -287,6 +289,9 @@ class Project(QObject):
             self._copySizingProposals(staging)
             checkpoint()
             self._copyGeometry(staging, checkpoint)
+            copy_model_records(self._path, staging)
+            # DP-9539. The records of the geometry name the case they are in.
+            settle(staging, destination, roots=(self._path,))
             save_case_metadata(staging, CaseMetadata(provenance={
                 'state_saved_from': str(self._path),
                 'state_saved_from_name': self.name(),        # DP-9224

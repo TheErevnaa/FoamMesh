@@ -683,9 +683,17 @@ def unit_pin_rows(overrides, startup=None) -> list:
     overrides = dict(overrides or {})
     startup = dict(startup or {})
     rows = []
+    # DP-9478. Locked in this project over a unit of the start-up defaults:
+    # `with_unit_pins` then stores the unit alone.
+    locked = (PIN_SCALING not in overrides
+              and overrides.get(PIN_UNIT) == PIN_DEFAULTS[PIN_UNIT]
+              and startup.get(PIN_UNIT) not in (
+                  '', None, PIN_DEFAULTS[PIN_UNIT]))
     for name in (PIN_UNIT, PIN_SCALING):
         default = PIN_DEFAULTS[name]
-        if name in overrides:
+        if locked:
+            state, value = SET_BY_FOAMMESH, default
+        elif name in overrides:
             state, value = SET_BY_USER, overrides[name]
         elif name in startup and startup[name] not in ('', None):
             state, value = SET_BY_STARTUP, startup[name]
@@ -696,10 +704,12 @@ def unit_pin_rows(overrides, startup=None) -> list:
     return rows
 
 
-def with_unit_pins(overrides, *, unlock: bool, unit=None, scaling=None) -> dict:
+def with_unit_pins(overrides, *, unlock: bool, unit=None, scaling=None,
+                   startup=None) -> dict:
     """The stored options with the pins locked, or unlocked at a value.
 
-    Locked removes both options, so FoamMesh's own pin applies again; unlocked
+    Locked removes both options, so FoamMesh's own pin applies again (a unit
+    of the start-up defaults, *startup*, is answered by a row of its own); unlocked
     stores both (the current value, or the default, or the one given), checked
     by the catalogue like any other option.
     """
@@ -707,6 +717,10 @@ def with_unit_pins(overrides, *, unlock: bool, unit=None, scaling=None) -> dict:
     if not unlock:
         mapping.pop(PIN_UNIT, None)
         mapping.pop(PIN_SCALING, None)
+        if (startup or {}).get(PIN_UNIT) not in (
+                '', None, PIN_DEFAULTS[PIN_UNIT]):
+            # DP-9478. Taking the row out gave the unit back to the defaults.
+            mapping[PIN_UNIT] = PIN_DEFAULTS[PIN_UNIT]
         return mapping
     unit_value = str(unit if unit is not None else mapping.get(
         PIN_UNIT, PIN_DEFAULTS[PIN_UNIT])).strip()
@@ -1157,12 +1171,62 @@ def output_paths(writer_id: str, path, options=None,
     return (base,)
 
 
+def _other_size(item, expected: dict, found: dict, cells=True) -> list:
+    """DP-9464. The cells are all there: whether they still have the size and
+    the side they had. The file can be in another unit than the mesh."""
+    want, got = (dict(one.get('measured') or {}) for one in (expected, found))
+    if not want or not got:
+        return []
+    unit = float(expected.get('scale') or 1.0)
+
+    def off(mine, theirs, power):
+        """By how much of itself a size differs, in the nearer unit."""
+        return min(abs(theirs / mine / scale - 1)
+                   for scale in (1.0, unit ** power)) if mine else 0.0
+
+    problems = []
+    if cells:
+        turned = [sum(int(row[1]) for row in (one.get('cells') or {}).values())
+                  for one in (want, got)]
+        if turned[1] > turned[0]:
+            problems.append(
+                f'{item.label}: {turned[1]:,} cells are inside out in the '
+                f'file and {turned[0]:,} in the mesh')
+        whole = [sum(row[0] for row in (one.get('cells') or {}).values())
+                 for one in (want, got)]
+        if off(*whole, 3) > 1e-4:
+            problems.append(
+                f'{item.label}: the cells of the file fill {whole[1]:.6g}, '
+                f'those of the mesh {whole[0] * unit ** 3:.6g}')
+        least = want.get('least') or 0.0, got.get('least') or 0.0
+        if not problems and least[0] > 0 and off(*least, 3) > 0.5:
+            problems.append(
+                f'{item.label}: the smallest cell of the file is '
+                f'{least[1]:.3g}, that of the mesh '
+                f'{least[0] * unit ** 3:.3g}')
+    mine, theirs = want.get('areas') or {}, got.get('areas') or {}
+    # A format that keeps no names is compared over all surfaces at once, if
+    # it has them all.
+    names = sorted(name for name in mine if name and name in theirs)
+    if not names and found.get('surface_elements') == expected.get(
+            'surface_elements'):
+        names = [name for name in mine if not name and name in theirs]
+    names = [name for name in names
+             if off(mine[name], theirs[name], 2) > 1e-3]
+    for name in names[:3]:
+        problems.append(
+            f'{item.label}: the area of {name or "the surfaces"} is '
+            f'{theirs[name]:.6g} in the file and '
+            f'{mine[name] * unit ** 2:.6g} in the mesh')
+    return problems
+
+
 def compare(writer_id: str, expected: dict, found: dict) -> list:
     """Problems between the mesh and a written file read back.
 
     ``expected``: ``nodes`` and ``volume`` (Gmsh element type -> count) of
     what the writer was given.  ``found``: the census of the file.  Empty
-    list means the counts agree.
+    list means that they agree, and the sizes with them.
     """
     item = writer(writer_id)
     problems = []
@@ -1175,7 +1239,7 @@ def compare(writer_id: str, expected: dict, found: dict) -> list:
         if want and got != want:
             problems.append(f'{item.label}: {got} surface elements read '
                             f'back, {want} written')
-        return problems
+        return problems or _other_size(item, expected, found, cells=False)
     nodes_got = found.get('nodes')
     if nodes_got is not None and nodes_got < int(expected.get('nodes') or 0):
         problems.append(f'{item.label}: {nodes_got} nodes read back, '
@@ -1187,6 +1251,11 @@ def compare(writer_id: str, expected: dict, found: dict) -> list:
         if want != got:
             problems.append(f'{item.label}: element counts read back {got}, '
                             f'written {want}')
+        else:
+            # MEASURED (4.15.2): Gmsh reads the corners of a Diffpack
+            # hexahedron or prism in another order than it writes them.
+            problems += _other_size(item, expected, found, cells=(
+                item.id != 'diff' or set(want) <= {4, 11, 29}))
     elif found.get('elements') is not None and expected.get('cells') is not None:
         if int(found['elements']) != int(expected['cells']):
             problems.append(f'{item.label}: {found["elements"]} elements read '

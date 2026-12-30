@@ -91,6 +91,8 @@ class MeshSettingsHeader(QWidget):
         action = QWidgetAction(menu)
         action.setDefaultWidget(body)
         menu.addAction(action)
+        # Auto's count follows the size of the mesh (DP-9604).
+        menu.aboutToShow.connect(self._showCores)
         self._cores.setMenu(menu)
         layout.addWidget(self._cores)
 

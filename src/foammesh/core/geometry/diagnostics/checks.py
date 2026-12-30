@@ -482,6 +482,69 @@ def _enclosed(polydata, edges, volume, area) -> dict | None:
                          'diagonal': _diag(polydata)}}
 
 
+#: A loose piece with fewer triangles than this, or with less than this part of
+#: the whole area, may be a stray one. The check and the repair ask alike.
+STRAY_CELLS = 10
+STRAY_AREA = 1e-6
+
+#: The field array of a surface whose pieces got their names from FoamMesh, not
+#: from the file: such a name does not say that the piece is meant.
+UNNAMED_PIECES = 'unnamedPieces'
+
+
+def stray_pieces(polydata, cells, areas, piece_of_cell, *,
+                 min_cells: int = STRAY_CELLS,
+                 min_area_frac: float = STRAY_AREA) -> list[int]:
+    """The pieces of *polydata* that are stray: small, open and no surface of
+    their own.
+
+    DP-9466. A closed part, or the whole of a surface the file names, was
+    dropped for having few triangles: a wedge, a tetrahedron, a flat baffle.
+    *cells* and *areas* are those of each piece, *piece_of_cell* the piece
+    each triangle is in.
+    """
+    import numpy as np
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    cells, areas = np.asarray(cells), np.asarray(areas, dtype=float)
+    whole = float(areas.sum())
+    small = np.flatnonzero((cells > 0) & (
+        (cells < int(min_cells)) | (areas < whole * float(min_area_frac))))
+    if not len(small):
+        return []
+    piece_of_cell = np.asarray(piece_of_cell)
+    is_small = np.zeros(len(cells), dtype=bool)
+    is_small[small] = True
+    looked_at = np.flatnonzero(is_small[piece_of_cell])
+    edges = defaultdict(Counter)
+    for cell_id in looked_at.tolist():
+        cell = polydata.GetCell(cell_id)
+        ids = [cell.GetPointId(i) for i in range(cell.GetNumberOfPoints())]
+        edges[int(piece_of_cell[cell_id])].update(
+            tuple(sorted(edge)) for edge in zip(ids, ids[1:] + ids[:1]))
+    stray = [int(piece) for piece in small
+             if any(used % 2 for used in edges[int(piece)].values())]
+    faces = polydata.GetCellData().GetArray('cadFaceId')
+    if faces is not None and not polydata.GetFieldData().HasArray(
+            UNNAMED_PIECES):
+        named, face = np.unique(vtk_to_numpy(faces), return_inverse=True)
+        first = np.zeros(len(named), dtype=int)
+        first[face] = piece_of_cell
+        in_one = np.ones(len(named), dtype=bool)
+        in_one[face[first[face] != piece_of_cell]] = False
+        meant = set(first[in_one].tolist())
+        stray = [piece for piece in stray if piece not in meant]
+    if stray and len(stray) == int((cells > 0).sum()):
+        # DP-8389. Stray is what lies beside a larger piece. A wall of two
+        # triangles was a fragment, and the repair took all of it away.
+        stray.remove(max(stray, key=lambda piece: (
+            areas[piece], cells[piece])))
+    if stray and areas[stray].sum() > whole / 2:
+        # A surface in loose pieces: the pieces are the surface.
+        return []
+    return stray
+
+
 def shells_and_fragments(polydata) -> Finding:
     connectivity = vtkPolyDataConnectivityFilter()
     connectivity.SetInputData(polydata)
@@ -501,12 +564,9 @@ def shells_and_fragments(polydata) -> Finding:
         area = areas[region]
         sizes.append(cell_count)
         region_metrics.append({'region_id': region, 'cells': cell_count, 'area': area})
-    small_limit = max(10, int(polydata.GetNumberOfCells() * .001))
-    fragments = sum(1 for size in sizes if size < small_limit)
-    if fragments and fragments == regions:
-        # DP-8389. Stray is what lies beside a larger piece. A wall of two
-        # triangles was a fragment, and the repair took all of it away.
-        fragments -= 1
+    stray = stray_pieces(connectivity.GetOutput(), cells, areas,
+                         _shell_of_each_cell(connectivity)) if regions else []
+    fragments = len(stray)
     return Finding(
         'small_fragments', fragments,
         Severity.WARNING if fragments else (Severity.INFO if regions > 1 else Severity.OK),
@@ -518,7 +578,25 @@ def shells_and_fragments(polydata) -> Finding:
         characteristic_unit='cells',
         repairable_by=('tess.drop_fragments',) if fragments else (),
         engine_impact={'snappy': 'Small disconnected shells can create unwanted refinement.'},
-        details={'regions': region_metrics})
+        details={'regions': region_metrics, 'stray': stray})
+
+
+def _shell_of_each_cell(connectivity):
+    """The shell each cell of a coloured connectivity pass is in."""
+    import numpy as np
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    surface = connectivity.GetOutput()
+    of_point = vtk_to_numpy(surface.GetPointData().GetArray('RegionId'))
+    parts = []
+    for getter in ('GetVerts', 'GetLines', 'GetPolys', 'GetStrips'):
+        kind = getattr(surface, getter)()
+        if kind is not None and kind.GetNumberOfCells():
+            first = vtk_to_numpy(kind.GetOffsetsArray())[:-1]
+            corners = vtk_to_numpy(kind.GetConnectivityArray())
+            parts.append(of_point[corners[first]])
+    return (np.concatenate(parts).astype(int) if parts
+            else np.zeros(0, dtype=int))
 
 
 def _shell_cells_and_areas(connectivity, regions: int):

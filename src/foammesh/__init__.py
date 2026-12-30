@@ -29,6 +29,15 @@ from foammesh.support import start_environment as _start_environment  # noqa: E4
 os.environ.setdefault('QT_API', 'pyside6')
 os.environ.setdefault('PYQTGRAPH_QT_LIB', 'PySide6')
 
+# DP-8993. Both are read once, as numpy loads OpenBLAS. It sets 128 MB aside
+# for each core: 4.1 GB on 32 cores. Four threads take 0.6 GB, and FoamMesh
+# has no matrix product that is slower for it. The AVX2 kernels of OpenBLAS
+# 0.3.34 end the program at a product of 170 x 170 (measured on a Ryzen 9950X
+# with one and with four threads); those of Nehalem, for every 64-bit
+# processor with SSE4.2, do not. A value the person has set stays.
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '4')
+os.environ.setdefault('OPENBLAS_CORETYPE', 'Nehalem')
+
 if os.environ['QT_API'] != 'pyside6':
     raise ImportError(
         'FoamMesh is a PySide6 (Qt6) application, but QT_API is set to '

@@ -140,7 +140,8 @@ class Bodies:
                 np.max([box.max(axis=0) for box in boxes], axis=0))
 
     def around(self, point) -> list[dict]:
-        """``[{'ids', 'name', 'rank', 'size'}]``, the innermost first.
+        """``[{'ids', 'name', 'rank', 'size', 'box'}]``, the innermost
+        first.
 
         *rank* counts the closed shells of one file inside each other, so the
         hollow of a body is told from its material. Surfaces that close only
@@ -169,20 +170,27 @@ class Bodies:
                     open_.append((identity, name, float(turns[piece]),
                                   corners[label == piece]))
                 elif round(turn):
-                    shells.append(_size(corners[label == piece]))
-            for rank, size in enumerate(sorted(shells, reverse=True)):
+                    held = corners[label == piece]
+                    shells.append((_size(held), _box(held)))
+            for rank, (size, box) in enumerate(sorted(shells, reverse=True)):
                 found.append({'ids': [identity], 'name': name, 'rank': rank,
-                              'size': size})
+                              'size': size, 'box': box})
         closed_together = abs(sum(row[2] for row in open_)) > 0.5
         if closed_together:
             names = dict((row[0], row[1]) for row in open_)
+            held = np.concatenate([row[3] for row in open_])
             found.append({
                 'ids': sorted(names),
                 'name': ', '.join(filter(None, names.values())),
                 'rank': 0,
-                'size': _size(np.concatenate([row[3] for row in open_]))})
+                'size': _size(held), 'box': _box(held)})
         return (sorted(found, key=lambda shell: shell['size']),
                 bool(open_) and not closed_together)
+
+
+def _box(corners) -> list:
+    flat = corners.reshape(-1, 3)
+    return [*map(float, flat.min(axis=0)), *map(float, flat.max(axis=0))]
 
 
 def _size(corners) -> float:
@@ -199,7 +207,21 @@ def same_space(first: list, second: list) -> bool:
     """Whether two points with these bodies round them are in one body."""
     if not first or not second:
         return not first and not second
-    return same_body(first[0], second[0])
+    # The wall of a hole and the body that fills it are one shell in two
+    # files: which of them stands first says nothing.
+    return any(same_body(one, other) for one in _innermost(first)
+               for other in _innermost(second))
+
+
+def _innermost(around: list) -> list:
+    """The first shell of *around*, and those that lie on it. Two bodies of
+    one size that only overlap do not lie on each other."""
+    if any('box' not in shell for shell in around):
+        return around[:1]               # noted by an earlier version
+    box = np.asarray(around[0]['box'])
+    near = 1e-3 * float((box[3:] - box[:3]).max())
+    return [shell for shell in around
+            if np.abs(np.asarray(shell['box']) - box).max() <= near]
 
 
 # -- the notes --------------------------------------------------------------- #
@@ -619,12 +641,27 @@ def judge(session, point) -> Place | None:
                  bool(judged.get('stays')))
 
 
+def _bodies_alone(around: list, skins: set) -> list:
+    """*around* without the shells that *skins* close on their own."""
+    return [shell for shell in around if not set(shell['ids']) <= skins]
+
+
 def _compared(found: dict, staged, point) -> Place:
     bodies = bodies_of(staged)
     before, now = found['around'], bodies.around(point)
     known = {row[0] for row in found['staged']}
     left = {row[0] for row in staged}
-    moved = not same_space(before, now) and (
+    # An interface made since round a body is no new body round the point,
+    # nor is a body gone with one taken back.
+    made, gone = ({row[0] for row in rows if not row[1]} - others
+                  for rows, others in ((staged, known),
+                                       (found['staged'], left)))
+    was, is_ = _bodies_alone(before, gone), _bodies_alone(now, made)
+    skin = before and now and (was != before or is_ != now)
+    same_shell = bool(skin) and math.isclose(
+        before[0]['size'], now[0]['size'], rel_tol=1e-3)
+    before, now = was, is_
+    moved = not same_shell and not same_space(before, now) and (
         bool(now) or bodies.outside_all(point))
     if moved and now and not set(now[0]['ids']) & known:
         # A new body is round the point.

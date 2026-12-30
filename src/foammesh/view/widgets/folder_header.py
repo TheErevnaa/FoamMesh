@@ -92,6 +92,10 @@ class FolderHeader(QCheckBox):
     def setWrapping(self, wraps: bool) -> None:
         self._wraps = bool(wraps)
 
+    def wraps(self) -> bool:
+        """Whether a long heading takes a second line."""
+        return self._wraps
+
     def setWrappedText(self, text: str) -> None:
         self._whole = str(text or '')
         self._rewrap()

@@ -369,6 +369,9 @@ class WorstLabelLayer:
         self._targets = out
         self._rebuild()
 
+    def selected(self):
+        return self._selected
+
     def set_selected(self, target) -> None:
         """The cell selected in the Mesh quality tab: ``(xyz, text[, marked
         cell])`` or None."""

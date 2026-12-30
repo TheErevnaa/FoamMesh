@@ -242,7 +242,8 @@ class SplitDialog(QDialog):
         #: DP-6093. The split that is running in the worker, if any.
         self._splitting: Optional[asyncio.Future] = None
         self._framed = False
-        self._files = files
+        #: The files not read yet: one entry, none once they are read.
+        self._unread = [files]
 
         self._apply()
 
@@ -392,11 +393,16 @@ class SplitDialog(QDialog):
         angle = float(self._ui.featureAngleText.text())
         minArea = float(self._ui.minAreaText.text()) / 100
 
+        # Without the dialog: the worker lets go of its work after the answer
+        # is out, and with the last hold on the dialog it deleted the widgets
+        # from its own thread, which ended the program.
+        importer, unread = self._stlImporter, self._unread
+
         def work():
-            if self._files is not None:
-                self._stlImporter.load(self._files)
-                self._files = None
-            return self._stlImporter.split(angle, minArea)
+            if unread:
+                importer.load(unread[0])
+                unread.clear()
+            return importer.split(angle, minArea)
 
         try:
             loop = asyncio.get_running_loop()

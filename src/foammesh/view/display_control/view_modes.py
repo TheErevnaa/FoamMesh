@@ -29,7 +29,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from foammesh.core.mesh.presentation import count_text
+from foammesh.core.quality.layer_report import NOT_POSSIBLE, coverage_rows
 from foammesh.core.quality.phrasing import no_mesh_yet
+from foammesh.core.quality.verdict import thickness_share
 
 
 #: Mode ids. Strings rather than an enum so a saved view state, a test and a
@@ -315,19 +317,35 @@ class LayerRow:
     #: ``None``: not measured.
     coverage_pct: float | None = 0.0
     frozen: bool = False
+    #: The height of the cells on it in metres, the middle one by area.
+    first_height: float | None = None
+    #: DP-9572. What the check of the mesh says of the patch
+    #: (`layer_report.coverage_verdict`) and of its thickness; '' where the
+    #: layers were counted on the mesh and no report judged them.
+    verdict: str = ''
+    thickness: str = ''
 
     @property
     def ok(self) -> bool:
         """Frozen patches asked for nothing, so nothing is the right answer."""
         if self.frozen:
             return True
+        if self.verdict and not self.requested:
+            return True                     # nobody asked: no shortfall
         if not self.requested:
             return self.layers > 0
+        if self.verdict:
+            return self.verdict not in ('partial', 'not grown', NOT_POSSIBLE)
         return self.layers >= self.requested - 1e-9
 
     def describe(self) -> str:
         if self.frozen:
             return f'{self.patch}: none, by request'
+        if self.requested and self.verdict:
+            # The words of the check's own line, which stands below the view.
+            share = f', {self.thickness}' if self.thickness else ''
+            return (f'{self.patch}: {self.layers:.3g} of {self.requested} '
+                    f'layers{share}')
         if self.requested:
             covered = ('' if self.coverage_pct is None
                        else f' ({self.coverage_pct:.0f}% covered)')
@@ -368,9 +386,10 @@ class LayerCoverage:
             return _NO_LAYER_RUN
         short = [row for row in self.rows if not row.ok]
         if not short:
-            frozen = len(self.frozen)
-            tail = (f' ({frozen} asked for none)' if frozen else '')
-            covered = count_text(len(self.rows) - frozen, 'patch', 'patches')
+            none = sum(row.frozen or not (row.requested or row.layers > 0)
+                       for row in self.rows)
+            tail = (f' ({none} asked for none)' if none else '')
+            covered = count_text(len(self.rows) - none, 'patch', 'patches')
             return f'{covered} asked for layers and got them{tail}.'
         listed = '; '.join(row.describe() for row in short)
         total = count_text(len(self.rows), 'patch', 'patches')
@@ -395,12 +414,17 @@ def summarise_layers(document) -> LayerCoverage:
         name = str(entry.get('patch') or '').strip()
         if not name:
             continue
+        judged = coverage_rows({'patches': [entry]})[0]
         rows.append(LayerRow(
             name, _number(entry.get('layers')),
             int(_number(entry.get('requested_layers'))),
             None if entry.get('coverage_pct', 0) is None
             else _number(entry.get('coverage_pct')),
-            bool(entry.get('frozen'))))
+            bool(entry.get('frozen')),
+            _number(entry.get('first_height')) or None,
+            verdict=judged['verdict'],
+            thickness=(thickness_share(judged)
+                       if entry.get('coverage_pct') is not None else '')))
     return LayerCoverage(True, tuple(rows))
 
 

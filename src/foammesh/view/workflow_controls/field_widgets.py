@@ -648,6 +648,8 @@ class LengthDoubleSpinBox(CompactDoubleSpinBox):
     def _typedValue(self, text: str) -> float:       # noqa: N802
         if self.share:
             return super()._typedValue(text)
+        if self.specialValueText() and text.strip() == self.specialValueText():
+            return self.minimum()       # DP-9543: the word, not a number
         try:
             # 1234.5678 mm goes through metres and back; the last bit of that
             # sum is not what was typed.
@@ -1386,6 +1388,10 @@ class FieldEditor(QWidget):
             return
         base = _humanise(str(value))
         widget.setItemText(index, f'{base} ({note})' if note else base)
+
+    def plainTip(self) -> str:
+        """What the box says of itself as it applies now (DP-9601)."""
+        return self._tip()
 
     def _tip(self) -> str:
         """The tooltip: why the field does not apply, then its help."""

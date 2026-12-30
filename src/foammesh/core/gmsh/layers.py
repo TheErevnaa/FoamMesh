@@ -498,6 +498,11 @@ def achieved_coverage(statistics: dict, layers_intent=None) -> dict:
         columns = int(entry.get('columns') or 0)
         total_faces = int(entry.get('faces') or 0)
         thickness = _median(entry.get('reach')) if columns else 0.0
+        spread = entry.get('firstHeight') if columns else None
+        spread = spread if isinstance(spread, dict) else {}
+        asked = entry.get('requested') or {}
+        first_asked = (asked.get('firstHeight')
+                       or record.get('requestedFirstHeight') or 0.0)
         rows.append(PatchLayerCoverage(
             patch=str(name),
             faces=columns or total_faces,
@@ -512,7 +517,14 @@ def achieved_coverage(statistics: dict, layers_intent=None) -> dict:
             requested_layers=(
                 int((entry.get('requested') or {}).get('layers')
                     or requested_layers)
-                if entry.get('selected') and requested_layers else None)))
+                if entry.get('selected') and requested_layers else None),
+            first_requested=(
+                float(first_asked) / max(1, int(
+                    asked.get('elementsPerLayer') or 1))
+                if entry.get('selected') and first_asked else None),
+            first_height=_median(spread) or None,
+            first_smallest=spread.get('min'),
+            first_largest=spread.get('max')))
         if len(depths) > 1:
             notes.append(
                 f'{name}: the stacks are {min(depths)} to {max(depths)} '
@@ -646,6 +658,9 @@ _REMEDIES = {
         'cannot have them, and the opening a layer leaves can only be closed '
         'with a flat face. What gets that patch its layers gets them here '
         'too.'),
+    'no_such_boundary': (
+        'No boundary of the model has this name, so no layer was grown for '
+        'it. Choose the walls again on the Layers page.'),
     'geometry_build_replaced_patches': (
         'The geometry build replaced the walls the layers were asked for.'),
     'geometry_build_one_cell_thick': (
@@ -692,8 +707,23 @@ def _with_bare_walls(measured: dict, statistics: dict, intent: dict) -> dict:
             if name not in grown]
     if dropped.get('reason') != 'did_not_fit' or not bare:
         return measured
-    rest = run_coverage(
-        {'layersDropped': {**dropped, 'requestedPatches': bare}}, intent)
+    return _joined(measured, run_coverage(
+        {'layersDropped': {**dropped, 'requestedPatches': bare}}, intent))
+
+
+def _with_names_not_found(measured: dict, statistics: dict,
+                          intent: dict) -> dict:
+    """DP-9470: a wall chosen by a name nothing in the model had."""
+    names = [name for name in (statistics.get('layersUnmatched') or {}).get(
+        'patches') or () if name not in {
+            row['patch'] for row in measured['patches']}]
+    return _joined(measured, run_coverage({'layersDropped': {
+        'reason': 'no_such_boundary', 'requestedPatches': names,
+        'requestedLayers': _layer_count((statistics.get('layers') or {}).get(
+            'requestedLayers'))}}, intent)) if names else measured
+
+
+def _joined(measured: dict, rest: dict) -> dict:
     merged = dict(measured)
     for key in ('patches', 'failed_patches', 'warnings'):
         merged[key] = list(measured.get(key) or ()) + list(rest.get(key) or ())
@@ -726,7 +756,9 @@ def run_coverage(statistics: dict, layers_intent: dict | None = None) -> dict:
     intent = layers_intent if isinstance(layers_intent, dict) else {}
     measured = achieved_coverage(statistics, intent)
     if measured.get('patches'):
-        return _with_bare_walls(measured, statistics, intent)
+        return _with_names_not_found(
+            _with_bare_walls(measured, statistics, intent),
+            statistics, intent)
 
     record = statistics.get('layers')
     record = record if isinstance(record, dict) else {}

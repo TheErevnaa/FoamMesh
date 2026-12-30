@@ -77,6 +77,8 @@ from foammesh.core.gmsh.manifest import metres_per_file_unit
 
 #: The legend of the volume's exterior colouring in the viewport's stack.
 VOLUME_LEGEND_KEY = 'meshColour'
+#: DP-9577. The legend of a section coloured by a value.
+SECTION_LEGEND_KEY = 'sectionColour'
 
 
 def _listedParts(items) -> list:
@@ -105,7 +107,9 @@ from foammesh.view.engine_context import (
     wire_mesh_provenance)
 from foammesh.view.widgets.job_progress import JobProgressWidget
 from foammesh.view.widgets.justification_dialog import JustificationDialog
-from foammesh.view.widgets.mesh_import_dialog import MeshImportDialog
+from foammesh.core.import_export.mesh_file_size import mesh_file_size
+from foammesh.view.widgets.mesh_import_dialog import (
+    MeshImportDialog, MeshUnitDialog, size_text)
 from foammesh.view.menu.help.about_dialog import AboutDialog
 from foammesh.view.menu.help.license_dialog import LicenseDialog
 from foammesh.view.menu.help.step_help_dialog import StepHelpDialog
@@ -140,6 +144,7 @@ from .recovery_offer import offer_recovery
 from . import typed_drafts
 from .wsl_health_bar import WslHealthBar, show_runtime_diagnostics
 from .retry_prompt import RetryPrompt
+from .takeover_prompt import TakeoverPrompt
 from .dock_layout import OUTLINE_DOCK, dock_the_regions
 from .settings_sheet import NOTE as SETTINGS_SHEET_NOTE, SettingsSheet
 from .three_region_shell import (
@@ -151,7 +156,8 @@ from .capture_manager import CaptureManager
 from .captures_page import CapturesPage
 from foammesh.core.capture import captures_dir, delete_capture
 from foammesh.core.quality.geometry_fidelity import hotspot
-from foammesh.rendering import boundary_feature_edges, feature_overlay
+from foammesh.rendering import (
+    boundary_feature_edges, feature_overlay, patch_lines)
 from foammesh.core.quality.geometry_fidelity import report as fidelity_report
 from foammesh.core.viewport_state import (
     ViewStateError, delete_view, load_views, save_view)
@@ -546,6 +552,7 @@ class MainWindow(QMainWindow):
         self._meshQualityTab.runCheckRequested.connect(
             self._runMeshCheckDashboard)
         self._meshQualityTab.elementSelected.connect(self._focusQualityElement)
+        self._meshQualityTab.sizeSelected.connect(self._showSizedPlace)
         # Plan 39 VI8: the ranked worst-cell list is asked for from the tab.
         self._meshQualityTab.rankRequested.connect(
             lambda metric: self._displayControl.meshQualityInfo()
@@ -672,6 +679,10 @@ class MainWindow(QMainWindow):
             client.retry_prompt = prompt = RetryPrompt(self)
             self._ties.hold(functools.partial(
                 _give_back, client, 'retry_prompt', prompt))
+        if client is not None and hasattr(client, 'takeover_prompt'):
+            client.takeover_prompt = prompt = TakeoverPrompt(self)
+            self._ties.hold(functools.partial(
+                _give_back, client, 'takeover_prompt', prompt))
         self._constructionTurn()
 
         #: Feature-line actors while the overlay is shown.
@@ -773,6 +784,9 @@ class MainWindow(QMainWindow):
         self._runStatusStrip.cancelRequested.connect(self._cancelRunningJobs)
         self._runStatusStrip.offerAccepted.connect(self._drawOfferedResult)
         self._runStatusStrip.logRequested.connect(self._openRunLog)
+        self._runStatusStrip.setWaitSource(                     # D06-S3
+            lambda: getattr(getattr(app, 'jobManager', None),
+                            'waiting_for_wsl', lambda: None)())
         # DP-9245. One Cancel by a run: the footer's, while it is on screen.
         self._stepManager.footerCancelShown.connect(
             self._runStatusStrip.setCancelElsewhere)
@@ -2227,9 +2241,30 @@ class MainWindow(QMainWindow):
         # VI14. A cell picked on a cut says what the volume cell it stands
         # for is, not what the cut surface kept.
         view.setHoverVolumeProvider(self._hoverVolume)
+        view.setHoverNameProvider(self._hoverName)
+        view.setHoverInfoProvider(self._hoverInfo)
         self._copyViewAction = copy
         self._saveViewAction = save
         self._hoverReadoutAction = hover
+
+    def _hoverName(self, name: str) -> str:
+        """DP-9564. A surface of the geometry is drawn under its number; the
+        card calls it what the list does."""
+        surfaces = getattr(self, '_geometryManager', None)
+        info = surfaces.actorInfo(name) if surfaces is not None else None
+        return str(info.name()) if info is not None else name
+
+    def _hoverInfo(self, name: str) -> dict:
+        """DP-9662. The mesh the cells of *name* are numbered in: a zone, or
+        the failed cells, holds a copy of its own."""
+        from foammesh.rendering.actor_info import MeshActor
+        if not isinstance(self._meshManager.actorInfo(name), MeshActor):
+            return {}
+        region, category, _zone = ('', *str(name).split(':'))[-3:] \
+            if str(name).count(':') == 2 else ('', '', '')
+        whole = self._meshManager.actorInfo(
+            f'{region}:internalMesh' if category else 'internalMesh')
+        return {'mesh': whole.dataSet() if whole is not None else None}
 
     def _hoverVolume(self, name: str):
         """The whole volume the viewport actor *name* was cut from."""
@@ -2297,6 +2332,7 @@ class MainWindow(QMainWindow):
         cut.hidePageCopy()
         self._sectionPopover = None
         cut.panel().sectionChanged.connect(self._syncSectionButton)
+        cut.colouredAnew.connect(self._showSectionLegend)       # DP-9577
 
     def _installSectionPopover(self):
         """Make the popover and hang it in the clear area (on first use)."""
@@ -2340,7 +2376,9 @@ class MainWindow(QMainWindow):
         tool = self._displayControl.cutTool()
         self._renderingTool.setInspectionActive(
             'section', tool.isSectionActive())
+        MainWindow._showSectionLegend(self)                     # DP-9577
         MainWindow._showCutCells(self, tool)                    # DP-9290
+        MainWindow._sectionInViewNotChosen(self, tool.isSectionActive())
         MainWindow._syncViewModeBox(self)                       # DP-8745
 
     def _showCutCells(self, tool) -> None:
@@ -2637,7 +2675,8 @@ class MainWindow(QMainWindow):
         control = self._displayControl
         mode = getattr(self, '_viewMode', '')
         plan = (view_modes.plan(mode, self.viewScene())
-                if mode in view_modes.MODE_IDS else None)
+                if mode in view_modes.MODE_IDS
+                else MainWindow._viewNotChosen(self))
         if plan is None or not plan.is_available() or not plan.hidden:
             hidden = control.hiddenActorCount()
             control.showAll()
@@ -2877,6 +2916,15 @@ class MainWindow(QMainWindow):
         """
         deviation = getattr(self._renderingTool, 'DEVIATION_MODE', 'deviation')
         if modeId == deviation:
+            # DP-9612. Without a mesh it measured nothing and said so of
+            # "this mesh"; the reason is the one of the other views.
+            if callable(getattr(self, 'viewScene', None)):
+                scene = self.viewScene()
+                if not scene.mesh_parts():
+                    self.statusBar().showMessage(self.tr(view_modes.plan(
+                        view_modes.BOUNDARY, scene).unavailable), 10000)
+                    self._syncViewModeBox()
+                    return False
             # DP-2746. The box's Deviation entry is the fidelity toggle.
             if not (getattr(self, '_fidelityPainted', False)
                     or self.isLiveDeviationPending()):
@@ -2956,11 +3004,10 @@ class MainWindow(QMainWindow):
         MainWindow._placeGmshModel(self, plan.mode == view_modes.GEOMETRY)
         if self._builtInView:
             page.drawBuiltModel(shown=True)     # not read yet in this session
-        # DP-7077. Boundary mesh mode hides the model and shows the boundary
-        # patches; the rail's Surface opacity sets what is on screen.
-        from foammesh.rendering import actor_info as _actor_info
-        _actor_info.setSurfaceTarget(
-            'mesh' if plan.mode == view_modes.BOUNDARY else 'model')
+        MainWindow._aimSurfaceOpacity(self, plan.mode)          # DP-7077
+        lines = getattr(self, '_featureLines', None)
+        if lines is not None:
+            lines.follow()                                      # DP-9574
         # Plan 45 V5. The Parts count follows the mode: what the mode hides
         # is not a part the user hid.
         if (getattr(self, '_viewportOverlay', None) is not None
@@ -2991,6 +3038,7 @@ class MainWindow(QMainWindow):
                     view_modes.QUALITY, view_modes.SLICE)):
             self.applyViewMode(view_modes.QUALITY)
         self._legendController.refresh()
+        MainWindow._showSectionLegend(self)
 
     def leaveQualityView(self) -> None:
         """DP-8690. The colouring was taken off by hand: a Quality view of
@@ -3036,6 +3084,7 @@ class MainWindow(QMainWindow):
         """A mesh was drawn, which hides the bodies, or was taken away. The
         mesh is not all in the scene yet: its own drawing shows the change."""
         self._builtInView = False
+        self._meshJustDrawn = bool(said)                         # DP-9083
         mode = getattr(self, '_viewMode', '')
         MainWindow._dropGmshViews(self)          # DP-8676. Of the last mesh.
         if said:
@@ -3219,7 +3268,12 @@ class MainWindow(QMainWindow):
         make = getattr(self, 'sectionPopover', None)
         popover = make() if callable(make) else popover
         if popover is not None:
-            popover.open('cut')
+            # DP-9577. A choice in the panel that brings another view comes
+            # through here too: the tab it was made on stays in front.
+            tab = 'cut'
+            if popover.isOpen():
+                tab = tool.panel().currentTab()
+            popover.open(tab)
 
     def _setPartVisible(self, key: str, visible: bool):
         item = self._displayControl._items.get(key)
@@ -3295,6 +3349,9 @@ class MainWindow(QMainWindow):
         refreshPicker = getattr(self, '_refreshRegionPicker', None)
         if refreshPicker is not None:
             refreshPicker()
+        if getattr(self, '_meshJustDrawn', False):
+            self._meshJustDrawn = False
+            MainWindow._showViewNotChosen(self)                 # DP-9083
         self._refreshOverlayChip()
         MainWindow._syncViewModeBox(self)                       # DP-8745
         self._renderingTool.updateScaleReadout()
@@ -3371,7 +3428,8 @@ class MainWindow(QMainWindow):
         are not counted as hidden ("2 of 2 hidden" with nothing hidden)."""
         mode = getattr(self, '_viewMode', '')
         if mode not in view_modes.MODE_IDS:
-            return set()
+            plan = MainWindow._viewNotChosen(self)
+            return set(plan.hidden) if plan is not None else set()
         try:
             plan = view_modes.plan(mode, self.viewScene())
         except Exception:                                    # noqa: BLE001
@@ -4145,6 +4203,8 @@ class MainWindow(QMainWindow):
             if (getattr(result, 'payload', None) or {}).get('steps'):
                 MainWindow._sayStepTaken(
                     self, result, self.tr('Went to the chosen step.'))
+                if direction == 'redo':
+                    MainWindow._standOnStep(self, result)
             self._updateMenuStates()
             self._refreshHistoryPanel()
 
@@ -4575,9 +4635,21 @@ class MainWindow(QMainWindow):
         has none: the answer "nobody measured" is the one the caller needs,
         and it is the same answer either way.
         """
-        if MainWindow._nativeMeshFile(self) is not None:
-            # Plan 48 GM12 (DP-4358). A Gmsh mesh: counted on the file.
-            return MainWindow.gmshLayerCoverage(self)
+        stored = MainWindow._storedLayerCoverage()
+        if MainWindow._nativeMeshFile(self) is None:
+            return stored
+        # Plan 48 GM12 (DP-4358). A Gmsh mesh: counted on the file.
+        counted = MainWindow.gmshLayerCoverage(self)
+        # DP-9572. The report of the run that made this file, which the check
+        # judges by, where it is of the walls counted on it.
+        told = {row.patch: row.layers for row in stored.rows if row.requested}
+        grown = {row.patch: row.layers for row in counted.rows if row.layers}
+        return stored if told and told == {
+            name: grown.get(name, 0.0) for name in told} else counted
+
+    @staticmethod
+    def _storedLayerCoverage() -> view_modes.LayerCoverage:
+        """What the layer record of the case says, for either mesher."""
         try:
             result = query(app.facadeClient, 'mesh.layer_coverage')
         except (FacadeError, RuntimeError, OSError, ValueError, KeyError):
@@ -4623,13 +4695,21 @@ class MainWindow(QMainWindow):
         if layers_grown.is_volume_choice(key):
             return self._colourVolume(key)
         self._dropVolumeColour()
-        if key != layers_grown.LAYERS_GROWN:
+        if key not in layers_grown.OF_THE_LAYERS:
             self._dropLayersGrown()
             return True
-        coverage = self.layerCoverage()
+        heights = key == layers_grown.FIRST_HEIGHT
+        coverage = (MainWindow._storedLayerCoverage() if heights
+                    else self.layerCoverage())
         if not coverage.measured or not coverage.rows:
             tool.setColourMeshChoice(layers_grown.SOLID)
             self.statusBar().showMessage(self.tr(coverage.describe()), 10000)
+            return False
+        if heights and not any(row.first_height for row in coverage.rows):
+            self._dropLayersGrown()
+            self.statusBar().showMessage(self.tr(
+                'The height of the cells on the walls was not measured in '
+                'this mesh. Run the mesh check, which measures it.'), 12000)
             return False
         if self._fidelityPainted:
             # One colouring on the patches at a time.
@@ -4637,8 +4717,15 @@ class MainWindow(QMainWindow):
             tool.setInspectionActive('fidelity', False)
         if getattr(self, '_viewMode', '') not in ('', view_modes.BOUNDARY):
             self.applyViewMode(view_modes.BOUNDARY)      # DP-8690
-        painted = manager.showLayersGrown(coverage.rows)
+        painted = manager.showLayersGrown(
+            coverage.rows, *((key,) if heights else ()))
         self._showLayersGrownLegend()
+        if heights:
+            self.statusBar().showMessage(self.tr(
+                'First cell height on {0}, the middle one of each; patches '
+                'without layers are grey.'
+            ).format(count_text(painted, 'patch', 'patches')), 12000)
+            return True
         self.statusBar().showMessage(self.tr(
             'Layers grown on {0}; patches that asked for none are grey.'
         ).format(count_text(painted, 'patch', 'patches')), 12000)
@@ -4693,22 +4780,60 @@ class MainWindow(QMainWindow):
         return True
 
     def _showVolumeLegend(self, mapped):
+        display = getattr(self, '_displayControl', None)
+        self._hideVolumeLegend()
+        if display is None:
+            return
+        self._volumeLegend = MainWindow._colourLegend(
+            self, mapped, 'volumeColourLegend')
+        MainWindow._dropGmshViews(self)
+        display.addLegend(VOLUME_LEGEND_KEY, self._volumeLegend)
+
+    #: DP-9577. The legend of a coloured section, and what it was made of.
+    _sectionLegend = None
+
+    def _showSectionLegend(self):
+        """DP-9577. The colours of a section can be read in the view: it has
+        their legend for as long as it cuts and is coloured. Where the
+        Quality legend is of the same values, that is the one."""
+        display = getattr(self, '_displayControl', None)
+        reader = getattr(display, 'cutTool', None)
+        tool = reader() if callable(reader) else None
+        mapping = getattr(tool, 'sectionColourMapping', None)
+        mapped = mapping() if callable(mapping) else {}
+        shown = (mapped.get('kind') in ('scalar', 'categorical')
+                 and tool.isSectionActive())
+        if shown:
+            info = display.meshQualityInfo()
+            shown = not (info.isHighlighting() and mapped.get('array')
+                         == info.activeIndex().value)
+        asked = repr((mapped.get('label'), mapped.get('range'),
+                      mapped.get('categories'),
+                      display_unit.current())) if shown else None
+        if asked == self._sectionLegend:
+            return
+        if self._sectionLegend is not None:
+            display.removeLegend(SECTION_LEGEND_KEY)
+        self._sectionLegend = asked
+        if shown:
+            display.addLegend(SECTION_LEGEND_KEY, MainWindow._colourLegend(
+                self, mapped, 'sectionColourLegend'))
+
+    def _colourLegend(self, mapped, name):
+        """The scalar bar of a colour mapping, titled with what it shows."""
         from vtkmodules.vtkRenderingAnnotation import vtkScalarBarActor
 
         from foammesh.rendering.section_colour_map import lookupTable
 
         from foammesh.core.section import section_colour
 
-        display = getattr(self, '_displayControl', None)
-        self._hideVolumeLegend()
-        if display is None:
-            return
+        title = section_colour.legendTitle(mapped)
         # DP-7718. A cell size is read in the project's unit, which is named.
         mapped = section_colour.shown(mapped)
         bar = vtkScalarBarActor()
-        bar.SetObjectName('volumeColourLegend')
+        bar.SetObjectName(name)
         bar.SetLookupTable(lookupTable(mapped))
-        bar.SetTitle(str(mapped.get('label', '')))
+        bar.SetTitle(title)
         if mapped.get('kind') == 'categorical':
             bar.SetNumberOfLabels(0)
         else:
@@ -4722,9 +4847,7 @@ class MainWindow(QMainWindow):
         if app.themeManager is not None and app.themeManager.tokens is not None:
             from foammesh.view.theming.vtk_theme import apply_scalar_bar_theme
             apply_scalar_bar_theme(bar, app.themeManager.tokens)
-        self._volumeLegend = bar
-        MainWindow._dropGmshViews(self)
-        display.addLegend(VOLUME_LEGEND_KEY, bar)
+        return bar
 
     def _hideVolumeLegend(self):
         if getattr(self, '_volumeLegend', None) is None:
@@ -4760,15 +4883,18 @@ class MainWindow(QMainWindow):
         bar = vtkScalarBarActor()
         bar.SetObjectName('layersGrownLegend')
         bar.SetLookupTable(readout['table'])
-        bar.SetTitle(layers_grown.legend_title())
-        bar.SetNumberOfLabels(int(readout['range'][1]) + 1
-                              if readout['range'][1] <= 8 else 5)
+        key = readout.get('key', layers_grown.LAYERS_GROWN)
+        bar.SetTitle(layers_grown.legend_title(key))
+        bar.SetNumberOfLabels(
+            int(readout['range'][1]) + 1 if readout['range'][1] <= 8
+            and key == layers_grown.LAYERS_GROWN else 5)
         bar.SetLabelFormat('%.3g')
         bar.UnconstrainedFontSizeOn()
         bar.SetTitleRatio(0.5)
         bar.SetBarRatio(0.25)
         bar.DrawNanAnnotationOn()
-        bar.SetNanAnnotation('asked for none')
+        bar.SetNanAnnotation('no layers' if key == layers_grown.FIRST_HEIGHT
+                             else 'asked for none')
         bar.SetWidth(0.2)
         bar.SetHeight(0.45)
         if app.themeManager is not None and app.themeManager.tokens is not None:
@@ -4919,10 +5045,16 @@ class MainWindow(QMainWindow):
             # Not painted yet as far as applyViewMode is concerned: it must
             # not take the colouring straight back off.
             painted, self._fidelityPainted = self._fidelityPainted, False
+            line = getattr(self, 'statusBar', None)
+            said = line().currentMessage() if callable(line) else ''
             try:
                 self.applyViewMode(view_modes.BOUNDARY)
             finally:
                 self._fidelityPainted = painted
+            if said:
+                # DP-9613. Not "Boundary mesh: showing 5 boundary patches."
+                # in place of what was measured.
+                line().showMessage(said, 12000)
         if info is not None and info.isHighlighting():
             self._qualityByMode = False
             info.clearHighlight()
@@ -4935,20 +5067,91 @@ class MainWindow(QMainWindow):
         show = getattr(tool, 'showViewMode', None)
         if show is None:
             return
+        grey = getattr(tool, 'setViewModesWithoutMesh', None)
+        if grey is not None and hasattr(self, 'viewScene'):     # DP-9566
+            scene = self.viewScene()
+            grey('' if scene.mesh_parts() else self.tr(
+                view_modes.plan(view_modes.BOUNDARY, scene).unavailable))
         if getattr(self, '_fidelityPainted', False):
             show(getattr(tool, 'DEVIATION_MODE', 'deviation'))
+            MainWindow._aimSurfaceOpacity(self, 'deviation')
         else:
             named = getattr(tool, 'currentViewMode', str)
             before = named()
             mode, entered = MainWindow._viewOnScreen(self)
             show(mode, entered=entered)
-            # DP-9083. A mesh drawn without a view being chosen shows its
-            # boundary too: the Surface opacity tool sets what is on screen.
-            from foammesh.rendering import actor_info
-            actor_info.setSurfaceTarget(
-                'mesh' if mode == view_modes.BOUNDARY else 'model')
+            # DP-9083. A mesh drawn without a view being chosen too.
+            MainWindow._aimSurfaceOpacity(self, mode)
             if named() != before:
                 MainWindow._refreshWorstValues(self)    # the caption too
+        lines = getattr(self, '_featureLines', None)
+        if lines is not None:
+            lines.follow()                                      # DP-9574
+
+    def _aimSurfaceOpacity(self, mode: str) -> None:
+        """DP-9568. The Surface opacity tool sets what *mode* shows, never a
+        surface that is not on the screen."""
+        from foammesh.rendering import actor_info
+
+        changed = (actor_info.setSurfaceTarget('model')
+                   if mode in ('', view_modes.GEOMETRY)
+                   else actor_info.setSurfaceTarget('mesh', mode))
+        if changed:
+            view = getattr(getattr(self, '_ui', None), 'renderingView', None)
+            if view is not None:
+                view.refresh()
+
+    # -- DP-9083: a mesh drawn without a view being chosen ----------------- #
+
+    #: A mesh was drawn, and what its view hides is not hidden yet.
+    _meshJustDrawn = False
+    #: A section shows the volume in the view nobody chose.
+    _volumeForSection = False
+
+    def _viewNotChosen(self):
+        """The plan of the Boundary mesh view a mesh comes up in, or None:
+        a view was chosen, a section shows the cells, or the mesh is the base
+        grid or has no patches. The bodies are not named in it: the mesh takes
+        their place by itself."""
+        if getattr(self, '_viewMode', '') or not hasattr(self, 'viewScene'):
+            return None
+        scene = self.viewScene()
+        if scene.base_grid or not scene.patches:
+            return None
+        cut = getattr(getattr(self, '_displayControl', None), 'cutTool', None)
+        if callable(cut) and cut().isSectionActive():
+            return None
+        plan = view_modes.plan(view_modes.BOUNDARY,
+                               replace(scene, geometry=(), built=False))
+        return plan if plan.is_available() else None
+
+    def _showViewNotChosen(self) -> None:
+        """Hide the cells behind the patches, as the view does when it is
+        chosen. They have the same faces: the model stayed opaque behind faded
+        patches, and a hidden patch left a grey face."""
+        plan = MainWindow._viewNotChosen(self)
+        control = getattr(self, '_displayControl', None)
+        if plan is None or not hasattr(control, 'drawBoundaryOnly'):
+            return
+        control.drawBoundaryOnly(plan.visible, plan.hidden)
+
+    def _sectionInViewNotChosen(self, active: bool) -> None:
+        """A section in the view nobody chose is of the cells: they come back
+        for it, and go again with it."""
+        if active == self._volumeForSection:
+            return
+        self._volumeForSection = active
+        if getattr(self, '_viewMode', ''):
+            return
+        if not active:
+            MainWindow._showViewNotChosen(self)
+            return
+        scene = self.viewScene()
+        kept = getattr(self._meshManager, '_keptHidden', ()) or ()
+        cells = [key for key in (*scene.volume, *scene.zones)
+                 if key not in kept]
+        if scene.patches and cells:
+            self._displayControl.setVisibilities(dict.fromkeys(cells, True))
 
     def _viewOnScreen(self) -> tuple[str, bool]:
         """DP-8745. The view the picture shows, and whether it was entered.
@@ -5628,6 +5831,7 @@ class MainWindow(QMainWindow):
             self._featureActors = []
             self._featureJob = None
             self._featureKey = None
+            MainWindow._closeFeatureLines(self)
             self._renderingTool.setInspectionActive('features', False)
             self.statusBar().showMessage(self.tr('Feature lines hidden.'), 4000)
             return
@@ -5651,9 +5855,20 @@ class MainWindow(QMainWindow):
 
         tokens = (app.themeManager.tokens
                   if app.themeManager is not None else None)
-        self._featureActors = feature_overlay.build_actors(sections, tokens)
-        for actor in self._featureActors:
-            self._displayControl.addOverlay(actor)
+        actors = feature_overlay.build_actors(sections, tokens)
+        parts = MainWindow._boundaryFeatureParts(self)
+        if parts:
+            data = [part[2] for part in parts]
+            MainWindow._addFeatureLines(self, [
+                (patch_lines.actor_like(actor, piece), key, info)
+                for actor in actors
+                for piece, (key, info, _data) in zip(patch_lines.split_lines(
+                    actor.GetMapper().GetInput(), data), parts)
+                if piece is not None])
+        else:
+            self._featureActors = actors
+            for actor in actors:
+                self._displayControl.addOverlay(actor)
         self._featureKey = MainWindow._boundaryFeatureKey(self)
         self._renderingTool.setInspectionActive(
             'features', bool(self._featureActors))
@@ -5664,8 +5879,46 @@ class MainWindow(QMainWindow):
                 f'{count} {verdict}' for verdict, count
                 in sorted(counts.items()))), 12000)
 
+    def _addFeatureLines(self, rows) -> None:
+        """DP-9574, DP-9575. Lines that are shown and move with the patch
+        each lies on; *rows* are ``(actor, key, patch)``."""
+        self._featureLines = patch_lines.PatchLines(
+            rows, lambda key, info: MainWindow._featureLinesShown(
+                self, key, info))
+        self._featureActors = self._featureLines.actors()
+        for actor in self._featureActors:
+            self._displayControl.addOverlay(actor)
+
+    def _closeFeatureLines(self) -> None:
+        lines, self._featureLines = getattr(self, '_featureLines', None), None
+        if lines is not None:
+            lines.close()
+
+    def _featureLinesShown(self, key, info) -> bool:
+        """Whether the feature lines of a patch are drawn: with the patch, and
+        in a view that shows something else in its place unless a person hid
+        the patch."""
+        visible = getattr(info, 'isVisible', None)
+        if not callable(visible) or visible():
+            return True
+        if key in (getattr(self._meshManager, '_keptHidden', ()) or ()) \
+                or key not in MainWindow._modeHiddenParts(self):
+            return False
+        items = getattr(self._displayControl, '_items', {})
+        scene = self.viewScene()
+        shown = (scene.parts()
+                 if getattr(self, '_viewMode', '') == view_modes.GEOMETRY
+                 else (*scene.volume, *scene.zones))
+        return any(name in items and items[name].isActorVisible()
+                   for name in shown if name not in scene.zones
+                   or not scene.volume)
+
     def _boundaryFeatureDataSets(self) -> list:
         """Plan 45 P11. The boundary patches' datasets on screen, or ``[]``."""
+        return [part[2] for part in MainWindow._boundaryFeatureParts(self)]
+
+    def _boundaryFeatureParts(self) -> list:
+        """``(name, patch, its dataset)`` of the patches with faces."""
         mesh = getattr(self, '_meshManager', None)
         patchIds = getattr(mesh, 'patchIds', None)
         actorInfo = getattr(mesh, 'actorInfo', None)
@@ -5679,7 +5932,7 @@ class MainWindow(QMainWindow):
                 info = actorInfo(key)
                 data = info.dataSet() if info is not None else None
                 if data is not None and data.GetNumberOfCells() > 0:
-                    found.append(data)
+                    found.append((key, info, data))
             return found
         except Exception:                                     # noqa: BLE001
             logger.debug('no readable boundary datasets', exc_info=True)
@@ -5692,6 +5945,7 @@ class MainWindow(QMainWindow):
 
     def _dropFeatureActors(self):
         """Take the feature lines down: unload, or a different mesh."""
+        MainWindow._closeFeatureLines(self)
         control = getattr(self, '_displayControl', None)
         for actor in getattr(self, '_featureActors', None) or ():
             if control is not None:
@@ -5747,25 +6001,31 @@ class MainWindow(QMainWindow):
                     what='Finding the feature edges')))
                 return
         MainWindow._showBoundaryFeatures(
-            self, boundary_feature_edges.extract_edges(data, angle), key,
-            angle)
+            self, *MainWindow._featureEdges(data, angle), key, angle)
+
+    @staticmethod
+    def _featureEdges(data, angle):
+        """The edges of the boundary, and those of each patch of it."""
+        edges = boundary_feature_edges.extract_edges(data, angle)
+        return edges, ([] if edges is None
+                       else patch_lines.split_edges(edges, data))
 
     async def _drawBoundaryFeaturesLater(self, job, key, data, angle):
         try:
-            edges = await asyncio.to_thread(
-                boundary_feature_edges.extract_edges, data, angle)
+            edges, pieces = await asyncio.to_thread(
+                MainWindow._featureEdges, data, angle)
         except Exception:                                     # noqa: BLE001
             logger.exception('could not extract the boundary feature edges')
-            edges = None
+            edges, pieces = None, []
         if getattr(self, '_featureJob', None) is not job:
             return
         self._featureJob = None
         if MainWindow._boundaryFeatureKey(self) != key:
             self._renderingTool.setInspectionActive('features', False)
             return
-        MainWindow._showBoundaryFeatures(self, edges, key, angle)
+        MainWindow._showBoundaryFeatures(self, edges, pieces, key, angle)
 
-    def _showBoundaryFeatures(self, edges, key, angle):
+    def _showBoundaryFeatures(self, edges, pieces, key, angle):
         tokens = (app.themeManager.tokens
                   if app.themeManager is not None else None)
         actor = boundary_feature_edges.build_actor(edges, tokens)
@@ -5775,9 +6035,12 @@ class MainWindow(QMainWindow):
                 'The boundary has no edge sharper than {0:g} degrees.'
             ).format(angle), 9000)
             return
-        self._featureActors = [actor]
         self._featureKey = key
-        self._displayControl.addOverlay(actor)
+        MainWindow._addFeatureLines(self, [
+            (patch_lines.actor_like(actor, piece), name, info)
+            for piece, (name, info, _data) in zip(
+                pieces, MainWindow._boundaryFeatureParts(self))
+            if piece is not None])
         self._renderingTool.setInspectionActive('features', True)
         self.statusBar().showMessage(self.tr(
             'Boundary feature edges at {0:g} degrees: {1}.').format(
@@ -5895,8 +6158,19 @@ class MainWindow(QMainWindow):
         """
         tool = self._renderingTool
         info = self._displayControl.meshQualityInfo()
+        found = MainWindow._inspectionOnView(self)
         info.clearHighlight()
-        self._displayControl.cutTool().clearSection()
+        cut = self._displayControl.cutTool()
+        cut.clearSection()
+        # DP-9570. Nor do the frozen cells of a section stay, nor its stages.
+        cut.unfreezeCells()
+        cut.clearStageCompare()
+        # DP-9576. Nor the feature edges and the elements.
+        MainWindow._dropFeatureActors(self)
+        elements = getattr(self._displayControl, 'elementDisplay', None)
+        elements = elements() if callable(elements) else None
+        if elements is not None and elements.isShown():
+            elements.setShownByTick(False)
         # DP-9068. The deviation's legend and panel go with its colouring.
         cancel = getattr(self, '_cancelLiveDeviation', None)
         if callable(cancel):
@@ -5924,7 +6198,29 @@ class MainWindow(QMainWindow):
         MainWindow._syncViewModeBox(self)
         tool.updateHistoryButtons()
         self.statusBar().showMessage(
-            self.tr('Inspection overlays cleared.'), 4000)
+            self.tr('Inspection overlays cleared.') if found else
+            self.tr('No inspection overlay was on the view.'), 4000)
+
+    def _inspectionOnView(self) -> bool:
+        """Whether *Reset inspection* has something to take off (DP-9576)."""
+        control, tool = self._displayControl, self._renderingTool
+        cut, elements = control.cutTool(), getattr(
+            control, 'elementDisplay', None)
+        elements = elements() if callable(elements) else None
+        views = getattr(self, '_qualityViews', None)
+        return bool(
+            any(tool.isInspectionActive(name)
+                for name in tool.INSPECTION_BUTTONS)
+            or control.meshQualityInfo().isHighlighting()
+            or cut.isSectionActive() or cut.frozenSelection() is not None
+            or getattr(cut, '_compare', None) is not None
+            or elements is not None and elements.isShown()
+            or getattr(self, '_featureJob', None)
+            or getattr(self, '_fidelityPainted', False)
+            or getattr(self, '_liveDeviationPending', False)
+            or getattr(self, '_volumeLegend', None) is not None
+            or getattr(self, '_layersGrownLegend', None) is not None
+            or views is not None and views.hasMarks())
 
     def nativeMeasurementRefusal(self, report) -> str:
         """Plan 41 GN23. ``''`` when a stored measurement is of the native
@@ -6714,6 +7010,9 @@ class MainWindow(QMainWindow):
         client = getattr(app, 'facadeClient', None)
         if isinstance(getattr(client, 'retry_prompt', None), RetryPrompt):
             client.retry_prompt = None
+        if isinstance(getattr(client, 'takeover_prompt', None),
+                      TakeoverPrompt):
+            client.takeover_prompt = None
         # A finished export window nobody dismissed stayed on screen after
         # this window had closed (the guided walks, 2026-10-11).
         closeProgressWindowsOf(self)
@@ -7506,6 +7805,13 @@ class MainWindow(QMainWindow):
     def _runStateChanged(self):
         self._scheduleMenuRefresh()
         self._stepManager.refreshStepLock()
+        if (getattr(app, 'project', None) is not None
+                and not MainWindow._runHeld()
+                and app.workflowResolution.workflow
+                is not WorkflowMode.AUTHORED):
+            # DP-9475. The run has recorded its mesh by now. One stopped
+            # before that was read as an external mesh, and stayed one.
+            spawn(self._followWorkflowMode(), what='Reading the case again')
 
     #: DP-7519. How long a close waits for the run it cancelled, in turns of
     #: 0.05 s. The case stays open when the run takes longer.
@@ -8018,6 +8324,9 @@ class MainWindow(QMainWindow):
         press in that time is refused in words."""
         if command.operation in PUTS_BACK:
             later(self, 300, self._putBackShown)
+        if command.operation in ('history.undo', 'history.redo'):
+            # DP-9557. Also when a connected program asked for it.
+            self._stepsMovedByHistory()
 
     def _putBackEnded(self, command, _result=None, _error=None) -> None:
         if command.operation in PUTS_BACK:
@@ -8295,6 +8604,7 @@ class MainWindow(QMainWindow):
             lambda _on: tab.set_show_beyond(info.isShowingBeyondLimit()))
         info.scaleChanged.connect(self._recolourSectionForInspector)
         tab.metricChanged.connect(self._inspectorMetricChanged)
+        tab.patchChanged.connect(self._inspectorPatchChanged)
         tab.limitChanged.connect(self._inspectorLimitEdited)
         tab.limitSourceRequested.connect(self._inspectorLimitSource)
         tab.showBeyondToggled.connect(self._inspectorShowBeyond)
@@ -8337,6 +8647,14 @@ class MainWindow(QMainWindow):
         self._meshQualityTab.set_beyond_count(
             info.beyondCount(), info.limitFor(info.activeIndex()))
 
+    def _inspectorPatchChanged(self, name: str) -> None:
+        """The count beyond the limit and the worst cells listed follow."""
+        info = self._displayControl.meshQualityInfo()
+        tab = self._meshQualityTab
+        info.setPatch(name)
+        if tab.lists_worst():
+            info.requestRanking(tab, tab.rank_metric(), tab.rank_count())
+
     def _inspectorLimitHeld(self, metric: str, value) -> None:
         info = self._displayControl.meshQualityInfo()
         if metric == info.activeIndex().value:
@@ -8378,6 +8696,18 @@ class MainWindow(QMainWindow):
         key = cut.sectionColour()
         if str(key).startswith('quality.'):
             cut.setSectionColour(key)
+
+    def _showSizedPlace(self, asked: dict) -> None:
+        """Take the camera to what a size control is set on."""
+        went = False
+        try:
+            went = self._displayControl.meshQualityInfo().flyToSized(asked)
+        except Exception as error:  # noqa: BLE001 - as for an element
+            logger.warning('could not go to the size control: %s', error)
+        name = str(asked.get('control') or '')
+        self.statusBar().showMessage(
+            (self.tr('The frame in the view shows where {0} is set.') if went else self.tr(
+                'The viewport could not be moved to {0}.')).format(name), 8000)
 
     def _focusQualityElement(self, element: dict) -> None:
         """Answer a click on an offending element in the Quality tab.
@@ -9054,6 +9384,8 @@ class MainWindow(QMainWindow):
         if session is not None:
             name = session.version
             name = self._withProject(name, session.path)
+            if session.read_only:
+                name = self.tr('{0} (read-only)').format(name)
         self.setWindowTitle(f'{meshAppProperties.fullName} — {name}{dirty}')
         path = str(session.path if session is not None else app.project.path)
         self.setToolTip(path)
@@ -9139,10 +9471,18 @@ class MainWindow(QMainWindow):
                 MainWindow._sayStepTaken(
                     self, result, self.tr('Redid {0}.').format(name) if name
                     else self.tr('Redid the last step.'))
+                MainWindow._standOnStep(self, result)
             self._updateMenuStates()
 
         MainWindow._stepsMovedByHistory(self)
         submit(app.facadeClient, 'history.redo', {}, then=redone)
+
+    def _standOnStep(self, result) -> None:
+        """DP-9025. Going forward opens the step that was brought back: the
+        Undo had led to 1. Geometry, and the window stayed there."""
+        task_id = result.payload.get('task_id')
+        if task_id:
+            MainWindow.openLikelyStep(self, task_id)
 
     def _sayStepTaken(self, result, text) -> None:
         """DP-7830. An Undo or a Redo that replaced a loaded mesh says where
@@ -9701,10 +10041,26 @@ class MainWindow(QMainWindow):
             if not accepted or not name.strip():
                 return
             subset_destination = Path(parent) / name.strip()
+        angles = {}
+        if operation is RepairOperation.COMBINE_PATCH_FACES:
+            from foammesh.core.mesh.repair import (
+                CONCAVE_ANGLE, FEATURE_ANGLE)
+            for key, usual, label in (
+                    ('feature_angle', FEATURE_ANGLE, self.tr(
+                        'Join neighbouring faces that meet at less than '
+                        '(degrees)')),
+                    ('concave_angle', CONCAVE_ANGLE, self.tr(
+                        'Keep faces apart where the joined face would bend '
+                        'inward by more than (degrees)'))):
+                angles[key], accepted = await dialogs.getDoubleAsync(
+                    self, self.tr('Combine flat patch faces'), label, usual,
+                    0.0, 180.0, 1)
+                if not accepted:
+                    return
 
         try:
             preview = service.preview(
-                app.project.path, RepairRequest(operation, cell_set))
+                app.project.path, RepairRequest(operation, cell_set, **angles))
         except (OSError, ValueError) as error:
             await AsyncMessageBox().warning(
                 self, self.tr('Mesh repair unavailable'), str(error))
@@ -9740,6 +10096,7 @@ class MainWindow(QMainWindow):
                 'repair': operation.value, 'cell_set': cell_set,
                 'subset_destination': (str(subset_destination)
                                        if subset_destination else None),
+                **angles,
                 **stage_timeout_parameters(),                  # DP-8878
             })
         except (FacadeError, OSError, ValueError, RuntimeError, CaseConflictError) as error:
@@ -9996,12 +10353,23 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.Ok)
             if goOn != QMessageBox.StandardButton.Ok:
                 return
-        labels = [f"{geometry.value('name')} [{g_id}]" for g_id, geometry in surfaces.items()]
+        # DP-9465. A repair is of a whole geometry of the case, the one the
+        # mesher reads; its surfaces one by one are open where they meet.
+        stored = await asyncio.to_thread(MainWindow._storedGeometries)
+        choices, seen = [], set()
+        for g_id, geometry in surfaces.items():
+            entry = stored.get(str(geometry.value('geometryId') or ''))
+            if entry is None:
+                choices.append((geometry.value('name'), g_id, None))
+            elif entry['geometry_id'] not in seen:
+                seen.add(entry['geometry_id'])
+                choices.append((entry.get('name'), g_id, entry))
+        labels = [f'{name} [{g_id}]' for name, g_id, _entry in choices]
         selected, accepted = await dialogs.getItemAsync(
             self, self.tr('Geometry repair'), self.tr('Surface'), labels, 0, False)
         if not accepted:
             return
-        g_id = list(surfaces)[labels.index(selected)]
+        name, g_id, entry = choices[labels.index(selected)]
         # Plan 26 WP7.1. This menu offered three operations; the catalogue it
         # now uses has eight, ordered by risk band so a user can tell what is
         # safe to apply blindly from what moves geometry.
@@ -10028,10 +10396,13 @@ class MainWindow(QMainWindow):
                 return
             hole_size = display_unit.from_display(hole_size)
         try:
+            if entry is None:
+                surface = self._geometryManager.polyData(g_id)
+            else:
+                from foammesh.core.geometry.store import surface_of
+                surface = await asyncio.to_thread(surface_of, entry)
             result = await asyncio.to_thread(
-                apply_action,
-                self._geometryManager.polyData(g_id), operation,
-                hole_size=hole_size)
+                apply_action, surface, operation, hole_size=hole_size)
         except (OSError, ValueError) as error:
             text, details = messages.reasonOf(error, self.tr('The geometry could not be repaired.'))
             await AsyncMessageBox().warning(self, self.tr('Geometry repair error'), text, detailedText=details)
@@ -10063,7 +10434,7 @@ class MainWindow(QMainWindow):
         if choice == QMessageBox.StandardButton.No or locked:
             path, _ = await dialogs.getSaveFileNameAsync(
                 self, self.tr('Save repaired geometry copy'),
-                str(app.project.path / f"{surfaces[g_id].value('name')}-repaired.stl"),
+                str(app.project.path / f'{name}-repaired.stl'),
                 self.tr('STL surface (*.stl);;OBJ surface (*.obj)'))
             if path:
                 try:
@@ -10071,12 +10442,16 @@ class MainWindow(QMainWindow):
                     # by, so an STL saved here can still be keyed on.
                     await asyncio.to_thread(
                         partial(write_surface, result.polydata, path,
-                                solid_name=surfaces[g_id].value('name')))
+                                solid_name=name))
                     self.statusBar().showMessage(
                         self.tr('Saved repaired geometry copy to {0}.').format(path), 8000)
                 except (OSError, ValueError) as error:
                     await AsyncMessageBox().warning(
                         self, self.tr('Save repaired geometry error'), str(error))
+            return
+        if entry is not None:
+            await MainWindow._replaceStoredGeometry(
+                self, entry, operation, hole_size)
             return
         data = app.facadeClient.checkout()
         data.updateGeometryPolyData(surfaces[g_id].value('path'), result.polydata)
@@ -10092,6 +10467,40 @@ class MainWindow(QMainWindow):
             return
         self._geometryManager.update(g_id, result.polydata)
         self._geometryManager.applyToDisplay()
+        self.statusBar().showMessage(self.tr('Working surface replaced with repaired geometry.'), 6000)
+        self._updateMenuStates()
+
+    @staticmethod
+    def _storedGeometries() -> dict:
+        """The geometries of the open case by id, as the mesher reads them."""
+        from foammesh.core.geometry import GeometryArtifactStore
+        return {str(entry['geometry_id']): entry for entry in
+                GeometryArtifactStore(app.project.path).entries()}
+
+    async def _replaceStoredGeometry(self, entry, operation, hole_size):
+        """DP-9465. Write the repair as the next revision of *entry*, as the
+        Preparation page does. Only the picture was replaced before, and the
+        mesher read the broken surface."""
+        params = ({'max_hole_size': hole_size}
+                  if operation == 'tess.fill_holes' else {})
+        plan = {'geometry_id': entry['geometry_id'], 'route': 'tessellated',
+                'base_revision': int(entry['revision']),
+                'actions': [{'action': operation, 'params': params,
+                             'enabled': True}]}
+        try:
+            await app.facadeClient.run('geometry.repair.apply', {'plan': plan})
+        except (FacadeError, OSError, RuntimeError, ValueError) as error:
+            text = str((getattr(error, 'details', None) or {}).get('error')
+                       or error)
+            if 'repair_no_effect' in text:
+                self.statusBar().showMessage(self.tr(
+                    'This repair changes nothing in the surface.'), 6000)
+                return
+            await AsyncMessageBox().warning(
+                self, self.tr('Geometry repair error'),
+                self.tr('Not saved: {0}').format(display_unit.in_text(text)))
+            return
+        self.showStoredGeometry()
         self.statusBar().showMessage(self.tr('Working surface replaced with repaired geometry.'), 6000)
         self._updateMenuStates()
 
@@ -10119,18 +10528,17 @@ class MainWindow(QMainWindow):
             self, self.tr('Select {0}').format(fmt.label), app.settings.getRecentLocation(), fmt.file_filter())
         if not source:
             return
-        confirmation = await messages.questionAsync(
-            self, self.tr('Convert and replace mesh'),
-            self.tr('Convert this file into the current case? The current mesh will be retained as a recovery copy.'),
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel)
-        if confirmation != QMessageBox.StandardButton.Ok:
+        question = MeshUnitDialog(
+            await asyncio.to_thread(mesh_file_size, fmt, source), self)
+        if await asyncExec(question) != question.DialogCode.Accepted:
             return
         try:
             app.project.assertUnchanged()
             MainWindow._selectConsole(self)
             completed = await app.facadeClient.run(
-                'mesh.import.converter', {'format': fmt.value, 'source': source})
+                'mesh.import.converter', {
+                    'format': fmt.value, 'source': source,
+                    'unit': question.unit()})
         except (FacadeError, OSError, RuntimeError, ValueError, CaseConflictError) as error:
             text, details = messages.reasonOf(error, self.tr('The mesh could not be converted.'))
             await AsyncMessageBox().warning(self, self.tr('Mesh conversion error'), text, detailedText=details)
@@ -10168,6 +10576,11 @@ class MainWindow(QMainWindow):
             lines.append(self.tr('Patches ({0}): {1}').format(len(info.patches), names))
             if info.cells is not None:
                 lines.append(self.tr('Cells: {0:,}').format(info.cells))
+            if getattr(info, 'bounds', None) is not None:
+                lines.append(self.tr(
+                    'Size: {0} (the file was read in {1})').format(
+                        size_text(info.bounds.span),
+                        completed.payload.get('unit') or 'm'))
         warnings = (*completed.warnings, *extract_converter_warnings(
             completed.payload.get('job', {}).get('output', '')))
         if warnings:
@@ -10722,7 +11135,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(saved, 8000 if answer.get(
                 'handoff_set_aside') else 4000)
         if not answer['mesh_packed']:
-            MainWindow._startMeshPack(self)
+            MainWindow._startMeshPack(self, asked=ask)
         return True
 
     #: DP-7457, DP-7459. A save that asks what to do instead.
@@ -10861,8 +11274,35 @@ class MainWindow(QMainWindow):
             text = self.tr('{0}\n\nDiscard goes back to {1} as it was saved '
                            'at {2}.')
         text = text.format(question, session.path.name, when)
-        return text + (self.tr(' What changed since then is lost: {0}.').format(
-            ', '.join(names[one] for one in lost)) if lost else '')
+        if lost:
+            text += self.tr(' What changed since then is lost: {0}.').format(
+                ', '.join(names[one] for one in lost))
+        return text + MainWindow._stepsSince(self, session.saved_at)
+
+    #: How many steps the question at Close names.
+    _STEPS_NAMED = 5
+
+    def _stepsSince(self, when: float) -> str:
+        """The last steps of the history taken after the time *when*, for the
+        question at Close; nothing when there are none. What is typed on the
+        pages and not stored yet comes after them (DP-9618)."""
+        try:
+            steps = list(app.facadeClient.steps_after(when))
+        except (AttributeError, FacadeError, RuntimeError):
+            steps = []
+        try:
+            steps += typed_file.lines(typed_drafts.capture(self))
+        except (AttributeError, RuntimeError):
+            logger.debug('the typed values were not named', exc_info=True)
+        if not steps:
+            return ''
+        named = [f'\u2022 {step}' for step in reversed(
+            steps[-MainWindow._STEPS_NAMED:])]
+        if len(steps) > len(named):
+            named.append(self.tr('\u2026 and {0} more').format(
+                len(steps) - len(named)))
+        return self.tr('\n\nDone since then, the latest first:\n{0}').format(
+            '\n'.join(named))
 
     def _isOpenAt(self, destination) -> bool:
         """Whether the open case is the file *destination* (or its working
@@ -11201,16 +11641,22 @@ class MainWindow(QMainWindow):
         if session is not None:
             session.mesh_changed()
 
-    def _startMeshPack(self):
+    def _startMeshPack(self, *, asked=False):
+        """*asked*: for a Save of the person at the window, who is told in a
+        box when it fails (DP-9541)."""
         session = MainWindow._fileSession(self)
         if session is None:
             return
         session.pack_mesh_in_background()
-        MainWindow._watchMeshPack(self)
+        MainWindow._watchMeshPack(self, asked=asked)
 
-    def _watchMeshPack(self, *_command):
+    def _watchMeshPack(self, *_command, asked=False):
         """Say on the status line that the mesh is being packed into the
         file, and then what the file holds."""
+        # The end of a command looks again: the Save is still waited for.
+        asked = asked or bool(self.__dict__.get('_packWatch')
+                              and self.__dict__.get('_packAsked'))
+        self._packAsked = asked
         session = MainWindow._fileSession(self)
         if session is None or (not session.packing
                                and not session.pack_waiting):
@@ -11231,6 +11677,8 @@ class MainWindow(QMainWindow):
             if callable(refresh):
                 refresh()                        # the unsaved mark (DP-7253)
             outcome = session.pack_outcome()
+            if outcome == 'failed':
+                MainWindow._sayPackFailed(self, session, asked)
             say = (self.statusBar().showMessage if outcome == 'failed'
                    else partial(say_routine, self.statusBar()))
             say({
@@ -11254,6 +11702,16 @@ class MainWindow(QMainWindow):
         timer.timeout.connect(check)
         timer.start()
         self._packWatch = timer
+
+    def _sayPackFailed(self, session, asked) -> None:
+        """DP-9541. The status line cuts the reason off, and is gone after
+        some seconds."""
+        MainWindow._sayInConsole(self, self.tr(
+            'The mesh could not be packed into {0}: {1}').format(
+                session.path.name, session.pack_error))
+        if asked:
+            spawn(MainWindow._sayNotWritten(self, session.pack_error),
+                  what='Saying why the mesh was not saved')
 
     def _stopPackWatch(self):
         timer = self.__dict__.pop('_packWatch', None)
@@ -12103,7 +12561,7 @@ class MainWindow(QMainWindow):
     async def _sayingWhatItWaitsFor(self, work):
         """DP-8681. Await *work*, a part of a save, and say on the status
         line when it waits for something else that runs in the case."""
-        waiting = asyncio.ensure_future(work)
+        waiting, said = asyncio.ensure_future(work), ''
         try:
             await asyncio.wait({waiting}, timeout=0.5)
             if not waiting.done():
@@ -12113,16 +12571,20 @@ class MainWindow(QMainWindow):
                         ValueError):
                     held = None
                 if held == 'geometry.readiness':
-                    self.statusBar().showMessage(self.tr(
+                    said = self.tr(
                         'The save waits for the check of the geometry to '
-                        'end.'))
+                        'end.')
                 elif held and held not in (             # its own two steps
                         'case.save', 'configuration.commit_working_copy'):
-                    self.statusBar().showMessage(self.tr(
-                        'The save waits for what runs in the case to end.'))
+                    said = self.tr(
+                        'The save waits for what runs in the case to end.')
+                if said:
+                    self.statusBar().showMessage(said)
             return await waiting
         finally:
             waiting.cancel()                        # no effect once it ended
+            if said and self.statusBar().currentMessage() == said:
+                self.statusBar().clearMessage()                 # DP-9617
 
     async def _writeCase(self, *, ask=True) -> bool:
         """DP-7258. ``case.save`` for every save the window makes.
@@ -13247,8 +13709,8 @@ class MainWindow(QMainWindow):
     async def saveStateAs(self, path, *, open_copy=None):
         """File > Save as, as the menu runs it; says what became of it.
 
-        Plan 48 PA5. Written as the menu writes it: FoamMesh state only (the
-        native geometry and mesh files are not copied). With ``open_copy``
+        Plan 48 PA5. Written as the menu writes it: the settings and the
+        geometry (the mesh is not copied). With ``open_copy``
         left out the person is shown the progress and asked whether to open
         the copy. With ``open_copy`` True or False the question is answered
         and no dialog is raised (the local API): a copy that cannot be
@@ -13856,6 +14318,13 @@ class MainWindow(QMainWindow):
                 self._stepManager._recordRunResources
             self._projectEventUnsubscribes.append(functools.partial(
                 _give_back, session, 'record_run_resources', cores))
+            # DP-9559. A shape is drawn for a program as Preview draws it.
+            from foammesh.view.geometry.shape_preview import ShapePreview
+            session.draw_shape = drawing = ShapePreview(
+                self._ui.renderingView)
+            self._projectEventUnsubscribes.append(
+                lambda s=session, d=drawing: (
+                    d(None), _give_back(s, 'draw_shape', d)))
             # DP-8377. And what they hold follows a renamed surface.
             session.surfaces_renamed = follow = \
                 self._stepManager.followNewNames
@@ -14206,7 +14675,7 @@ class MainWindow(QMainWindow):
         CP-09 item 6 finishes the sentence. "12,004 / 39,921 shown" is honest
         about the fraction and silent about what follows from it: while a
         section is cut, every statistic on screen -- the quality range, the
-        worst-cell colouring, the ruler -- is a statistic about the section.
+        worst-cell colouring, a measured distance -- is a statistic about the section.
         The readout is labelled, so a slice-only number is never read as a
         whole-mesh one.
         """

@@ -467,6 +467,97 @@ def set_background(gmsh, tags, *, combiner: str = 'min',
     return chosen
 
 
+#: Gmsh's "no size here".
+NOWHERE = 1e22
+#: The part of the way from its own size to the size outside in which a row
+#: still speaks for the place: a surface is sampled at points, so a size on
+#: it is met near them and not exactly on every node.
+OWN_SHARE = 0.1
+
+
+def largest_that_speaks(gmsh, sources, target=0.0) -> tuple:
+    """DP-9484. ``(field, fields made)``: the largest size of those that
+    speak for a place, and the smallest where none does.
+
+    Gmsh's own Max takes 1e22 from a volume size outside its volume, and the
+    size a surface row ramps to away from its surface, so a row switched off
+    every other one wherever it had nothing to say.
+
+    *sources* are ``(field, own size, size outside)``. A row speaks where it
+    gives its own size, or nearly (:data:`OWN_SHARE`); with no size outside,
+    wherever it gives any; with no own size known, where it is under
+    *target*. ``Threshold``, ``Min`` and ``Max`` hand the entity on to the
+    fields they read, which ``MathEval`` does not.
+    """
+    field = gmsh.model.mesh.field
+    made = []
+
+    def gate(source, limit, below, above):
+        tag = field.add('Threshold')
+        for name, value in (('InField', source), ('SizeMin', below),
+                            ('SizeMax', above), ('DistMin', limit),
+                            ('DistMax', limit * (1.0 + 1e-6))):
+            field.setNumber(tag, name, float(value))
+        made.append(tag)
+        return tag
+
+    def together(kind, tags):
+        tag = field.add(kind)
+        field.setNumbers(tag, 'FieldsList', [float(item) for item in tags])
+        made.append(tag)
+        return tag
+
+    speaking = []
+    for tag, own, outside in sources:
+        below, above = NOWHERE, 0.0
+        if own is None:
+            limit = target * (1.0 - 1e-6) if target else NOWHERE / 10.0
+        elif outside is None or outside == own:
+            limit = NOWHERE / 10.0
+        else:
+            limit = own + OWN_SHARE * (outside - own)
+            if outside < own:
+                below, above = above, below
+        speaking.append(together('Min', [tag, gate(tag, limit, below,
+                                                   above)]))
+    largest = together('Max', speaking)
+    silent = gate(largest, NOWHERE * 1e-40, NOWHERE, 0.0)
+    ramps = together('Min', [*(tag for tag, *_sizes in sources), silent])
+    return together('Max', [largest, ramps]), made
+
+
+def sizes_as_fields(gmsh, curves, points, largest) -> list:
+    """DP-9481. Fields for the sizes set on curves and at points.
+
+    Gmsh reads those only while ``Mesh.MeshSizeFromPoints`` is on, which the
+    automatic size field holds off. *curves* is ``{curve: size}`` and
+    *points* ``{point: size}``; from its size each grows to *largest* over
+    that same distance. Returns ``(field, size, size outside, distance
+    field)`` for each size.
+    """
+    field = gmsh.model.mesh.field
+    made = []
+    for option, sizes in (('CurvesList', curves), ('PointsList', points)):
+        by_size: dict = {}
+        for tag, size in sizes.items():
+            by_size.setdefault(float(size), []).append(int(tag))
+        for size, tags in sorted(by_size.items()):
+            distance = field.add('Distance')
+            field.setNumbers(distance, option, [float(tag) for tag in tags])
+            if option == 'CurvesList':
+                longest = max(math.dist(box[:3], box[3:]) for box in (
+                    gmsh.model.getBoundingBox(1, tag) for tag in tags))
+                field.setNumber(distance, 'Sampling', float(
+                    min(max(20, math.ceil(3.0 * longest / size)), 10000)))
+            ramp = field.add('Threshold')
+            for name, value in (('InField', distance), ('SizeMin', size),
+                                ('SizeMax', largest), ('DistMin', 0.0),
+                                ('DistMax', largest)):
+                field.setNumber(ramp, name, float(value))
+            made.append((ramp, size, float(largest), distance))
+    return made
+
+
 def outer_domain(gmsh, growth, automatic=None) -> dict:
     """DP-7715. The fields that let cells grow to an outer domain.
 

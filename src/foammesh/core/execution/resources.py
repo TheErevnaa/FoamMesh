@@ -594,9 +594,20 @@ class CpuCount:
         return asdict(self)
 
 
+#: DP-9420. MEASURED: a snappyHexMesh mesh of 105,000 cells took 114 s on 2
+#: ranks, 136 s on 15 and 133 s on 16; one of 1,000,000 took 34 s on 16 ranks
+#: and 139 s on one. Splitting and joining a small mesh costs more than it saves.
+SNAPPY_CELLS_A_RANK = 50_000
+SNAPPY_FEWEST_RANKS = 2
+
+
 def auto_cpu_count(engine: str, *, cells: int | None = None,
-                   host: MeshingHost | None = None) -> CpuCount:
+                   host: MeshingHost | None = None,
+                   expected: int | None = None) -> CpuCount:
     """Auto: the host's cores less one, and no more ranks than RAM holds.
+
+    *expected* is about how many cells the finished snappy mesh will have,
+    where that is known: a small one takes fewer ranks (DP-9420).
 
     Ranks are separate processes, so each pays
     ``support.resource_budget.MESHER_FIXED_BYTES`` on top of its share of
@@ -627,6 +638,10 @@ def auto_cpu_count(engine: str, *, cells: int | None = None,
                         if spare > 0 else 1)
         if memory_limit < count:
             count, limited_by = memory_limit, 'memory'
+    if engine == 'snappy' and expected:
+        enough = max(SNAPPY_FEWEST_RANKS, int(expected) // SNAPPY_CELLS_A_RANK)
+        if enough < count:
+            count, limited_by = enough, 'cells'
     reason = (f'Auto: {host.cores} {host.core_kind} cores less '
               f'{AUTO_HEADROOM_CORES} = {by_cores}')
     if most and most < by_cores:
@@ -634,6 +649,8 @@ def auto_cpu_count(engine: str, *, cells: int | None = None,
     if limited_by == 'memory':
         reason += (f'; free memory holds {memory_limit} {unit}'
                    + (f' for {int(cells):,} cells' if cells else ''))
+    elif limited_by == 'cells':
+        reason += f'; {count} {unit} are enough for a mesh of this size'
     return CpuCount(count, unit, 'auto', True, host.cores, host.core_kind,
                     AUTO_HEADROOM_CORES, memory_limit, available,
                     int(cells) if cells else None, limited_by, host.source,
@@ -642,7 +659,8 @@ def auto_cpu_count(engine: str, *, cells: int | None = None,
 
 def meshing_cpu_count(policy, *, engine: str, requested: int = 0,
                       cells: int | None = None, recorded: int = 0,
-                      host: MeshingHost | None = None) -> CpuCount:
+                      host: MeshingHost | None = None,
+                      expected: int | None = None) -> CpuCount:
     """The count a run of *engine* will use, before the allocator clamps it.
 
     One answer for the launcher, the plan preview and the page (DP-1231):
@@ -669,7 +687,7 @@ def meshing_cpu_count(policy, *, engine: str, requested: int = 0,
         return CpuCount(int(recorded), unit, 'recorded', True,
                         reason=f'Auto: {recorded} {unit}, as the first stage '
                                'of this mesh ran')
-    return auto_cpu_count(engine, cells=cells, host=host)
+    return auto_cpu_count(engine, cells=cells, host=host, expected=expected)
 
 
 def recorded_auto_count(case_path, stage: str) -> int:

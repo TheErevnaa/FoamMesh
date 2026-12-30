@@ -284,9 +284,12 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
             break
         output = candidate
         checkpoint('smoothing_attempt')
+    output, moved_back = _on_the_surface(
+        polydata, output, sizing.voxel_size)
     stages.append({'stage': 'deviation_bounded_smoothing', 'status': 'done',
                    'metrics': {'strength': smoothing_strength,
-                               'attempts': smoothing_attempts}})
+                               'attempts': smoothing_attempts,
+                               'points_moved_back': moved_back}})
     checkpoint('deviation_bounded_smoothing')
     if decimation > 0:
         reducer = vtkQuadricDecimation()
@@ -319,8 +322,9 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
     stages.append({'stage': 'deviation_measurement', 'status': 'done',
                    'metrics': deviation})
     diagnostics = with_finding(assess(output), leak, output).to_dict()
-    grown = (None if leak or left_open
-             else _volume_change(polydata, output))
+    volume = _volumes(polydata, output)
+    grown = (None if leak or left_open or volume is None
+             else _volume_change(volume))
     stages.append({'stage': 'rediagnosis', 'status': 'done',
                    'metrics': {'readiness': diagnostics['readiness']}})
     report = {
@@ -335,6 +339,8 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
         'diagnostics_after': diagnostics, 'stages': stages,
         'patch_transfer': repaint,
         'open_opening': left_open, 'leak': leak, 'volume_change': grown,
+        'volume': volume and {'before': volume['before'],
+                              'after': volume['after']},
         'warnings': [
             *([_open_sentence(left_open)] if left_open
               else [sentence(leak)] if leak else []),
@@ -393,9 +399,9 @@ VOLUME_CHANGE_SAID = .15
 THIN = .2
 
 
-def _volume_change(source, wrapped) -> float | None:
-    """How much of the volume of a closed *source* *wrapped* adds (negative:
-    takes away), or ``None`` where *source* holds none."""
+def _volumes(source, wrapped) -> dict | None:
+    """The volume of a closed *source* before and after the wrap, with the
+    area before it, or ``None`` where *source* holds no volume."""
     from vtkmodules.vtkFiltersCore import vtkMassProperties
 
     if not is_watertight(source):
@@ -405,14 +411,91 @@ def _volume_change(source, wrapped) -> float | None:
         mass = vtkMassProperties()
         mass.SetInputData(surface)
         mass.Update()
-        measured.append((mass.GetVolume(), mass.GetSurfaceArea()))
+        measured.append((float(mass.GetVolume()), float(mass.GetSurfaceArea())))
     (before, area), (after, _) = measured
-    # Thin: the mean thickness is small beside the size of a cube of the
-    # same volume. A compact body grows by the offset of the grid too, and
-    # keeps its shape.
-    if before <= 0 or area <= 0 or 2 * before / area > THIN * before ** (1 / 3):
+    if before <= 0 or area <= 0:
         return None
-    return (after - before) / before
+    return {'before': before, 'after': after, 'area': area}
+
+
+def _volume_change(volume: dict) -> float | None:
+    """How much of its volume a thin body gains (negative: loses), or
+    ``None`` for a compact one."""
+    before = volume['before']
+    # Thin: the mean thickness is small beside the size of a cube of the
+    # same volume.
+    if 2 * before / volume['area'] > THIN * before ** (1 / 3):
+        return None
+    return (volume['after'] - before) / before
+
+
+#: DP-9580. How much of its distance a point keeps where it comes back to an
+#: edge or a corner: several points come back to one place there, and points
+#: that coincide would leave triangles without an area.
+_KEPT_AT_AN_EDGE = .1
+
+
+def _on_the_surface(source, skin, voxel: float):
+    """``(*skin* with its points on *source*, how many moved)``.
+
+    DP-9580. The skin is taken round the grid cells that the surface goes
+    through, so it lies about three quarters of a cell outside: a cube of
+    100 mm at resolution 64 grew by 9.8 % in volume. Each point goes to the
+    nearest place of the surface it is the skin of. Skin with no surface
+    within two cells closes a gap and stays, with a gradual change between.
+
+    A sheet with skin on both sides keeps its thickness: the two sides would
+    fall together.
+    """
+    import numpy as np
+    from vtkmodules.util.numpy_support import numpy_to_vtk, vtk_to_numpy
+    from vtkmodules.vtkCommonCore import mutable, vtkPoints
+    from vtkmodules.vtkCommonDataModel import (
+        vtkGenericCell, vtkPolyData, vtkStaticCellLocator)
+
+    from .facets import facets_only
+
+    surface = facets_only(source)
+    count = skin.GetNumberOfPoints()
+    if not count or not surface.GetNumberOfCells():
+        return skin, 0
+    locator = vtkStaticCellLocator()
+    locator.SetDataSet(surface)
+    locator.BuildLocator()
+    points = vtk_to_numpy(skin.GetPoints().GetData()).astype(float)
+    nearest, facet = np.empty((count, 3)), np.empty(count, np.int64)
+    place, cell = [0.0, 0.0, 0.0], vtkGenericCell()
+    cell_id, sub_id, squared = mutable(0), mutable(0), mutable(0.0)
+    for index, point in enumerate(points):
+        locator.FindClosestPoint(point, place, cell, cell_id, sub_id, squared)
+        nearest[index], facet[index] = place, int(cell_id)
+    used, of_point = np.unique(facet, return_inverse=True)
+    normals = np.array([_cell_normal(surface.GetCell(int(each))) or (0, 0, 0)
+                        for each in used])
+    away = points - nearest
+    distance = np.linalg.norm(away, axis=1)
+    height = np.einsum('ij,ij->i', away, normals[of_point]) / np.maximum(
+        distance, 1e-300)
+    near = distance <= 2 * voxel
+    sides = [np.bincount(of_point[near & side], minlength=len(used)) > 0
+             for side in (height > .5, height < -.5)]
+    sheet = (sides[0] & sides[1])[of_point]
+    kept = np.where(np.abs(height) > .99, 0.0, _KEPT_AT_AN_EDGE)
+    kept = np.maximum(kept, np.clip(distance / voxel - 2, 0, 1))
+    kept[sheet | (distance == 0)] = 1.0
+    moves = kept < 1
+    if not moves.any():
+        return skin, 0
+    # Only what moves is written: the rest stays as it is to the last digit.
+    points[moves] = (nearest + away * kept[:, None])[moves]
+    placed = vtkPoints()
+    placed.SetDataType(skin.GetPoints().GetDataType())
+    placed.SetData(numpy_to_vtk(points.astype(
+        vtk_to_numpy(skin.GetPoints().GetData()).dtype), deep=True))
+    output = vtkPolyData()
+    output.SetPoints(placed)
+    output.SetPolys(skin.GetPolys())
+    return output, int(moves.sum())
 
 
 def _volume_sentence(change: float) -> str:

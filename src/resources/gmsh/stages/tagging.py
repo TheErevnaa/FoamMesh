@@ -7,6 +7,23 @@ from .common import LayerPlanRefusal
 from .threads import refuse_bent_compound
 
 
+def curve_place(gmsh, tag) -> dict:
+    """The midpoint and the length of a curve, as far as Gmsh says them.
+
+    The run records them, and the entity table a person picks in shows them
+    (DP-9114), so the two can be compared.
+    """
+    place = {}
+    try:
+        low, high = gmsh.model.getParametrizationBounds(1, tag)
+        mid = gmsh.model.getValue(1, tag, [0.5 * (low[0] + high[0])])
+        place['midpoint'] = [round(float(value), 9) for value in mid]
+        place['length'] = round(float(gmsh.model.occ.getMass(1, tag)), 9)
+    except Exception:                                        # noqa: BLE001
+        pass
+    return place
+
+
 class TaggingStage:
     def record_boundary_surfaces(self):
         """Remember which surfaces bound the volume, while that is still true.
@@ -306,14 +323,6 @@ class TaggingStage:
         for tag in curves:
             item = {'tag': int(tag),
                     'patch': names.get(int(tag), f'edge_{tag}')}
-            try:
-                low, high = self.gmsh.model.getParametrizationBounds(1, tag)
-                mid = self.gmsh.model.getValue(
-                    1, tag, [0.5 * (low[0] + high[0])])
-                item['midpoint'] = [round(float(value), 9) for value in mid]
-                item['length'] = round(float(self.gmsh.model.occ.getMass(
-                    1, tag)), 9)
-            except Exception:
-                pass
+            item.update(curve_place(self.gmsh, tag))
             described.append(item)
         return described

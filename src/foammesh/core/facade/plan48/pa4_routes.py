@@ -215,21 +215,28 @@ OPERATIONS = (
 
 # -- shared ---------------------------------------------------------------- #
 
-def replacement_set(mapping) -> dict:
+def replacement_set(mapping, page=None) -> dict:
     """What "replace the set options by *mapping*" stores.
 
-    Each value is parsed as a typed value is, and an option whose value is
-    Gmsh's own default is left out, exactly as the Options panel's
-    ``replace_with`` does; a route and the button agree.
+    Each value is parsed as a typed value is, and an option the run gives
+    Gmsh's own default anyway is left out, exactly as the Options panel's
+    ``replace_with`` does; a route and the button agree. DP-9478: one that a
+    saved default or a page (*page*: ``{option: value}``) sets otherwise
+    keeps its row.
     """
+    from foammesh.core.gmsh import next_run_options
     from foammesh.core.gmsh import option_catalogue as catalogue
 
+    page = dict(page or {})
+    startup = catalogue.live_startup_defaults()
     wanted = {}
     for name, value in dict(mapping or {}).items():
         option = catalogue.get(name)
         parsed = catalogue.parse_value(name, value)
         parsed = list(parsed) if isinstance(parsed, tuple) else parsed
-        if not catalogue.same_value(option, parsed, option.default):
+        if not (catalogue.same_value(option, parsed, option.default)
+                and next_run_options.needs_no_row(
+                    option, parsed, startup, page)):
             wanted[name] = parsed
     return wanted
 
@@ -306,10 +313,14 @@ def _opt_write(session, command) -> OperationResult:
 def _defaults_save(session, command) -> OperationResult:
     from foammesh.core.gmsh import option_catalogue as catalogue
 
-    mapping = _given_or_stored(session, command.parameters)
+    given = command.parameters.get('options')
     # DP-8918. Every project starts with these: one that Gmsh does not have,
     # or cannot take, stopped the meshing of all of them.
     try:
+        # DP-9478. As the button: the project's options over the defaults
+        # saved before; options given here are the whole set.
+        mapping = (dict(given) if given is not None
+                   else catalogue.defaults_with(_stored_options(session)))
         catalogue.resolve_overrides(mapping)
         path = catalogue.save_defaults(mapping)
     except (catalogue.OptionRefusal, OSError) as error:
@@ -325,7 +336,8 @@ def _defaults_read(session, command) -> OperationResult:
         catalogue.resolve_overrides(mapping)
     except catalogue.OptionRefusal as error:
         raise ValidationFailedError(str(error)) from error
-    wanted = replacement_set(mapping)
+    from foammesh.core.gmsh import next_run_options
+    wanted = replacement_set(mapping, next_run_options.read(session)[0])
     path = catalogue.defaults_path()
     return _result(session, command, {
         'options': wanted, 'saved_defaults': str(path),

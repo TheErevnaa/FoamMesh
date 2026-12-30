@@ -286,6 +286,9 @@ class CaseSession:
         #: DP-7515. Set by a window: ``await store(operation, what)`` stores
         #: what its pages hold and answers '' or why it could not.
         self.store_typed_values = None
+        #: DP-9559. Draws a shape in the viewport without storing it, or with
+        #: None takes that drawing away; the window sets it.
+        self.draw_shape = None
         #: DP-8561. Set by a window: ``await record()`` writes the mode and
         #: cores of its header into the case, for the run about to start.
         self.record_run_resources = None
@@ -379,9 +382,10 @@ class CaseSession:
     @classmethod
     def open(cls, path: str | Path, *, create: bool = False,
              read_only_on_lock: bool = True, route=None,
-             taken_ids=()) -> 'CaseSession':
+             taken_ids=(), read_only: str | None = None) -> 'CaseSession':
         """Open the case at *path*. *taken_ids* are the case ids other open
-        cases have: a copy of one of them is given an id of its own."""
+        cases have: a copy of one of them is given an id of its own.
+        *read_only* is why nothing of the case may be written (DP-9500)."""
         case_path = Path(path).resolve()
         from foammesh.db.configurations import Configurations, FILE_NAME
         # DP-7757. The case the window opens: settings in ``foammesh`` beside
@@ -390,7 +394,8 @@ class CaseSession:
         # opened where it is. Settings that cannot be read are refused below.
         from foammesh.core.case import sidecar
         try:
-            sidecar.complete(case_path)
+            if read_only is None:
+                sidecar.complete(case_path)
         except Exception as error:  # noqa: BLE001
             import logging
             logging.getLogger(__name__).info(
@@ -421,7 +426,10 @@ class CaseSession:
         from foammesh.core.project.history_files import load_history
         load_history(storage_path, session.state)
         session._owns_state = True
-        session._probe_volume(read_only_on_lock)
+        if read_only is None:
+            session._probe_volume(read_only_on_lock)
+        else:
+            session.read_only, session.read_only_reason = True, read_only
         if not session.read_only:
             session._acquire_writer(read_only_on_lock)
         if not session.read_only and config_path.exists():

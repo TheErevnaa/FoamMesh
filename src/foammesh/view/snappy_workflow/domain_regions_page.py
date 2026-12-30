@@ -35,7 +35,7 @@ from foammesh.core.mesh.presentation import count_text
 from foammesh.core.quantities import names_text, names_tip
 from foammesh.db.configurations_schema import Step
 from foammesh.rendering.domain_box_actor import domainBoxActor
-from foammesh.rendering.farfield_actor import farfieldActor, farfieldLabelActor
+from foammesh.rendering.farfield_actor import farfieldActor, farfieldLabelActors
 from foammesh.rendering.region_labels import regionLabelActors
 from foammesh.view.facade_client import query, query_async
 from foammesh.view.region.seed_feedback import (
@@ -2841,7 +2841,7 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
         if farfield is None:
             return
         self._farfieldActors = (farfieldActor(farfield.primitive),
-                                farfieldLabelActor(farfield.primitive))
+                                *farfieldLabelActors(farfield.primitive))
         for actor in self._farfieldActors:
             display.addOverlay(actor)
 

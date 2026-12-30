@@ -108,9 +108,11 @@ def farfieldActor(primitive, colour: str | None = None):
     edges.ManifoldEdgesOff()
     edges.FeatureEdgesOn()
     edges.SetFeatureAngle(EDGE_ANGLE)
+    edges.ColoringOff()      # DP-9507: "Edge Types" drew it bright green
     edges.Update()
     edgeMapper = vtkPolyDataMapper()
     edgeMapper.SetInputData(edges.GetOutput())
+    edgeMapper.ScalarVisibilityOff()
     outline = vtkActor()
     outline.SetMapper(edgeMapper)
     prop = outline.GetProperty()
@@ -134,27 +136,86 @@ def farfieldLabelActor(primitive, engine: str = 'snappy'):
     Drawn in the overlay pass, like the region labels (DP-925), so the skin
     it names does not hide it.
     """
+    return labelActor(label_text(
+        primitive['shape'], engine,
+        [row['name'] for row in (primitive.get('sides') or {}).values()]),
+        label_anchor(primitive),
+        _token('tooltip.foreground', _FALLBACK_TEXT), 'farfieldLabel')
+
+
+def farfieldLabelActors(primitive, engine: str = 'snappy',
+                        applied: bool = True) -> list:
+    """Every label of the outer domain: one for each side that is set on its
+    own, in the colour of its type, or the one of :func:`farfieldLabelActor`.
+    Without *applied* it is said that the mesh would not have this box yet."""
+    rows = primitive.get('sides') or {}
+    if rows:
+        from foammesh.rendering.side_highlight import side_quad
+
+        labels = []
+        for side, row in rows.items():
+            quad = side_quad(primitive, side)
+            labels.append(labelActor(
+                side_label(row['name'], row['type']),
+                [sum(corner[at] for corner in quad) / 4.0 for at in range(3)],
+                side_colour(row['type']), f'farfieldLabel:{side}'))
+    else:
+        labels = [farfieldLabelActor(primitive, engine)]
+    if not applied:
+        from foammesh.core.mesh.snappy_farfield import primitive_bounds
+
+        labels.append(labelActor(
+            NOT_APPLIED, primitive_bounds(primitive)[1::2],
+            _token('status.warning', _FALLBACK_COLOUR), 'farfieldNotApplied'))
+    return labels
+
+
+#: On the box as it is typed, before OK.
+NOT_APPLIED = 'Not applied yet'
+
+#: The theme colour of the name of a side, by its type.
+_SIDE_COLOURS = {
+    'inlet': ('status.info', '#6da0ff'),
+    'outlet': ('status.success', '#3fb950'),
+    'wall': ('status.poor', '#f59042'),
+    'symmetry': ('explode.accent', '#9b6ce0'),
+}
+
+
+def side_colour(kind: str) -> str:
+    return _token(*_SIDE_COLOURS.get(
+        str(kind), ('tooltip.foreground', _FALLBACK_TEXT)))
+
+
+def side_label(name: str, kind: str) -> str:
+    """``ground, wall``: the type too, where the name does not say it."""
+    from foammesh.core.naming import humanise_option
+
+    if kind in ('far_field', 'patch') or str(name).lower() == kind:
+        return str(name)
+    return f'{name}, {humanise_option(kind).lower()}'
+
+
+def labelActor(text: str, at, colour: str, name: str):
+    """A framed text at the world point *at*, in front of everything."""
     from vtkmodules.vtkRenderingCore import vtkTextActor
 
     from foammesh.view.theming.vtk_theme import rgb
 
     actor = vtkTextActor()
-    actor.SetInput(label_text(
-        primitive['shape'], engine,
-        [row['name'] for row in (primitive.get('sides') or {}).values()]))
+    actor.SetInput(text)
     anchor = actor.GetPositionCoordinate()
     anchor.SetCoordinateSystemToWorld()
-    anchor.SetValue(*label_anchor(primitive))
-    actor.SetObjectName('farfieldLabel')
+    anchor.SetValue(*(float(value) for value in at))
+    actor.SetObjectName(name)
     prop = actor.GetTextProperty()
-    text = rgb(_token('tooltip.foreground', _FALLBACK_TEXT))
     prop.SetFontSize(FONT_SIZE)
-    prop.SetColor(*text)
+    prop.SetColor(*rgb(colour))
     prop.SetBackgroundColor(*rgb(
         _token('tooltip.background', _FALLBACK_BACKGROUND)))
     prop.SetBackgroundOpacity(0.75)
     prop.SetFrame(True)
-    prop.SetFrameColor(*text)
+    prop.SetFrameColor(*rgb(colour))
     prop.SetJustificationToCentered()
     prop.SetVerticalJustificationToBottom()
     actor.PickableOff()

@@ -57,6 +57,9 @@ class GmshEntityPanel(QWidget):
     pickRefused = Signal(str)
     #: DP-8699. The model was read and is drawn: it can be painted now.
     modelDrawn = Signal()
+    #: DP-9114. The model was taken down; it could not be read, and why.
+    modelForgotten = Signal()
+    modelRefused = Signal(str)
 
     def __init__(self, controller_provider, view_provider=None, parent=None,
                  store_provider=None, geometry_provider=None, watch=None,
@@ -403,6 +406,15 @@ class GmshEntityPanel(QWidget):
         view, self._view = self._view, None
         if view is not None:
             view.dispose()
+        self.modelForgotten.emit()
+
+    def readAgain(self) -> bool:
+        """DP-9114. Read the model again for a page that lists part of it;
+        not (False) where the import would be prepared first for that."""
+        if self._picker is not None or self._importWaits():
+            return False
+        self.showModel()
+        return True
 
     def pickBodies(self, wanted: bool) -> None:
         """DP-8364. A build step picks the bodies, every other pick what the
@@ -625,6 +637,7 @@ class GmshEntityPanel(QWidget):
             self._endRequest()
             self._endReason = ''
             self.pickRefused.emit(reason)
+        self.modelRefused.emit(reason)
 
     def pickedOn(self, row: dict) -> dict | None:
         """DP-7976. The mark of *row*, picked in the model shown here: a row
@@ -648,6 +661,7 @@ class GmshEntityPanel(QWidget):
                 self._origins = {}
                 self._coherenceRemoved = {}
                 self.setGroups([])                           # DP-8794
+                self.modelForgotten.emit()
         return controller
 
     def pressShow(self) -> None:
@@ -1540,6 +1554,10 @@ class GmshEntityPanel(QWidget):
                             'xyz': (None if record.xyz is None
                                     else [float(v) for v in record.xyz]),
                             'up': [int(t) for t in record.up]})
+                if record.midpoint is not None:
+                    row['midpoint'] = [float(v) for v in record.midpoint]
+                if record.length is not None:
+                    row['length'] = float(record.length)
             rows.append(row)
         return rows
 

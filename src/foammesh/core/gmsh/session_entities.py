@@ -102,6 +102,9 @@ class EntityRecord:
     centre: tuple = (0.0, 0.0, 0.0)
     xyz: tuple | None = None
     up: tuple = ()
+    #: DP-9114. Of a boundary curve of a section: where and how long it is.
+    midpoint: tuple | None = None
+    length: float | None = None
 
     @property
     def key(self) -> Entity:
@@ -134,7 +137,10 @@ class EntityMap:
             physical=tuple(r.get('physical') or ()),
             centre=tuple(r.get('centre') or (0.0, 0.0, 0.0)),
             xyz=tuple(r['xyz']) if r.get('xyz') is not None else None,
-            up=tuple(r.get('up') or ())) for r in rows]
+            up=tuple(r.get('up') or ()),
+            midpoint=(tuple(r['midpoint'])
+                      if r.get('midpoint') is not None else None),
+            length=r.get('length')) for r in rows]
         return cls(cell_dim, cell_tag, records, cell_centres)
 
     @classmethod

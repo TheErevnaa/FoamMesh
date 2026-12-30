@@ -1028,7 +1028,7 @@
                          </size>
                         </property>
                         <property name="toolTip">
-                         <string>Show or hide the interactive measurement ruler</string>
+                         <string>Click two points on the model for their distance</string>
                         </property>
                         <property name="icon">
                          <iconset resource="../../../resource.qrc">
@@ -1440,7 +1440,7 @@
     <string>Save se&amp;ttings to new case…</string>
    </property>
    <property name="toolTip">
-    <string>Create a new case holding these FoamMesh settings only; geometry and mesh files are not copied</string>
+    <string>Create a new case with these settings and this geometry; the mesh is not copied</string>
    </property>
   </action>
   <action name="actionSaveProjectAs">
@@ -1613,10 +1613,10 @@
     <bool>true</bool>
    </property>
    <property name="text">
-    <string>&amp;Measurement ruler</string>
+    <string>&amp;Measure a distance</string>
    </property>
    <property name="toolTip">
-    <string>Show or hide the interactive measurement ruler</string>
+    <string>Click two points on the model for their distance</string>
    </property>
   </action>
   <action name="actionViewParallelProjection">

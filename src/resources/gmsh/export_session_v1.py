@@ -9,6 +9,8 @@ a model of the resident session (MED does, by the name stored in the file).
 import os
 import time
 
+import import_v1
+import mesh_extent_v1
 import mesh_unit_v1
 
 _FAMILY = {
@@ -254,7 +256,8 @@ def expected(gmsh, save_all):
     unique = int(len(np.unique(np.concatenate(nodes)))) if nodes else 0
     return {'nodes': unique, 'volume': volume, 'cells': sum(volume.values()),
             'surface_elements': surface, 'surface_triangles': triangles,
-            'dimension': top,
+            'dimension': top, 
+            'measured': mesh_extent_v1.measured(gmsh, blocks),
             # DP-7811. Cells of the mesh that are in no physical group, which
             # Gmsh leaves out of the file.
             'ungrouped': left_out.get(meshed, 0)}
@@ -340,7 +343,7 @@ def first_order_copy(gmsh, name=None):
         for dim, group, label, tags in groups:
             gmsh.model.addPhysicalGroup(dim, tags, group, label)
         for dim, tag, master, affine in periodic:
-            gmsh.model.mesh.setPeriodic(dim, [tag], [master], affine)
+            import_v1.declare_pair(gmsh, dim, tag, master, affine)
     except Exception:
         drop_copy(gmsh, original, copy)
         raise
@@ -632,6 +635,8 @@ def export(gmsh, path, options=None, kind='mesh', outputs=None,
         else:
             mesh_unit_v1.write_named(gmsh, path)
         factor = gmsh.option.getNumber('Mesh.ScalingFactor')
+        if want:
+            want['scale'] = factor
         if kind != 'geometry':
             mesh_unit_v1.scale_surface_file(path, factor)       # DP-7402
         exact = full_coordinates(gmsh, path) if kind != 'geometry' else None

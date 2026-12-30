@@ -86,14 +86,15 @@ def _read_ascii_stl(text, welder, surfaces, triangles, sources, path):
         words = line.split()
         if not words:
             continue
-        if words[0] == 'solid':
+        keyword = words[0].lower()                              # DP-9503
+        if keyword == 'solid':
             tag = len(surfaces) + 1
             surfaces.append(tag)
             triangles[tag] = []
             sources[tag] = str(path)
-        elif words[0] == 'vertex' and tag is not None:
+        elif keyword == 'vertex' and tag is not None:
             corners.append(welder(words[1:4]))
-        elif words[0] == 'endfacet' and tag is not None:
+        elif keyword == 'endfacet' and tag is not None:
             if len(corners) == 3:
                 triangles[tag].append(tuple(corners))
             corners = []

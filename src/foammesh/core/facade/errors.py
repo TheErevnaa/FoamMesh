@@ -126,6 +126,19 @@ def unavailable_utility_text(utility: str, reason: str = '', *,
     return f'{subject} is not available: {why}.'
 
 
+def unavailable_utilities_text(missing) -> str:
+    """DP-9523. The sentence for the utilities of *missing* (each with its
+    ``name`` and ``reason``). A reason they all share, such as a WSL
+    distribution that is not there, is said once."""
+    reasons = {' '.join(str(item.reason or '').split()).rstrip('.')
+               for item in missing}
+    reason = next(iter(reasons)) if len(reasons) == 1 else ''
+    if reason and not any(str(item.name) in reason for item in missing):
+        return f'OpenFOAM 13 is not available: {reason}.'
+    return 'OpenFOAM 13 pipeline runtime is incomplete. ' + ' '.join(
+        unavailable_utility_text(item.name, item.reason) for item in missing)
+
+
 class PreconditionFailedError(FacadeError):
     """An operation precondition (mesh present, path valid, etc.) is unmet."""
     code = 'precondition_failed'

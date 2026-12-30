@@ -88,6 +88,8 @@ def signed_volume(triangles):
 
 
 def stl_text(name, triangles):
+    from .exact_points import digits
+    vertex = '  vertex ' + ' '.join([digits(triangles)] * 3)    # DP-9467
     out = [f'solid {name}']
     for a, b, c in triangles:
         n = ((b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]),
@@ -97,7 +99,7 @@ def stl_text(name, triangles):
         out.append('facet normal %.9g %.9g %.9g' % tuple(x / m for x in n))
         out.append(' outer loop')
         for p in (a, b, c):
-            out.append('  vertex %.9g %.9g %.9g' % tuple(p))
+            out.append(vertex % tuple(p))
         out.append(' endloop')
         out.append('endfacet')
     out.append(f'endsolid {name}')

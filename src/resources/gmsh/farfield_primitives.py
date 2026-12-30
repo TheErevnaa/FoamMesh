@@ -71,10 +71,10 @@ def _finite(value, name):
     try:
         number = float(value)
     except (TypeError, ValueError) as error:
-        raise FarfieldError(f'the farfield {name} is not a number: '
+        raise FarfieldError(f'the outer domain {name} is not a number: '
                             f'{value!r}') from error
     if not math.isfinite(number):
-        raise FarfieldError(f'the farfield {name} is not finite: {value!r}')
+        raise FarfieldError(f'the outer domain {name} is not finite: {value!r}')
     return number
 
 
@@ -84,10 +84,10 @@ def _vector(value, name):
     try:
         items = list(value)
     except TypeError as error:
-        raise FarfieldError(f'the farfield {name} is not a vector: '
+        raise FarfieldError(f'the outer domain {name} is not a vector: '
                             f'{value!r}') from error
     if len(items) != 3:
-        raise FarfieldError(f'the farfield {name} needs three components, '
+        raise FarfieldError(f'the outer domain {name} needs three components, '
                             f'not {len(items)}')
     return tuple(_finite(item, name) for item in items)
 
@@ -95,7 +95,7 @@ def _vector(value, name):
 def _positive(value, name):
     number = _finite(value, name)
     if number <= 0:
-        raise FarfieldError(f'the farfield {name} must be greater than '
+        raise FarfieldError(f'the outer domain {name} must be greater than '
                             f'zero, not {number:g}')
     return number
 
@@ -104,8 +104,8 @@ def unit(vector):
     """``vector`` scaled to length one; a zero vector is refused."""
     length = math.sqrt(sum(component * component for component in vector))
     if length <= 1e-12:
-        raise FarfieldError('the farfield cylinder axis has zero length, so '
-                            'it points nowhere; give it a direction')
+        raise FarfieldError('the outer domain axis has zero length, so it '
+                            'points nowhere; give it a direction')
     return tuple(component / length for component in vector)
 
 
@@ -174,11 +174,11 @@ def normalise(values):
     values = dict(values or {})
     shape = str(values.get('shape') or BOX).strip().lower()
     if shape not in SHAPES:
-        raise FarfieldError(f'the farfield shape {shape!r} is not one of '
+        raise FarfieldError(f'the outer domain shape {shape!r} is not one of '
                             f'{", ".join(SHAPES)}')
     mode = str(values.get('centreMode') or CENTRE_AUTO).strip().lower()
     if mode not in CENTRE_MODES:
-        raise FarfieldError(f'the farfield centre mode {mode!r} is not one of '
+        raise FarfieldError(f'the outer domain centre mode {mode!r} is not one of '
                             f'{", ".join(CENTRE_MODES)}')
     spec = {'shape': shape, 'centreMode': mode,
             'centre': _vector(values.get('centre', (0.0, 0.0, 0.0)), 'centre')}
@@ -349,15 +349,20 @@ def check_containment(primitive, bounds):
     if primitive['shape'] == BOX:
         return
     margin = CLEARANCE_FRACTION * diagonal_of(bounds)
-    if primitive['clearance'] >= margin:
+    # DP-9508. The sizes asked for below are rounded to six figures, and
+    # typing one is enough.
+    rounding = min(1e-5 * max(primitive['radius'],
+                              primitive.get('length', 0.0)), margin / 2)
+    if primitive['clearance'] >= margin - rounding:
         return
     needed = required(primitive, bounds)
     shape = primitive['shape']
     if shape == SPHERE:
         raise FarfieldError(
-            f'the farfield sphere of radius {primitive["radius"]:.6g} m does '
-            'not contain the geometry with clearance: it needs a radius of at '
-            f'least {needed["radius"]:.6g} m about this centre')
+            'the outer domain, a sphere of radius '
+            f'{primitive["radius"]:.6g} m, does not contain the geometry with '
+            'clearance: it needs a radius of at least '
+            f'{needed["radius"]:.6g} m about this centre')
     short = []
     if primitive['radius'] < needed['radius']:
         short.append(f'a radius of at least {needed["radius"]:.6g} m '
@@ -366,8 +371,8 @@ def check_containment(primitive, bounds):
         short.append(f'a length of at least {needed["length"]:.6g} m '
                      f'(it has {primitive["length"]:.6g} m)')
     raise FarfieldError(
-        'the farfield cylinder does not contain the geometry with clearance: '
-        f'along this axis it needs {" and ".join(short)}')
+        'the outer domain, a cylinder, does not contain the geometry with '
+        f'clearance: along this axis it needs {" and ".join(short)}')
 
 
 def suggest(shape, bounds, padding=DEFAULT_PADDING, axis=DEFAULT_AXIS):

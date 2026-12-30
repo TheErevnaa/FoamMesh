@@ -114,6 +114,15 @@ def readout_text(base, level) -> str:
     return _tr('Cell size at level %d: %s') % (number, text)
 
 
+def level_of_length(base, metres):
+    """D04-S1. The level whose cell is nearest to *metres*, by the rule of
+    Automatic sizing, from the longest edge of the base cell; or ``None``."""
+    from foammesh.core.sizing.snappy_mapping import level_for
+
+    base = valid_base(base)
+    return None if base is None else level_for(max(base), metres)
+
+
 class BaseCellSource:
     """The base cell, read once per refresh rather than once per keystroke.
 
@@ -190,6 +199,10 @@ def attach_readouts(panel, keys, source: BaseCellSource) -> dict:
         panel.setCellDetail(
             key, lambda value, _source=source: table_detail(_source, value))
         readouts[key] = readout
+        if hasattr(editor.editor, 'fromLength'):
+            editor.editor.fromLength = (
+                lambda metres, _source=source: level_of_length(
+                    _source.base(), metres))
     return readouts
 
 

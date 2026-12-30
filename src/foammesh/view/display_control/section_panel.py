@@ -418,6 +418,7 @@ class SectionPanel(QWidget):
         self._tabs = QTabWidget()
         self._tabs.setObjectName('sectionTabs')
         self._tabs.setDocumentMode(True)
+        self._tabs.tabBar().setDrawBase(False)              # DP-9636
         self._tabs.setUsesScrollButtons(False)
         cutTab = QWidget()
         cutTab.setObjectName('sectionCutTab')
@@ -1968,6 +1969,23 @@ class SectionPanel(QWidget):
             'compare_results': self.compareResults(),
             'compare_legend': self.compareLegend(),
             'compare_stale': self.isCompareStale(),
+            # DP-9559. The planes list, the saved sections, Freeze cells, the
+            # curves, Live and the load buttons.
+            'plane_names': self.planeNames(),
+            'saved': [name for _id, name in self.savedSections()],
+            'saved_shown': (self._savedBox.currentText()
+                            if self.currentSavedId() is not None else None),
+            'saved_note': self.savedNote(),
+            'frozen': self._unfreezeButton.isEnabled(),
+            'frozen_note': self.frozenNote(),
+            'clip_curves': (self.clipCurves() if self.curvesOffered()
+                            else None),
+            'live': self.isLive(), 'busy': self.isSectionBusy(),
+            'load_offered': [name for name, button in (
+                ('volume', self._loadVolumeButton),
+                ('cells', self._loadCellsButton),
+                ('cancel', self._cancelButton))
+                if not button.isHidden() and button.isEnabled()],
             'status': self.sectionStatus()}
 
     def setSectionBusy(self, busy: bool):

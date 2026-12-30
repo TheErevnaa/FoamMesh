@@ -87,8 +87,8 @@ PRESENTATION_SUMMARIES = {
     'presentation.surface_opacity': (
         'The viewport rail Surface opacity tool: opacity in [0, 1] moves its '
         'slider (the Gmsh route keeps its own value, default 0.3, and the '
-        'snappy route its own, default 1; in Boundary mesh mode it sets the '
-        'boundary mesh, opaque until moved); send nothing to read it. Answers '
+        'snappy route its own, default 1; in a view of the mesh it sets the '
+        'mesh in that view, opaque until moved); send nothing to read it. Answers '
         'opacity, route and surfaces (model or mesh).'),
     'presentation.elements': (
         'The Display popover Elements group: Show, the ticks and numbers '
@@ -98,7 +98,8 @@ PRESENTATION_SUMMARIES = {
     'presentation.worst_cells': (
         'The toolbar Worst cells and the Mesh quality tab choice: visible, '
         'metric, mode (range, count, limit), count (10, 100, 1000), limit or '
-        'limit_from (mesher, check), beyond. Answers the band, the legend '
+        'limit_from (mesher, check), beyond, patch (the cells at one patch '
+        'are counted; empty for all). Answers the band, the legend '
         'title, the distribution and the cells beyond the limit as the tab '
         'shows them.'),
     'presentation.section': (
@@ -111,15 +112,34 @@ PRESENTATION_SUMMARIES = {
         'cut, fixed: the Scale combo), rescale (Rescale to cut), keep '
         '(larger, smaller: Keep larger / Keep smaller, answered with the '
         'sides of the planes once set) and compare {stages, action: compare '
-        'or clear}. '
+        'or clear}; planes {action: add, delete or rename, plane, name}, '
+        'saved {action: list, save, show or delete, name} (the sections kept '
+        'with the case), freeze (Freeze cells, Unfreeze), clip_curves, live '
+        'and load (volume, cells or cancel). planes, saved, freeze, '
+        'clip_curves, live and load leave the section on or off as it is. '
         'Answers what the section panel shows.'),
+    'presentation.visibility': (
+        'Show or hide one part: entity_id and visible. cut true or false is '
+        'the No cut of its menu: false leaves the part whole while a section '
+        'is on; visible left out beside it changes nothing.'),
+    'presentation.snapshot': (
+        'Takes a picture as the Snapshot button does: name, format, scale, includes, font '
+        '(pretendard, arial, times, courier) and text_size '
+        '(small, normal, large, xlarge). The picture goes into the captures '
+        'of the case; presentation.captures lists them.'),
+    'presentation.captures': (
+        'The Captures page: action list (the default) names every picture '
+        'with its file, time, mesh and whether the mesh has changed since; '
+        'restore puts the view of the picture back; delete with confirm true '
+        'removes the picture and its record. image names the picture. The '
+        'page is opened.'),
     'presentation.deviation.read': (
         'Read the deviation panel without changing it: the source sentence, '
         'tolerance, scale, Auto state, surfaces, the summary figures and the '
         'histogram bars.'),
     'presentation.quality.ranking': (
         'Mesh quality tab Rank: the worst cells of a metric into the table '
-        '(metric, count). Answers the rows when the ranking ends.'),
+        '(metric, count, patch: only the cells at it, empty for all). Answers the rows when the ranking ends.'),
     'presentation.quality.fly_to': (
         'Select a row of the worst-cell table (row or tag): the camera goes '
         'to the cell. failed_cells frames the failed-cell set.'),
@@ -137,6 +157,18 @@ SECTION_STEP_CHOICES = ('cell', 'typed')
 SECTION_COLOUR_SCALES = ('whole', 'cut', 'fixed')
 SECTION_KEEPS = ('larger', 'smaller')
 SECTION_COMPARE_ACTIONS = ('compare', 'clear')
+#: DP-9559. The panel's planes, its saved sections and its load buttons.
+SECTION_PLANE_ACTIONS = ('add', 'delete', 'rename')
+SECTION_SAVED_ACTIONS = ('list', 'save', 'show', 'delete')
+SECTION_LOADS = ('volume', 'cells', 'cancel')
+#: These are used with a section on or off.
+SECTION_BESIDE = frozenset({'planes', 'saved', 'freeze', 'clip_curves',
+                            'live', 'load'})
+#: DP-9560. The Captures page, and the text sizes of a picture (a test holds
+#: them equal to ``rendering.label_style``).
+CAPTURE_ACTIONS = ('list', 'restore', 'delete')
+SNAPSHOT_FONTS = ('pretendard', 'arial', 'times', 'courier')
+SNAPSHOT_TEXT_SIZES = ('small', 'normal', 'large', 'xlarge')
 
 
 def _point(value, what: str):
@@ -301,6 +333,7 @@ class PresentationOperations:
             'presentation.section': self._section,
             'presentation.explode': self._explode,
             'presentation.snapshot': self._snapshot,
+            'presentation.captures': self._captures,
             'presentation.mesh_lines': self._mesh_lines,
             'presentation.background': self._background,
             'presentation.elements': self._elements,
@@ -399,8 +432,14 @@ class PresentationOperations:
         entity_id = str(parameters.get('entity_id', ''))
         if not entity_id:
             raise ValidationFailedError('entity_id is required')
-        state.visibility[entity_id] = bool(parameters.get('visible', True))
-        return {'entity_id': entity_id, 'visible': state.visibility[entity_id]}
+        cut = _flag(parameters, 'cut')                      # DP-9559
+        changed = {'entity_id': entity_id}
+        if cut is not None:
+            changed['cut'] = cut
+        if cut is None or parameters.get('visible') is not None:
+            changed['visible'] = state.visibility[entity_id] = bool(
+                parameters.get('visible', True))
+        return changed
 
     @staticmethod
     def _color(state: PresentationState, parameters: dict) -> dict:
@@ -608,6 +647,11 @@ class PresentationOperations:
                 raise ValidationFailedError(
                     'give limit or limit_from, not both')
             changed['limit_from'] = source
+        patch = parameters.get('patch')
+        if patch is not None:
+            if not isinstance(patch, str):
+                raise ValidationFailedError('patch must name a patch')
+            changed['patch'] = patch.strip()
         beyond = _flag(parameters, 'beyond')
         if beyond is not None:
             changed['beyond'] = beyond
@@ -650,6 +694,11 @@ class PresentationOperations:
                 raise ValidationFailedError('count is a whole number from 1',
                                             details={'count': count})
             changed['count'] = count
+        patch = parameters.get('patch')
+        if patch is not None:
+            if not isinstance(patch, str):
+                raise ValidationFailedError('patch must name a patch')
+            changed['patch'] = patch.strip()
         return {'ranking': changed}
 
     @staticmethod
@@ -836,6 +885,7 @@ class PresentationOperations:
             changed['compare'] = {'action': action,
                                   **({'stages': list(stages)}
                                      if stages is not None else {})}
+        PresentationOperations._section_beside(parameters, changed)
         if enabled is False and changed:
             raise ValidationFailedError(
                 'a section taken down takes no mode, origin or normal')
@@ -844,17 +894,66 @@ class PresentationOperations:
                 'give enabled, mode, origin, normal, flip, combine, '
                 'cell_rule, solo, lock, drag_axis, step_choice, step, '
                 'sheet_opacity, handle_visible, plane, nudge, plane_enabled, '
-                'sheet_visible, colour_scale, rescale, keep or compare')
+                'sheet_visible, colour_scale, rescale, keep, compare, '
+                'planes, saved, freeze, clip_curves, live or load')
+        if enabled is None and set(changed) <= SECTION_BESIDE:
+            return {'section': changed}
         wanted = True if enabled is None else enabled
         changed['enabled'] = wanted
         state.inspection['section'] = wanted
         # the actions are not state the view keeps
         kept = {k: v for k, v in changed.items()
                 if k not in ('flip', 'nudge', 'rescale', 'keep', 'compare',
-                             'plane_enabled', 'sheet_visible')}
+                             'plane_enabled', 'sheet_visible',
+                             *SECTION_BESIDE)}
         state.section = ({**state.section, **kept} if wanted
                          else {'enabled': False})
         return {'section': changed}
+
+    @staticmethod
+    def _section_beside(parameters: dict, changed: dict) -> None:
+        """DP-9559. The planes list, the saved sections, Freeze cells, the
+        curves, Live and the load buttons, checked into *changed*."""
+        for name in ('freeze', 'clip_curves', 'live'):
+            value = _flag(parameters, name)
+            if value is not None:
+                changed[name] = value
+        load = parameters.get('load')
+        if load is not None:
+            if load not in SECTION_LOADS:
+                raise ValidationFailedError('unknown load', details={
+                    'load': load, 'allowed': list(SECTION_LOADS)})
+            changed['load'] = load
+        for key, actions, takes in (
+                ('planes', SECTION_PLANE_ACTIONS, {'action', 'name', 'plane'}),
+                ('saved', SECTION_SAVED_ACTIONS, {'action', 'name'})):
+            asked = parameters.get(key)
+            if asked is None:
+                continue
+            if (not isinstance(asked, dict) or set(asked) - takes
+                    or asked.get('action') not in actions):
+                raise ValidationFailedError(
+                    f'{key} is {{{", ".join(sorted(takes))}}}; action is '
+                    + ', '.join(actions[:-1]) + f' or {actions[-1]}',
+                    details={key: asked, 'actions': list(actions)})
+            action, name = asked['action'], asked.get('name')
+            if name is not None and (not isinstance(name, str)
+                                     or not name.strip()):
+                raise ValidationFailedError('name is text', details={
+                    'name': name})
+            if name is None and action in ('rename', 'save', 'show') or (
+                    name is None and (key, action) == ('saved', 'delete')):
+                raise ValidationFailedError(f'{action} needs a name')
+            plane = asked.get('plane')
+            if plane is not None and (
+                    isinstance(plane, bool) or not isinstance(plane, int)
+                    or plane < 0):
+                raise ValidationFailedError('plane is a plane number from 0',
+                                            details={'plane': plane})
+            changed[key] = {
+                'action': action,
+                **({'name': name.strip()} if name is not None else {}),
+                **({'plane': plane} if plane is not None else {})}
 
     @staticmethod
     def _explode(state: PresentationState, parameters: dict) -> dict:
@@ -869,11 +968,12 @@ class PresentationOperations:
         from foammesh.core import snapshot as snapshot_core
         # DP-8651. A `path` was dropped, and the picture went elsewhere.
         unknown = sorted(set(parameters)
-                         - {'name', 'format', 'scale', 'includes'})
+                         - {'name', 'format', 'scale', 'includes',
+                            'font', 'text_size'})
         if unknown:
             raise ValidationFailedError(
-                'presentation.snapshot takes name, format, scale and '
-                f'includes, not {", ".join(map(str, unknown))}',
+                'presentation.snapshot takes name, format, scale, includes, '
+                f'font and text_size, not {", ".join(map(str, unknown))}',
                 details={'unknown': unknown})
         name = parameters.get('name', '')
         if (not isinstance(name, str) or any(c in name for c in '/\\:')
@@ -900,8 +1000,45 @@ class PresentationOperations:
             raise ValidationFailedError(
                 'includes maps a known item to true or false',
                 details={'allowed': list(snapshot_core.INCLUDES)})
+        font = parameters.get('font')
+        if font is not None and font not in SNAPSHOT_FONTS:     # DP-9671
+            raise ValidationFailedError('unknown font', details={
+                'font': font, 'allowed': list(SNAPSHOT_FONTS)})
+        text_size = parameters.get('text_size')
+        if text_size is not None and text_size not in SNAPSHOT_TEXT_SIZES:
+            raise ValidationFailedError('unknown text size', details={
+                'text_size': text_size,
+                'allowed': list(SNAPSHOT_TEXT_SIZES)})
         return {'snapshot': {'name': name, 'format': fmt, 'scale': scale,
-                             'includes': dict(includes)}}
+                             'includes': dict(includes),
+                             **({'font': font} if font else {}),
+                             **({'text_size': text_size} if text_size
+                                else {})}}
+
+    @staticmethod
+    def _captures(_state: PresentationState, parameters: dict) -> dict:
+        """DP-9560. The Captures page: its pictures, Restore view, Delete."""
+        unknown = sorted(set(parameters) - {'action', 'image', 'confirm'})
+        if unknown:
+            raise ValidationFailedError(
+                'presentation.captures takes action, image and confirm',
+                details={'unknown': unknown})
+        action = parameters.get('action', 'list')
+        if action not in CAPTURE_ACTIONS:
+            raise ValidationFailedError('unknown captures action', details={
+                'action': action, 'allowed': list(CAPTURE_ACTIONS)})
+        image = parameters.get('image')
+        if action == 'list':
+            return {'captures': {'action': 'list'}}
+        if not isinstance(image, str) or not image.strip():
+            raise ValidationFailedError(
+                f'{action} needs image, the name of a picture of the list',
+                details={'image': image})
+        if action == 'delete' and _flag(parameters, 'confirm') is not True:
+            raise ValidationFailedError(
+                'delete removes the picture and its record for good: send '
+                'confirm true')
+        return {'captures': {'action': action, 'image': image.strip()}}
 
     @staticmethod
     def _named_view(state: PresentationState, parameters: dict) -> dict:

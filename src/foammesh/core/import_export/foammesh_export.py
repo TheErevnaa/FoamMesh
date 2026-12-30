@@ -462,6 +462,15 @@ def _sha256(path: Path) -> tuple[str, int]:
     return digest.hexdigest(), size
 
 
+def su2_pipeline_text(name: str) -> str:
+    """Why the file *name*, which holds an SU2 mesh only, is refused, and the
+    program that opens it. One text wherever it is refused (DP-6911, user,
+    2026-12-30)."""
+    return (f'{name} was saved in the SU2 pipeline, so it can be opened only '
+            f'in SU2Flow. FoamMesh and FoamFlow cannot load it: an SU2 mesh '
+            f'is not turned into an OpenFOAM mesh.')
+
+
 def unpack_openfoam(path, destination) -> dict:
     """Unpack the OpenFOAM mesh of the ``.foammesh`` at *path*.
 
@@ -481,8 +490,7 @@ def unpack_openfoam(path, destination) -> dict:
             if document.get('target') != 'openfoam':
                 raise FoamMeshExportError(
                     'not_an_openfoam_mesh',
-                    f'{archive.path.name} holds an SU2 mesh, not an '
-                    f'OpenFOAM mesh.')
+                    su2_pipeline_text(archive.path.name))
             archive.extract_tree(v2.OPENFOAM_ROOT, destination)
     except container.FoamMeshFileError as error:
         raise FoamMeshExportError(error.code, error.message) from error

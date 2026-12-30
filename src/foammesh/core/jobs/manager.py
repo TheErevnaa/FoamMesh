@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -17,6 +18,7 @@ from enum import Enum
 from pathlib import Path
 from uuid import uuid4
 
+from . import run_reports
 from .job import JobStatus
 from .process_control import kill_process_tree, new_process_group_kwargs
 from .wsl_wrapper import (
@@ -539,6 +541,9 @@ class JobManager:
         self._starting_mutations = 0
         self._events = event_bus
         self._transports: dict[str, _Transport] = {}
+        #: D06-S3. ``{id(request): (distribution, since when)}`` of the jobs
+        #: that asked WSL for a program which has not answered yet.
+        self._unanswered: dict[int, tuple[str, float]] = {}
 
     def _publish(self, event, **payload):
         if self._events is not None:
@@ -556,6 +561,15 @@ class JobManager:
     @property
     def active_job_ids(self) -> tuple[str, ...]:
         return tuple(self._jobs)
+
+    def waiting_for_wsl(self) -> tuple[str, float] | None:
+        """D06-S3. ``(distribution, seconds)`` while a program was asked for
+        and nothing at all has come back from WSL; ``None`` otherwise."""
+        waiting = list(self._unanswered.values())
+        if not waiting:
+            return None
+        distribution, since = min(waiting, key=lambda item: item[1])
+        return distribution, time.monotonic() - since
 
     def job_writing(self, log_path) -> str | None:
         """The job running now that writes *log_path*, if any (DP-7764)."""
@@ -723,6 +737,15 @@ class JobManager:
                 logger.exception('a job observer failed')
 
     async def run(self, request: JobRequest, *, on_line=None) -> JobResult:
+        distribution = wsl_distribution(request.argv)
+        if distribution and is_wrapped(request.argv):
+            self._unanswered[id(request)] = (distribution, time.monotonic())
+        try:
+            return await self._run(request, on_line=on_line)
+        finally:
+            self._unanswered.pop(id(request), None)
+
+    async def _run(self, request: JobRequest, *, on_line=None) -> JobResult:
         if not request.argv:
             raise ValueError('job argv must not be empty')
         if request.mutation and self.mesh_write_pending:
@@ -880,6 +903,7 @@ class JobManager:
         transport = _Transport(asyncio.get_running_loop(), request.argv, request.idle_timeout)
         self._transports[job_id] = transport
         watchdog = None
+        reporting = None
         transport_watch = None
         if monitor is not None:
             monitor.job_started()
@@ -906,6 +930,15 @@ class JobManager:
             batch: list[str] = []
             batch_started = 0.0
             clock = asyncio.get_running_loop().time
+            report = run_reports.RunReport(
+                request.argv, str((request.record_fields or {}).get('stage')
+                                  or request.name), clock())
+
+            async def report_on_time():
+                while True:
+                    await asyncio.sleep(run_reports.REPORT_SECONDS)
+                    self._publish(Event.JOB_PROGRESS, job_id=job_id,
+                                  name=request.name, **report.read(clock()))
 
             def publish_batch():
                 nonlocal batch
@@ -914,6 +947,7 @@ class JobManager:
                 lines, batch = batch, []
                 self._publish(Event.JOB_OUTPUT, job_id=job_id,
                               line='\n'.join(lines), lines=lines)
+                report.feed(lines, clock())
                 for text in reversed(lines):
                     progress = _parse_progress(text) if '%' in text else None
                     if progress is not None:
@@ -943,6 +977,7 @@ class JobManager:
                 while line := await reader.readline():
                     decoded = decode_output(line).replace('\r\n', '\n')
                     kind, decoded = transport.observe(decoded)
+                    self._unanswered.pop(id(request), None)
                     if monitor is not None:
                         monitor.heartbeat()
                     if kind != 'output':
@@ -983,6 +1018,7 @@ class JobManager:
                         publish_batch()
 
             watchdog = asyncio.create_task(self._watch_idle(job_id, request, transport))
+            reporting = asyncio.create_task(report_on_time())
             if monitor is not None and wrapped:
                 transport_watch = asyncio.create_task(
                     self._watch_transport(job_id, request, transport, monitor))
@@ -1175,6 +1211,8 @@ class JobManager:
                 await asyncio.gather(late_cancel, return_exceptions=True)
             if watchdog is not None:
                 watchdog.cancel()
+            if reporting is not None:
+                reporting.cancel()
             if transport_watch is not None:
                 transport_watch.cancel()
             if monitor is not None:

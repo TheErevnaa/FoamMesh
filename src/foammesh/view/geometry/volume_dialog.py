@@ -567,6 +567,18 @@ class VolumeDialog(CancelStopsTheWork, QDialog):
 
         return True
 
+    async def _renameBody(self):
+        """DP-9506. A new name goes to all that is named after the body, as
+        with Rename in the menu."""
+        client, name = app.facadeClient, self._ui.name.text().strip()
+        stored = client.checkout().getElement('geometry', self._gId)
+        if stored.value('name') == name:
+            return
+        await client.run('geometry.rename',
+                         {'geometry_id': str(self._gId), 'name': name})
+        self._dbElement = client.checkout(f'geometry/{self._gId}')
+        await self._updateElement()
+
     async def _moveGeometry(self):
         """Move the body everywhere it is stored (DP-6097, DP-6998).
 
@@ -761,6 +773,7 @@ class VolumeDialog(CancelStopsTheWork, QDialog):
                     async with self.workOfOk() as mark:
                         if not await self._moveGeometry():
                             return
+                        await self._renameBody()
                         await app.facadeClient.commit_working_copy(
                             self._dbElement, action='edit volume', since=mark)
                     if self.stopAsked:
@@ -838,16 +851,20 @@ class VolumeDialog(CancelStopsTheWork, QDialog):
         for polyData in self._sources.values():
             actor = polyDataToActor(polyData)
             self._transformWidget.place(actor)
-            actor.GetProperty().SetRepresentationToSurface()
-            actor.GetProperty().EdgeVisibilityOn()
-            actor.GetProperty().SetLineWidth(1.0)
-            actor.GetProperty().SetDiffuse(0.6)
-            edge = (app.themeManager.tokens.value('accent.default')
-                    if app.themeManager is not None and app.themeManager.tokens is not None
-                    else '#00a6d6')
-            actor.GetProperty().SetEdgeColor(*rgb(edge))
-            actor.GetProperty().SetLineWidth(2)
+            self.previewLook(actor)
             self._actors.append(actor)
             self._renderingView.addActor(actor)
 
         self._renderingView.refresh()
+
+    @staticmethod
+    def previewLook(actor):
+        actor.GetProperty().SetRepresentationToSurface()
+        actor.GetProperty().EdgeVisibilityOn()
+        actor.GetProperty().SetLineWidth(1.0)
+        actor.GetProperty().SetDiffuse(0.6)
+        edge = (app.themeManager.tokens.value('accent.default')
+                if app.themeManager is not None and app.themeManager.tokens is not None
+                else '#00a6d6')
+        actor.GetProperty().SetEdgeColor(*rgb(edge))
+        actor.GetProperty().SetLineWidth(2)

@@ -139,6 +139,22 @@ SUFFIX = container.SUFFIX
 MAGIC = container.MAGIC
 #: The container number of a project file; a hand-over ``.foammesh`` is 1.
 PROJECT_CONTAINER = 2
+#: DP-8760. A surface or CAD file from this size on is in the file once, as a
+#: stream of its own, however many files of the case are equal to it.
+SHARED_MIN_BYTES = 64 * 1024
+_SHARED = re.compile(
+    r'\.(stl|obj|ply|vtp|vtk|stp|step|igs|iges|brep|brp|geometry)$',
+    re.IGNORECASE)
+#: What an entry whose content is such a stream has as its comment.
+_SHARED_NOTE = re.compile(rb'^same-as:([0-9a-f]{64}):([0-9]+)$')
+#: The entry of such a stream.
+_SHARED_ENTRY = 'file'
+#: A FoamMesh that knows nothing of these streams would unpack an empty file
+#: for each. The directory names it a stream under a key nobody has, which it
+#: answers with "Open it with a newer FoamMesh".
+_SHARED_MARK = 'foammesh/shared-files'
+_SHARED_MARK_KEY = 0xFFFF
+_SHARED_MARK_BYTES = container.HEADER_BYTES + container.TAG_BYTES
 FLAG_FROM_FOAMCAD = container.FLAG_FROM_FOAMCAD
 FLAG_PROJECT = 0x0004
 
@@ -273,7 +289,8 @@ class ProjectLayout:
 #: exports stay in the working folder and are not packed.
 DEFAULT_LAYOUT = ProjectLayout(
     unpacked=(
-        r'^foammesh/(cache|logs|autosave)(/|$)',
+        # DP-9540: a debugged step makes its meshes on the way again.
+        r'^foammesh/(cache|logs|autosave|mesher-debug)(/|$)',
         # The mesh a publication replaced, kept until it has ended.
         r'^foammesh/runs/[^/]+/publication(/|$)',
         # A case written by the facade alone keeps these at its root, one
@@ -361,15 +378,68 @@ def _skipped_folder(layout: ProjectLayout, relative: str) -> bool:
                for pattern in layout.unpacked)
 
 
+#: DP-8760. What belongs to one prepared revision of the geometry.
+_PREPARED = re.compile(r'^foammesh/geometry/[^/]+/(pg-[0-9a-f]{16})(/|$)')
+_REVISION = re.compile(rb'pg-[0-9a-f]{16}')
+_OF_REVISION = re.compile(r'(^|/)geometry/[^/]+/pg-[0-9a-f]{16}$')
+#: ``{path: (size, time, revisions it names)}``
+_NAMED: dict[str, tuple] = {}
+
+
+def _forgotten_revisions(root: Path) -> set[str]:
+    """DP-8760. The preparations no record of the case names: not the current
+    one, and none that a run, a kept stage, a recovery point, an unlock or a
+    report was made from. They stay in the folder, for an Undo, and are not
+    packed: the geometry is prepared again from its surfaces when asked."""
+    prepared = root / 'foammesh' / 'geometry' / 'prepared'
+    try:
+        made = {one.name for one in prepared.glob('pg-*')
+                if re.fullmatch(r'pg-[0-9a-f]{16}', one.name)}
+        current = set(_REVISION.findall(
+            (prepared / 'current.json').read_bytes()))
+    except OSError:
+        return set()                        # nothing says which is in use
+    left = made - {one.decode() for one in current}
+    if not left:
+        return set()
+    for folder, folders, files in os.walk(root / 'foammesh'):
+        base = Path(folder).relative_to(root).as_posix() + '/'
+        folders[:] = [name for name in folders
+                      if base + name not in ('foammesh/logs', 'foammesh/cache')
+                      and not _OF_REVISION.search(base + name)]
+        for name in files:
+            if not name.lower().endswith(('.json', '.jsonl')):
+                continue
+            path = Path(folder) / name
+            try:
+                stat = path.stat()
+                held = _NAMED.get(str(path))
+                if held is None or held[:2] != (stat.st_size,
+                                                stat.st_mtime_ns):
+                    held = (stat.st_size, stat.st_mtime_ns,
+                            {one.decode() for one in
+                             _REVISION.findall(path.read_bytes())})
+                    _NAMED[str(path)] = held
+            except OSError:
+                return set()                # it may name any of them
+            left -= held[2]
+            if not left:
+                return set()
+    return left
+
+
 def _walk_parts(working: Path, layout: ProjectLayout):
     """``(part, entry name, path)`` of every packed file of *working*."""
     root = Path(working)
+    forgotten = _forgotten_revisions(root)
     with_mesh = _runs_with_their_mesh(root)
     for folder, folders, files in os.walk(root):
         base = Path(folder).relative_to(root).as_posix()
         base = '' if base == '.' else base + '/'
         folders[:] = sorted(name for name in folders
-                            if not _skipped_folder(layout, base + name))
+                            if not _skipped_folder(layout, base + name)
+                            and not (forgotten and name in forgotten
+                                     and _PREPARED.match(base + name)))
         for name in sorted(files):
             relative = base + name
             part = layout.part_of(relative)
@@ -515,13 +585,93 @@ def _packing_threads() -> int:
     return max(1, min(8, (os.cpu_count() or 1) // 2))
 
 
+class _Shared:
+    """DP-8760. The big surface and CAD files of one save, each of which goes
+    into the file once: a stream of its own, by what it holds.
+
+    *held* are those the file has. With *origin* the save writes another
+    file, and one of *held* that is needed is copied from there as it is."""
+
+    def __init__(self, held: dict, key: bytes, key_id: int, chunk_bytes: int,
+                 unchanged: '_Unchanged', origin=None):
+        self._held = dict(held)
+        self._writing = key, key_id, chunk_bytes
+        self._unchanged = unchanged
+        self._origin = origin
+        self._new: dict[str, PartRecord] = {}
+        #: What the stream written last refers to.
+        self.referred: tuple = ()
+
+    def add(self, out, name: str, source, stop=None) -> tuple | None:
+        """``(content, size)`` of *source* when it is such a file, which is in
+        *out* then; None for any other. What is written stands before the
+        stream that refers to it."""
+        if isinstance(source, (bytes, bytearray)) or not _SHARED.search(name):
+            return None
+        size = os.stat(source).st_size
+        if size < SHARED_MIN_BYTES:
+            return None
+        content = self._unchanged.content(source, stop)
+        if not self.copy(out, content):
+            offset, told = out.tell(), _Told()
+            header, length, count, plain = _write_stream(
+                out, [(_SHARED_ENTRY, source)], *self._writing, stop, told)
+            content = told.content          # as it was read just now
+            self._new[content] = PartRecord(
+                content, offset, length, header, count, plain, _now())
+        return content, size
+
+    def copy(self, out, content: str) -> bool:
+        """Have the stream *content* in *out*; False when nothing holds it."""
+        if content in self._new:
+            return True
+        record = self._held.get(content)
+        if record is None:
+            return False
+        if self._origin is not None:
+            offset = out.tell()
+            _copy_range(self._origin, record.offset, record.length, out)
+            record = replace(record, offset=offset)
+        self._new[content] = record
+        return True
+
+    def cut(self, start: int) -> None:
+        """What stood at *start* or after it was cut off the file."""
+        self._new = {name: record for name, record in self._new.items()
+                     if record.offset < start}
+
+    def used(self, records) -> dict:
+        """``{content: record}`` of what the streams *records* refer to."""
+        return {content: self._new.get(content) or self._held[content]
+                for record in records for content in record.files}
+
+
+class _Told:
+    """Stands in for the hash of :func:`_write_stream`: what one file held."""
+
+    content = ''
+
+    def update(self, told: bytes) -> None:
+        self.content = told[-32:].hex()
+
+
 def _write_stream(out, entries, key: bytes, key_id: int, chunk_bytes: int,
-                  stop=None, digest=None):
+                  stop=None, digest=None, shared: '_Shared | None' = None):
     """Write *entries* (``(name, path | bytes)``) at ``out``'s position as
     one container-1 stream. Returns ``(header, length, count, plain)``.
     When *stop* answers True no source file stays open and
     :class:`PackStopped` is raised (DP-7230). *digest* (a hash) is told the
-    name and the content of every entry, as :func:`_digest_of` tells it."""
+    name and the content of every entry, as :func:`_digest_of` tells it.
+    With *shared* a big surface is written before the stream, once, and its
+    entry says which it is (DP-8760)."""
+    same = {}
+    if shared is not None:
+        entries = list(entries)
+        for name, source in entries:
+            found = shared.add(out, name, source, stop)
+            if found is not None:
+                same[name] = found
+        shared.referred = tuple(sorted({one for one, _size in same.values()}))
     prefix = secrets.token_bytes(8)
     header = container._HEADER.pack(
         MAGIC, container.CONTAINER_VERSION, 0, key_id, prefix,
@@ -543,6 +693,7 @@ def _write_stream(out, entries, key: bytes, key_id: int, chunk_bytes: int,
                               allowZip64=True)
     try:
         for name, source in entries:
+            held = same.get(name)
             name = container.safe_entry_name(name)
             stamp, exact = (1980, 1, 1, 0, 0, 0), b''
             if not isinstance(source, (bytes, bytearray)):
@@ -551,6 +702,14 @@ def _write_stream(out, entries, key: bytes, key_id: int, chunk_bytes: int,
                 exact = _exact_time(stat.st_mtime_ns)
             info = container.entry_info(name, stamp)
             info.extra = exact
+            count += 1
+            if held is not None:
+                info.comment = 'same-as:{}:{}'.format(*held).encode('ascii')
+                archive.writestr(info, b'')
+                if digest is not None:
+                    digest.update(name.encode('utf-8') + b'\0'
+                                  + bytes.fromhex(held[0]))
+                continue
             content = hashlib.sha256() if digest is not None else None
             with archive.open(info, 'w', force_zip64=True) as target:
                 if threads > 1:
@@ -562,7 +721,6 @@ def _write_stream(out, entries, key: bytes, key_id: int, chunk_bytes: int,
                         _copy_file(origin, target, stop, content)
             if digest is not None:
                 _tell(digest, name, content)
-            count += 1
     finally:
         try:
             archive.close()
@@ -570,7 +728,8 @@ def _write_stream(out, entries, key: bytes, key_id: int, chunk_bytes: int,
             for one in pools:
                 one.shutdown()
     sink.finish()
-    return header, out.tell() - start, count, sink.plain_bytes
+    return header, out.tell() - start, count, sink.plain_bytes + sum(
+        size for _content, size in same.values())
 
 
 def _tell(digest, name: str, content) -> None:
@@ -605,6 +764,25 @@ class _Unchanged:
 
     def __init__(self):
         self._rows: dict[bytes, tuple] = {}     # by the stream's own header
+        self._contents: dict[tuple, str] = {}   # by file id, size and time
+
+    def content(self, source, stop=None) -> str:
+        """DP-8760. The sha256 of the file *source*; a file read before is
+        not read again."""
+        started, stat = time.time_ns(), os.stat(source)
+        row = stat.st_ino, stat.st_size, stat.st_mtime_ns
+        held = self._contents.get(row)
+        if held is None:
+            digest = hashlib.sha256()
+            with open(source, 'rb') as origin:
+                while block := origin.read(_COPY_BYTES):
+                    if stop is not None and stop():
+                        raise PackStopped()
+                    digest.update(block)
+            held = digest.hexdigest()
+            if stat.st_ino and stat.st_mtime_ns < started - _SETTLED_NS:
+                self._contents[row] = held
+        return held
 
     @staticmethod
     def look(entries) -> tuple:
@@ -655,7 +833,7 @@ def _split_kept(entries, layout: ProjectLayout) -> tuple[list, dict]:
 _LISTED_AGAIN = 5
 
 
-def _write_listed(out, entries, listed, write):
+def _write_listed(out, entries, listed, write, shared=None):
     """DP-7462. ``write(entries)``. The case is worked on while it is saved:
     when a file of *entries* is gone before it is read, ``listed()`` names the
     files again and they are written afresh. A file the case cannot do
@@ -671,6 +849,8 @@ def _write_listed(out, entries, listed, write):
             entries = now
             out.seek(start)
             out.truncate()
+            if shared is not None:
+                shared.cut(start)
 
 
 def _needed(entries) -> set[str]:
@@ -681,20 +861,21 @@ def _needed(entries) -> set[str]:
 
 
 def _write_part(out, part: str, entries, working: Path, layout: ProjectLayout,
-                key: bytes, key_id: int, chunk_bytes: int, stop=None):
+                key: bytes, key_id: int, chunk_bytes: int, stop=None,
+                shared=None):
     """:func:`_write_stream` of *entries*, the files of *part* (of the state
     part, those that are in no kept folder)."""
     def listed():
         now = _files_by_part(working, layout)[part]
         return _split_kept(now, layout)[0] if part == PART_STATE else now
     return _write_listed(out, entries, listed, lambda now: _write_stream(
-        out, now, key, key_id, chunk_bytes, stop))
+        out, now, key, key_id, chunk_bytes, stop, shared=shared), shared)
 
 
 def _write_kept(out, folder: str, entries, working: Path,
                 layout: ProjectLayout, key: bytes, key_id: int,
                 chunk_bytes: int, unchanged: _Unchanged,
-                stop=None) -> 'PartRecord | None':
+                stop=None, shared=None) -> 'PartRecord | None':
     """Write the kept folder *folder* at ``out``'s position; None when all of
     it went away meanwhile (a stage or an undo that is not kept any more)."""
     offset = out.tell()
@@ -703,21 +884,25 @@ def _write_kept(out, folder: str, entries, working: Path,
         digest, started = hashlib.sha256(), time.time_ns()
         before = unchanged.look(now)
         header, length, count, plain = _write_stream(
-            out, now, key, key_id, chunk_bytes, stop, digest=digest)
+            out, now, key, key_id, chunk_bytes, stop, digest=digest,
+            shared=shared)
         unchanged.remember(header, before, now, started)
-        return PartRecord(folder, offset, length, header, count, plain,
-                          _now(), digest.hexdigest())
+        return PartRecord(folder, out.tell() - length, length, header, count,
+                          plain, _now(), digest.hexdigest(),
+                          shared.referred if shared is not None else ())
 
     def listed():
         files = _files_by_part(working, layout)[PART_STATE]
         return _split_kept(files, layout)[1].get(folder)
     try:
-        return _write_listed(out, entries, listed, write)
+        return _write_listed(out, entries, listed, write, shared)
     except FileNotFoundError:
         if listed():
             raise
         out.seek(offset)
         out.truncate()
+        if shared is not None:
+            shared.cut(offset)
         return None
 
 
@@ -762,7 +947,8 @@ class _PartReader:
     """An open part: its zip archive, read through the chunk reader."""
 
     def __init__(self, stream, offset: int, length: int, keys: dict,
-                 expected_header: bytes | None = None):
+                 expected_header: bytes | None = None, files=None):
+        self._source, self._keys, self._files = stream, keys, files or {}
         if length < container.HEADER_BYTES + container.TAG_BYTES:
             raise ProjectFileError('damaged', DAMAGED)
         stream.seek(offset)
@@ -803,12 +989,43 @@ class _PartReader:
 
     def rows(self) -> list[tuple]:
         """``(name, size, time)`` of every file."""
-        return [(item.filename, item.file_size, _time_of(item))
+        return [(item.filename, self._same_as(item)[1], _time_of(item))
                 for item in self.archive.infolist() if not item.is_dir()]
+
+    @staticmethod
+    def _same_as(item) -> tuple:
+        """DP-8760. ``(content, size)`` of an entry; the content is '' for
+        one that holds its file itself."""
+        found = _SHARED_NOTE.match(item.comment)
+        return (found[1].decode(), int(found[2])) if found \
+            else ('', item.file_size)
+
+    @contextmanager
+    def _opened(self, item):
+        """The file of the entry *item*, wherever in the project file it
+        stands."""
+        content = self._same_as(item)[0]
+        if not content:
+            with self.archive.open(item, 'r') as source:
+                yield source
+            return
+        record = self._files.get(content)
+        if record is None:
+            raise ProjectFileError('damaged', DAMAGED)
+        reader = _PartReader(self._source, record.offset, record.length,
+                             self._keys, record.header)
+        try:
+            with reader.archive.open(_SHARED_ENTRY, 'r') as source:
+                yield source
+        except KeyError as error:
+            raise ProjectFileError('damaged', DAMAGED) from error
+        finally:
+            reader.close()
 
     def read(self, name: str) -> bytes:
         try:
-            return self.archive.read(name)
+            with self._opened(self.archive.getinfo(name)) as source:
+                return source.read()
         except KeyError:
             raise ProjectFileError(
                 'missing_entry', f'The file holds no {name}.') from None
@@ -830,7 +1047,7 @@ class _PartReader:
                         from error
                 target = destination.joinpath(*inner.split('/'))
                 target.parent.mkdir(parents=True, exist_ok=True)
-                with self.archive.open(item, 'r') as source, \
+                with self._opened(item) as source, \
                         open(target, 'wb') as output:
                     shutil.copyfileobj(source, output, _COPY_BYTES)
                 try:
@@ -864,6 +1081,8 @@ class PartRecord:
     saved_at: str
     #: Of a kept folder: what its files hold (:func:`_digest_of`).
     digest: str = ''
+    #: DP-8760. The streams of single files its entries refer to.
+    files: tuple = ()
 
     def as_document(self) -> dict:
         document = {'offset': self.offset, 'length': self.length,
@@ -872,6 +1091,8 @@ class PartRecord:
                     'saved_at': self.saved_at}
         if self.digest:
             document['digest'] = self.digest
+        if self.files:
+            document['files'] = list(self.files)
         return document
 
     def public(self) -> dict:
@@ -907,10 +1128,16 @@ class Directory:
     #: the state before it: ``CUT`` (the file ends too early), ``TORN`` (the
     #: record of that save does not check), or '' for the last save.
     older: str = ''
+    #: DP-8760. ``{sha256: record}`` of the files that are in here once.
+    files: dict = field(default_factory=dict)
 
-    def streams(self) -> list:
+    def folders_of(self) -> list:
         """Every part and every kept folder the file holds."""
         return [*self.parts.values(), *self.kept.values()]
+
+    def streams(self) -> list:
+        """Those, and the single files they refer to."""
+        return [*self.folders_of(), *self.files.values()]
 
     def record_of(self, part: str, name: str) -> 'PartRecord | None':
         """Which stream holds the file *name* of *part*."""
@@ -1048,13 +1275,16 @@ def _read_directory(stream, name: str, keys: dict) -> Directory:
             or document.get('directory_offset') != offset
             or document.get('generation') != generation):
         raise ProjectFileError('damaged', DAMAGED)
-    parts, kept = {}, {}
+    parts, kept, files = {}, {}, {}
     taken = [(offset, offset + length)]
     try:
         named = [(parts, part, (document.get('parts') or {}).get(part))
                  for part in PARTS]
         named += [(kept, str(folder), raw)
-                  for folder, raw in (document.get('kept') or {}).items()]
+                  for folder, raw in (document.get('kept') or {}).items()
+                  if folder != _SHARED_MARK]
+        named += [(files, str(content), raw)
+                  for content, raw in (document.get('files') or {}).items()]
         for into, part, raw in named:
             if raw is None:
                 continue
@@ -1062,7 +1292,8 @@ def _read_directory(stream, name: str, keys: dict) -> Directory:
                 part, int(raw['offset']), int(raw['length']),
                 base64.b64decode(raw['header']), int(raw.get('entries', 0)),
                 int(raw.get('plain_bytes', 0)), str(raw.get('saved_at', '')),
-                str(raw.get('digest', '')))
+                str(raw.get('digest', '')),
+                tuple(str(one) for one in raw.get('files') or ()))
             start, end = record.offset, record.offset + record.length
             if (start < DATA_OFFSET or record.length <= 0 or end > size
                     or len(record.header) != container.HEADER_BYTES
@@ -1076,7 +1307,7 @@ def _read_directory(stream, name: str, keys: dict) -> Directory:
         raise ProjectFileError('damaged', DAMAGED) from error
     return Directory(str(document.get('file_id', '')), generation, flags,
                      key_id, parts, offset, length, size, kept, stamp,
-                     folders, older)
+                     folders, older, files)
 
 
 def _copy_range(source, offset: int, length: int, out) -> None:
@@ -1189,19 +1420,30 @@ def _check_rewrite(destination: Path, rewrite, keys: dict, key_id: int):
 
 
 def _write_directory(out, directory_fields: dict, records: dict, kept: dict,
-                     *, keys: dict, key_id: int) -> tuple[int, int, str]:
+                     *, keys: dict, key_id: int,
+                     files: dict) -> tuple[int, int, str]:
     """Append the directory at ``out``'s position; ``(offset, length,
     stamp)``."""
-    offset = out.tell()
     document = dict(directory_fields)
+    kept = {name: record.as_document() for name, record in kept.items()}
+    if files:                                               # DP-8760
+        document['files'] = {content: record.as_document()
+                             for content, record in files.items()}
+        mark = container._HEADER.pack(
+            MAGIC, container.CONTAINER_VERSION, 0, _SHARED_MARK_KEY,
+            secrets.token_bytes(8), container.DEFAULT_CHUNK_BYTES)
+        kept[_SHARED_MARK] = PartRecord(
+            _SHARED_MARK, out.tell(), _SHARED_MARK_BYTES, mark, 0, 0,
+            _now()).as_document()
+        out.write(mark.ljust(_SHARED_MARK_BYTES, b'\0'))
+    offset = out.tell()
     document.update({'schema': DIRECTORY_SCHEMA,
                      'schemaVersion': DIRECTORY_VERSION,
                      'directory_offset': int(offset),
                      'parts': {name: record.as_document()
                                for name, record in records.items()}})
     if kept:
-        document['kept'] = {name: record.as_document()
-                            for name, record in kept.items()}
+        document['kept'] = kept
     body = (json.dumps(document, indent=2) + '\n').encode('utf-8')
     header, length, _count, _plain = _write_stream(
         out, [(DIRECTORY_ENTRY, body)], keys[key_id], key_id,
@@ -1252,6 +1494,8 @@ def _assemble(destination: Path, *, working: Path | None, rewrite,
             old = _read_directory(origin, Path(source).name, keys)
         records, kept = {}, {}
         copied = {}
+        shared = _Shared(old.files if old is not None else {}, keys[key_id],
+                         key_id, chunk_bytes, unchanged, origin)
         flags = (int(flags) | FLAG_PROJECT) & 0xFFFF
         if generation is None:
             generation = (old.generation if old is not None else 0) + 1
@@ -1270,9 +1514,10 @@ def _assemble(destination: Path, *, working: Path | None, rewrite,
                         entries, folders = _split_kept(entries, layout)
                     header, length, count, plain = _write_part(
                         out, part, entries, working, layout,
-                        keys[key_id], key_id, chunk_bytes, stop)
-                    records[part] = PartRecord(part, offset, length, header,
-                                               count, plain, _now())
+                        keys[key_id], key_id, chunk_bytes, stop, shared)
+                    records[part] = PartRecord(
+                        part, out.tell() - length, length, header, count,
+                        plain, _now(), files=shared.referred)
                     if part != PART_STATE:
                         continue
                     for folder, entries in folders.items():
@@ -1285,7 +1530,7 @@ def _assemble(destination: Path, *, working: Path | None, rewrite,
                         written = _write_kept(
                             out, folder, entries, working, layout,
                             keys[key_id], key_id, chunk_bytes, unchanged,
-                            stop)
+                            stop, shared)
                         if written is not None:
                             kept[folder] = written
                 elif old is not None and part in old.parts:
@@ -1298,6 +1543,11 @@ def _assemble(destination: Path, *, working: Path | None, rewrite,
                 offset = out.tell()
                 _copy_range(origin, held.offset, held.length, out)
                 kept[folder] = replace(held, offset=offset)
+            referring = [*records.values(), *kept.values()]
+            if not all(shared.copy(out, content) for record in referring
+                       for content in record.files):
+                raise ProjectFileError('damaged', DAMAGED)
+            singles = shared.used(referring)
             file_id = (file_id or (old.file_id if old is not None else '')
                        or secrets.token_hex(16))
             saved_from = _with_folder(old, working)
@@ -1305,7 +1555,7 @@ def _assemble(destination: Path, *, working: Path | None, rewrite,
                 out, {'file_id': file_id, 'generation': int(generation),
                       'flags': flags, 'key_id': key_id,
                       'folders': saved_from},
-                records, kept, keys=keys, key_id=key_id)
+                records, kept, keys=keys, key_id=key_id, files=singles)
             size = out.tell()
             out.seek(SLOTS_OFFSET + (int(generation) % SLOT_COUNT) * SLOT_BYTES)
             out.write(_pack_slot(generation, offset, length))
@@ -1331,7 +1581,7 @@ def _assemble(destination: Path, *, working: Path | None, rewrite,
             origin.close()
     return Directory(file_id, int(generation), flags, key_id, records,
                      offset, length, size, kept, stamp,
-                     saved_from)
+                     saved_from, files=singles)
 
 
 _A_MESH = {PART_MESH: re.compile(r'(^|/)polyMesh/points(\.gz)?$'),
@@ -1413,6 +1663,8 @@ def _append_save(path: Path, *, working: Path, rewrite,
         try:
             stream.seek(start)
             records, kept = {}, dict(old.kept)
+            shared = _Shared(old.files, keys[old.key_id], old.key_id,
+                             chunk_bytes, unchanged)
             _crash_point('start')
             for part in PARTS:
                 if part in rewrite:
@@ -1423,16 +1675,17 @@ def _append_save(path: Path, *, working: Path, rewrite,
                             files[part], layout)
                     if not files[part] and not folders:
                         continue
-                    offset = stream.tell()
                     try:
                         header, length, count, plain = _write_part(
                             stream, part, files[part], working, layout,
-                            keys[old.key_id], old.key_id, chunk_bytes, stop)
+                            keys[old.key_id], old.key_id, chunk_bytes, stop,
+                            shared)
                     finally:
                         if part == PART_MESH and mesh_read is not None:
                             mesh_read()
-                    records[part] = PartRecord(part, offset, length, header,
-                                               count, plain, _now())
+                    records[part] = PartRecord(
+                        part, stream.tell() - length, length, header, count,
+                        plain, _now(), files=shared.referred)
                     _crash_point(f'part:{part}')
                     for folder, entries in folders.items():
                         held = old.kept.get(folder)
@@ -1441,7 +1694,7 @@ def _append_save(path: Path, *, working: Path, rewrite,
                             held = _write_kept(
                                 stream, folder, entries, working, layout,
                                 keys[old.key_id], old.key_id, chunk_bytes,
-                                unchanged, stop)
+                                unchanged, stop, shared)
                             _crash_point('kept')
                             if held is None:
                                 continue
@@ -1455,13 +1708,14 @@ def _append_save(path: Path, *, working: Path, rewrite,
                 if not _holds_mesh(stream, records, keys):
                     raise MeshKept()
                 stream.seek(end)
+            singles = shared.used([*records.values(), *kept.values()])
             generation = old.generation + 1
             saved_from = _with_folder(old, working)
             offset, length, stamp = _write_directory(
                 stream, {'file_id': old.file_id, 'generation': generation,
                          'flags': old.flags, 'key_id': old.key_id,
                          'folders': saved_from},
-                records, kept, keys=keys, key_id=old.key_id)
+                records, kept, keys=keys, key_id=old.key_id, files=singles)
             size = stream.tell()
             _crash_point('directory')
             _sync(stream)
@@ -1505,13 +1759,15 @@ def _append_save(path: Path, *, working: Path, rewrite,
             raise
     return Directory(old.file_id, generation, old.flags, old.key_id, records,
                      offset, length, size, kept, stamp,
-                     saved_from)
+                     saved_from, files=singles)
 
 
 def dead_bytes(directory: 'Directory') -> int:
     """Bytes of the file that no part or directory of *directory* uses."""
     live = DATA_OFFSET + directory.directory_length + sum(
         record.length for record in directory.streams())
+    if directory.files:
+        live += _SHARED_MARK_BYTES
     return max(0, directory.file_size - live)
 
 
@@ -1594,7 +1850,7 @@ def read_part_entry(path, part: str, name: str, *, keys=None) -> bytes:
             raise ProjectFileError(
                 'missing_part', f'{path.name} holds no {part} part.')
         reader = _PartReader(stream, record.offset, record.length, keys,
-                             record.header)
+                             record.header, directory.files)
         try:
             return reader.read(name)
         finally:
@@ -2152,7 +2408,25 @@ def discard_leftover(home, moved: list | None = None) -> bool:
 
 def _remove_tree(folder: Path) -> None:
     # DP-8183. A path in it may be longer than Windows allows.
-    shutil.rmtree(long_paths.unlimited(folder), ignore_errors=True)
+    folder = long_paths.unlimited(folder)
+    shutil.rmtree(folder, ignore_errors=True)
+    # DP-9690. Everything in it is gone but the folder itself is not: Windows,
+    # or a virus scanner, still has it in hand for a moment. A file that is
+    # open is not waited for.
+    end = time.monotonic() + EMPTY_FOLDER_SECONDS
+    while _only_folders(folder) and time.monotonic() < end:
+        time.sleep(0.02)
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+#: How long an emptied folder is tried again (DP-9690).
+EMPTY_FOLDER_SECONDS = 1.0
+
+
+def _only_folders(folder) -> bool:
+    """Whether *folder* is there and holds no file."""
+    return os.path.isdir(folder) and not any(
+        files for _root, _folders, files in os.walk(folder))
 
 
 #: DP-7457. Without these a folder is not a case. A case written by the
@@ -2418,6 +2692,12 @@ class OpenProject:
                 for name, record in self._directory.parts.items()}
 
     # -- what a save must not do ----------------------------------------- #
+    @property
+    def read_only(self) -> bool:
+        """Whether a save cannot go into the file as it stands: it was
+        opened for reading only, or it is marked so."""
+        return bool(self.reading_only) or _read_only(self.path)
+
     def refusal(self, parts=PARTS, *, files=None,
                 mesh_may_go: bool = False) -> ProjectFileError | None:
         """Why a save into the open file is not made as it is; None when
@@ -2442,6 +2722,8 @@ class OpenProject:
                 f'here, or its disk is not connected. Nothing was saved. Put '
                 f'it back, or use File\u00a0→\u00a0Save case as.'),
                 path=str(self.path))
+        if _read_only(self.path):       # DP-9541: said before, not after
+            return _not_written(PermissionError(), self.path)
         try:
             with _open_for_reading(self.path) as stream:
                 directory = _read_directory(stream, name, self._keys)
@@ -2938,9 +3220,9 @@ def _unpack(path: Path, directory: Directory, working: Path,
     staging.mkdir(parents=True)
     try:
         with _open_for_reading(path) as stream:
-            for record in directory.streams():
+            for record in directory.folders_of():
                 reader = _PartReader(stream, record.offset, record.length,
-                                     keys, record.header)
+                                     keys, record.header, directory.files)
                 try:
                     _refuse_no_room(path, reader.names(), working)
                     reader.extract_all(staging)

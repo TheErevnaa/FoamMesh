@@ -8,6 +8,21 @@ import math
 from dataclasses import dataclass
 
 
+def flat_sentence(bounds) -> str:
+    """DP-9512. What to say of a geometry with no size along one axis, as
+    ``(xmin, xmax, ymin, ymax, zmin, zmax)``; ``''`` for any other."""
+    values = [float(value) for value in bounds or ()]
+    if len(values) != 6 or not all(map(math.isfinite, values)):
+        return ''
+    sizes = [values[at + 1] - values[at] for at in (0, 2, 4)]
+    if min(sizes) != 0 or sum(size > 0 for size in sizes) != 2:
+        return ''
+    return (f'The geometry is flat: it has no size along '
+            f'{"XYZ"[sizes.index(0)]}, so it encloses no volume, and '
+            'snappyHexMesh needs one to mesh. Give it a thickness in the CAD '
+            'program and import it again.')
+
+
 @dataclass(frozen=True)
 class BBox:
     xmin: float

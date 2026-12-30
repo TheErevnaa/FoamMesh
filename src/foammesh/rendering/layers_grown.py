@@ -30,6 +30,9 @@ LEGEND_KEY = 'layersGrown'
 #: The choices of *Colour mesh by*: (key, label).
 SOLID = 'solid'
 LAYERS_GROWN = 'layers_grown'
+FIRST_HEIGHT = 'first_cell_height'
+#: What is painted patch by patch out of the layer report.
+OF_THE_LAYERS = (LAYERS_GROWN, FIRST_HEIGHT)
 #: The volume's exterior, by the section's own choices (`section_colour`).
 VOLUME_CHOICES = (('cell_type', 'Cell type'),
                   ('cell_level', 'Refinement level'),
@@ -39,7 +42,7 @@ VOLUME_CHOICES = (('cell_type', 'Cell type'),
                   ('quality.skewness', 'Quality: Skewness'),
                   ('quality.cellVolume', 'Quality: Cell volume'))
 CHOICES = ((SOLID, 'Solid'), (LAYERS_GROWN, 'Layers grown'),
-           *VOLUME_CHOICES)
+           (FIRST_HEIGHT, 'First cell height'), *VOLUME_CHOICES)
 
 
 def is_volume_choice(key) -> bool:
@@ -64,18 +67,22 @@ def asked(row) -> bool:
             or float(getattr(row, 'layers', 0) or 0) > 0)
 
 
-def plan(rows, actorIds) -> dict:
+def plan(rows, actorIds, key: str = LAYERS_GROWN) -> dict:
     """``actor id -> LayerPaint`` for every patch actor in *actorIds*.
 
     *rows* are the `view_modes.LayerRow`s of the stored report. An actor id is
-    a patch name, or ``region:patch`` on a multi-region mesh.
+    a patch name, or ``region:patch`` on a multi-region mesh. With
+    ``FIRST_HEIGHT`` the value is the height of the cells on the patch.
     """
     byPatch = {str(row.patch): row for row in rows or ()}
     painted = {}
     for actorId in actorIds:
         name = str(actorId).rsplit(':', 1)[-1]
         row = byPatch.get(name)
-        if row is not None and asked(row):
+        if key == FIRST_HEIGHT:
+            painted[actorId] = LayerPaint(
+                name, getattr(row, 'first_height', None))
+        elif row is not None and asked(row):
             painted[actorId] = LayerPaint(
                 name, float(row.layers),
                 max(float(row.requested or 0), float(row.layers)))
@@ -90,9 +97,20 @@ def top(painted) -> float:
                 if p.achieved is not None] or [1.0])
 
 
-def lookup_table(high: float) -> vtkLookupTable:
-    """The standard scale, red where nothing grew."""
+def span(painted, key: str = LAYERS_GROWN) -> tuple:
+    """The two ends of the table for what is *painted*."""
+    if key != FIRST_HEIGHT:
+        return 0.0, top(painted)
+    values = [p.achieved for p in painted.values() if p.achieved is not None]
+    return (min(values), max(values)) if values else (0.0, 1.0)
+
+
+def lookup_table(high: float, low: float | None = None) -> vtkLookupTable:
+    """The standard scale, red where nothing grew; from *low* to *high* in
+    heights, red where the cells are highest."""
     from foammesh.support import colour_standard
+    if low is not None:
+        return colour_standard.lookup_table('layers', low, high)
     # Low coverage is the red end.
     return colour_standard.lookup_table(
         'layers', 0.0, max(float(high), 1.0), worst_is_high=False)
@@ -105,7 +123,10 @@ def colour_of(table: vtkLookupTable, value: float) -> tuple:
     return tuple(rgb)
 
 
-def legend_title() -> str:
+def legend_title(key: str = LAYERS_GROWN) -> str:
+    if key == FIRST_HEIGHT:
+        from foammesh.core import display_unit
+        return f'First cell height ({display_unit.current()})'
     return 'Layers grown'
 
 

@@ -330,6 +330,8 @@ CONTROLS = _register(
                   native_kind=API,
                   note='direction only, normalised; zero is refused')
       for axis in 'xyz'),
+    GmshControl('gmsh/farfield/onePatch', GATE, native_kind=NONE,
+                note='snappyHexMesh only: the padded box as one patch'),
     # DP-9111, DP-9379. The six sides of a box one by one.
     GmshControl('gmsh/farfield/eachSide', RUNNER, 'occ.addBox',
                 native_kind=API,

@@ -5,6 +5,9 @@ have taken the page away by then, and its code runs all the same: "Internal
 C++ object already deleted" in the log. Nobody is there to be told, so that
 answer is dropped. What the code does before it touches the page (the next
 write of a chain) is still done.
+
+DP-9031. The page may still be there and its case closed: it then asks the
+case for its new values and is told that none is open. Dropped as well.
 """
 from __future__ import annotations
 
@@ -20,9 +23,11 @@ def give(answer, *args) -> None:
     try:
         answer(*args)
     except RuntimeError as error:
-        if not of_a_gone_page(answer):
+        if not (getattr(error, 'no_case_is_open', False)
+                or of_a_gone_page(answer)):
             raise
-        logger.debug('an answer came after its page was closed: %s', error)
+        logger.debug('an answer came after its page or its case was closed: '
+                     '%s', error)
 
 
 def of_a_gone_page(answer) -> bool:

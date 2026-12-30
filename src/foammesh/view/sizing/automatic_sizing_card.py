@@ -34,12 +34,16 @@ from foammesh.view.workflow_controls.list_edits import told
 from foammesh.view.workflow_controls.typed_edits import TypedOverStored
 from foammesh.view.widgets.info_hint import InfoHint, with_hint
 
+#: The cells across a body the flow goes round. Gmsh's own field has no
+#: option for it, so it is on the card of both meshers.
+ACROSS_BODY = 'sizing.field.cells_across_body'
 #: Field ids of the card's inputs, in the order they are drawn. The feature
 #: angle is the project's own (shown as text); anisotropic is Gmsh-only.
 INPUT_FIELDS = ('sizing.field.minimum_size', 'sizing.field.bulk_size',
                 'sizing.field.maximum_size', 'sizing.field.gradation',
                 'sizing.field.nodes_per_two_pi',
-                'sizing.field.nodes_per_gap', 'sizing.field.smoothing')
+                'sizing.field.nodes_per_gap', ACROSS_BODY,
+                'sizing.field.smoothing')
 GMSH_ONLY_FIELDS = ('sizing.field.anisotropic',
                     'sizing.field.use_as_background')
 
@@ -187,9 +191,9 @@ class AutomaticSizingCard(TypedOverStored, QFrame):
         self._pending: dict[str, object] = {}
         # M-20. On the Gmsh route the settings are the row's (hMin, hBulk,
         # gradation ... and its Background box = use as background): the
-        # card holds no copy. Only the anisotropic switch, which Gmsh's field
-        # has no option for, stays here.
-        ids = (('sizing.field.anisotropic',)
+        # card holds no copy. Only what Gmsh's field has no option for stays
+        # here: the cells across a body and the anisotropic switch.
+        ids = ((ACROSS_BODY, 'sizing.field.anisotropic')
                if engine_holds(self.engine, *WHEN_GMSH) else INPUT_FIELDS)
         for field_id in ids:
             try:
@@ -593,10 +597,17 @@ class AutomaticSizingCard(TypedOverStored, QFrame):
                        'fields table.').format(row['name'])
         reason = catalogue.TYPES[catalogue.AUTOMATIC_TYPE].refusal
         if reason:
-            text += ' ' + self.tr(
+            # DP-9609. The row's Background box decides whether the mesh
+            # follows the field of Compute; the note never said which.
+            text += ' ' + (self.tr(
                 'This Gmsh cannot run the field itself (it was built '
-                'without p4est), so the row is switched off in the mesh '
-                'run; Compute here still uses its settings.')
+                'without p4est). Background is ticked in the row, so the '
+                'mesh run uses the field made by Compute here.')
+                if row.get('background') else self.tr(
+                'This Gmsh cannot run the field itself (it was built '
+                'without p4est), so the mesh run goes on without it. Tick '
+                'Background in the row to have it use the field made by '
+                'Compute here.'))
         self._say(self.row_note, text)
 
     def _load_inputs(self) -> None:
@@ -710,8 +721,14 @@ class AutomaticSizingCard(TypedOverStored, QFrame):
 
     def _refresh_enablement(self) -> None:
         # DP-7547. An out-of-date field is not applied, as it is not shown.
-        enable_in_place(self.preview_button, self._state == 'ready')
-        enable_in_place(self.apply_button, self._state == 'ready')
+        ready = self._state == 'ready'
+        # DP-9546. Off, each says what it waits for.
+        why = ('' if ready else self.tr(
+            'The field is out of date: press Compute first')
+            if self._state == 'stale' else self.tr('Press Compute first'))
+        for button in (self.preview_button, self.apply_button):
+            enable_in_place(button, ready)
+            button.setToolTip(why)
 
     # -- acting -------------------------------------------------------------- #
 

@@ -25,7 +25,8 @@ from .periodic import PeriodicPlan, derive_periodic_pairs
 from .point_sizes import PointSizes
 from .quality import QualityThresholds, derive_thresholds
 from .size_fields import (SizeFieldPlan, derive_size_fields,
-                          derive_surface_sizes, validate_field_graph)
+                          derive_surface_sizes, field_graph_module,
+                          validate_field_graph)
 from .sizing import (
     GlobalSizing, SizingError, derive_global_sizing, refuse_section_memory,
 )
@@ -1803,6 +1804,33 @@ def curve_size_warnings(curves, sizing) -> tuple[str, ...]:
         for curve in curves if curve.mode == 'size')
 
 
+def sizes_over_the_target(size_fields, curves, volumes, sizing, growth,
+                          options) -> tuple:
+    """DP-9485. The rows that ask for more than the largest size of the mesh.
+
+    ``Mesh.MeshSizeMax`` is the target size (with an outer domain, the size
+    of a cell there; with a row of the Options list, that), and Gmsh cuts
+    every size to it. Returns their names and what is said of them.
+    """
+    largest = float((growth or {}).get('far') or sizing.target_size or 0.0)
+    for row in options.rows:
+        if row[0] == 'Mesh.MeshSizeMax':
+            largest, growth = float(row[2]), None
+    if largest <= 0:
+        return (), ''
+    asked = [
+        *((row.name, row.size_inside) for row in size_fields.fields
+          if row.field_type != 'math_eval'),
+        *((row.name, row.local_size) for row in curves
+          if row.mode == 'size'),
+        *((row.name, row.target_size) for row in volumes
+          if row.included and row.target_size)]
+    over = [name for name, size in asked
+            if float(size or 0.0) > largest * (1.0 + 1e-9)]
+    return over, field_graph_module().over_the_target(
+        over, largest, bool(growth)) if over else ''
+
+
 def derive_curve_controls(rows) -> tuple[CurveControl, ...]:
     derived = []
     for index, row in enumerate(rows or ()):
@@ -2296,6 +2324,16 @@ def derive_from_native(native: dict, *, bbox=None, metadata=None,
     curves = derive_curve_controls(_rows(native.get('curveControls')))
     volumes = derive_volume_controls(_rows(native.get('volumeControls')))
     periodic = derive_periodic_pairs(_rows(native.get('periodicPairs')))
+    over, said = sizes_over_the_target(
+        size_fields, curves, volumes, sizing,
+        farfield.growth or sizing.section_growth, options)
+    if over:
+        # One that cannot be used coarsens nothing.
+        size_fields = replace(size_fields, warnings=(*(
+            text for text in size_fields.warnings
+            if not (text.endswith('coarsen rather than refine') and any(
+                text.startswith(f'size field {name!r} ') for name in over))),
+            said))
     conflicts = farfield_role_conflicts(
         _rows(native.get('volumeControls')), farfield)
     if conflicts and not dimensionality.planar:

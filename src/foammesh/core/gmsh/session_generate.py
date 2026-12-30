@@ -125,6 +125,14 @@ class GenerateController:
         self._held_before: dict = {}
         self._overrides_key = None
         self._override_names: set = set()
+        #: DP-9490: the page's options were sent after those of the list
+        self._overrides_stale = False
+        self._importer_names: set = set()
+        #: DP-9479: ``name -> value`` as the page last sent it
+        self._page_values: dict = {}
+        #: DP-9480: the options the automatic field holds were let go of, to
+        #: be written, and wait to be held again
+        self._hold_lifted = False
         #: DP-7727: the settings the mesh in the session was made with
         self._meshed_with = None
         self._guided = False
@@ -1350,21 +1358,51 @@ class GenerateController:
             row.control, requested, effective, applied=row.applied,
             note=row.note))
 
-    def _remember(self, name: str) -> None:
+    def _remember(self, name: str, storage: str = 'number') -> None:
         """Keep what Gmsh held for *name* before the first write to it."""
         if name in self._held_before or self._session is None:
             return
         try:
-            self._held_before[name] = float(
-                self._session.call('option.getNumber', name))
+            self._held_before[name] = (storage, self._session.call(
+                _GETTERS[storage], name))
         except Exception:                                # noqa: BLE001
             pass
 
     def _give_back(self, name: str) -> None:
-        """Put an option the page or the Options list let go of back."""
-        if name in self._held_before and self._session is not None:
-            self._session.call('option.setNumber', name,
-                               self._held_before[name])
+        """Put an option the page or the Options list let go of back: to the
+        value on the page when a page holds it (DP-9479), else to Gmsh's."""
+        if self._session is None:
+            return
+        storage, value = self._page_values.get(
+            name, self._held_before.get(name, (None, None)))
+        if storage == 'color':
+            self._session.call('option.setColor', name,
+                               *[int(v) for v in value])
+        elif storage == 'string':
+            self._session.call('option.setString', name, str(value))
+        elif storage == 'number':
+            self._session.call('option.setNumber', name, float(value))
+
+    def _lift_hold(self) -> None:
+        """DP-9480. Let go of the options the automatic field holds at 0, so
+        that what is written now is what they come back to; they are held
+        again by :meth:`apply_automatic_field`."""
+        if self._automatic_on and not self._hold_lifted:
+            self._session.call('session.size_field_hold', on=False)
+            self._hold_lifted = True
+
+    def _hold_again(self) -> None:
+        """Hold them, then let the Options list have the last word on them,
+        as it has in a run."""
+        self._session.call('session.size_field_hold', on=True)
+        self._hold_lifted = False
+        self._list_over_the_hold()
+
+    def _list_over_the_hold(self) -> None:
+        if any(name in HELD_BY_THE_FIELD for name in self._override_names):
+            self._apply_override_rows(
+                self._overrides() if self._overrides else '',
+                geometry=False, only=HELD_BY_THE_FIELD)
 
     def _prime_target_unit(self) -> None:
         session = self._session
@@ -1388,10 +1426,16 @@ class GenerateController:
         """Importer options, applied BEFORE the import (batch order)."""
         rows = self.importer_rows(paths)
         self._ledger_import = []
+        text = self._overrides() if self._overrides else ''
+        for name in sorted(self._importer_names
+                           - {key for key, _v in
+                              self._geometry_override_key()}):
+            self._give_back(name)
         for row in rows:
             self._set_row(row, self._ledger_import)
-        text = self._overrides() if self._overrides else ''
-        self._apply_override_rows(text, geometry=True)
+        self._importer_names = {
+            name for name, _storage, _value in
+            self._apply_override_rows(text, geometry=True)}
         self._import_key = self._importer_key(paths)
         return list(self._ledger_import)
 
@@ -1420,12 +1464,15 @@ class GenerateController:
                 return list(self._ledger_page)
         ledger: list = []
         names = set()
+        self._lift_hold()
+        self._page_values = {}
         for row in rows:
-            if row.name and not row.readback and row.storage == 'number':
-                self._remember(row.name)
+            if row.name and not row.readback:
+                self._remember(row.name, row.storage)
+                names.add(row.name)
             self._set_row(row, ledger)
             if row.name and not row.readback:
-                names.add(row.name)
+                self._page_values[row.name] = (row.storage, row.value)
         for name in sorted(self._page_names - names):
             self._give_back(name)
         if recombine and not self._stage_on:
@@ -1451,6 +1498,11 @@ class GenerateController:
         self._page_names = names
         self._ledger_page = ledger
         self._page_key = key
+        # DP-9490. These went over what the Options list and the sizes at
+        # points had set, so both are sent again after them.
+        self._overrides_stale = True
+        if self._point_sizes_key is not None:
+            self._point_sizes_key = ''
         return list(ledger)
 
     def _reimport(self, why: str, *, late: bool = False,
@@ -1594,7 +1646,8 @@ class GenerateController:
         text = self._overrides() if self._overrides else ''
         return self._apply_override_rows(text, geometry=geometry)
 
-    def _apply_override_rows(self, text, *, geometry: bool | None) -> tuple:
+    def _apply_override_rows(self, text, *, geometry: bool | None,
+                             only=None) -> tuple:
         from . import execution
 
         try:
@@ -1603,11 +1656,17 @@ class GenerateController:
         except catalogue.OptionRefusal as error:
             self.warnings.append(str(error))
             return ()
-        self.warnings.extend(warnings)
+        self.warnings.extend(text for text in warnings
+                             if text not in self.warnings)
         session = self._session
         sent = []
         # the ledger keeps the lines of the half this call does not redo
-        if geometry is None:
+        if only is not None:
+            rows = [row for row in rows if row[0] in only]
+            again = {f'gmsh/options/{row[0]}' for row in rows}
+            self._ledger_overrides = [e for e in self._ledger_overrides
+                                      if e['control'] not in again]
+        elif geometry is None:
             self._ledger_overrides = []
         else:
             self._ledger_overrides = [
@@ -1629,6 +1688,7 @@ class GenerateController:
                     note=export_writers.UNIT_HELD_NOTE % {'unit': value}))
                 sent.append((name, storage, value))
                 continue
+            self._remember(name, storage)
             try:
                 if storage == 'color':
                     session.call('option.setColor', name,
@@ -1640,7 +1700,6 @@ class GenerateController:
                     effective = session.call('option.getString', name)
                     requested = value
                 else:
-                    self._remember(name)
                     session.call('option.setNumber', name, float(value))
                     effective = session.call('option.getNumber', name)
                     requested = value
@@ -1657,24 +1716,26 @@ class GenerateController:
     def apply_overrides_if_changed(self) -> tuple:
         """The Options-panel values, re-sent when the stored text changed.
 
-        An option the panel no longer lists goes back to Gmsh's own default; a
-        ``Geometry.*`` change after the import re-imports (see
+        An option the panel no longer lists goes back to the value on the
+        page, or to Gmsh's own default; a ``Geometry.*`` change after the import re-imports (see
         :meth:`ensure_geometry`), the others apply now.
         """
         text = self._overrides() if self._overrides else ''
         # DP-6546: a changed saved default re-sends too, as a changed text does
         key = (text, _startup_key())
-        if key == self._overrides_key:
+        if key == self._overrides_key and not self._overrides_stale:
             return ()
-        first = self._overrides_key is None
-        self._overrides_key = key
+        if (key == self._overrides_key and not self._override_names):
+            self._overrides_stale = False
+            return ()                                       # nothing listed
+        self._overrides_key, self._overrides_stale = key, False
+        self._lift_hold()
         sent = self._apply_override_rows(text, geometry=False)
         self._override_rows = tuple(
             (name, repr(value)) for name, _storage, value in sent)
         names = {name for name, _storage, _value in sent}
-        if not first:
-            for name in sorted(self._override_names - names):
-                self._give_back(name)
+        for name in sorted(self._override_names - names):
+            self._give_back(name)
         self._override_names = names
         return sent
 
@@ -1765,16 +1826,19 @@ class GenerateController:
         directory = (wanted or {}).get('directory')
         key = (directory, (wanted or {}).get('key'))
         if key == self._automatic_key and (bool(directory) == self._automatic_on):
+            if self._automatic_on and self._hold_lifted:
+                self._hold_again()
             return {}
         if directory:
             directory = self._session.runtime_path(directory)
             result = self._session.call('session.size_field',
                                         directory=str(directory),
                                         octree=bool(wanted.get('octree')))
-            self._automatic_on = True
+            self._automatic_on, self._hold_lifted = True, False
+            self._list_over_the_hold()
         elif self._automatic_on:
             result = self._session.call('session.size_field_off')
-            self._automatic_on = False
+            self._automatic_on = self._hold_lifted = False
         else:
             result = {}
         self._automatic_key = key
@@ -2097,6 +2161,9 @@ class GenerateController:
         if whole or stage.action in self.PASSES:
             for texts in self._standing.values():
                 said.extend(texts)
+        if self._automatic_on:                                      # DP-9609
+            from .field_catalogue import with_the_field_of_foammesh
+            said = with_the_field_of_foammesh(said)
         stage.notes = tuple(dict.fromkeys((*stage.notes, *said)))
 
     def run(self, action_id: str, values: dict | None = None, *,
@@ -3027,6 +3094,25 @@ class GenerateController:
                 self._builder.take_stored_steps()
             return self._builder
 
+    def build_steps(self) -> list:
+        """DP-9569. The steps of the build, without waiting for the session:
+        it may be starting, or meshing, on another thread."""
+        from . import geometry_build
+
+        builder = self._builder
+        return (geometry_build.load_steps(self.case_path)
+                if builder is None else list(builder.steps))
+
+    def build_moved(self) -> None:
+        """DP-9505. The build of the project got a step, or lost one, without
+        Gmsh: the next look at the model makes it again."""
+        self._model_blank = None
+        self._pick_snapshot = self._bodies_snapshot = None
+        if self._builder is not None:
+            self._builder.take_stored_steps()
+            self._builder.keep_steps()
+            self._builder._model_changed()               # noqa: SLF001
+
     def _model_restarted(self) -> None:
         """A kernel change emptied the model (DP-5730).
 
@@ -3784,6 +3870,12 @@ def _startup_key() -> tuple:
         return (('refused', str(error)),)
 
 
+#: The session's reader of an option, by how it is stored.
+_GETTERS = {'number': 'option.getNumber', 'string': 'option.getString',
+            'color': 'option.getColor'}
+#: The options the automatic size field holds at 0 (``sizefield_consumer_v1``).
+HELD_BY_THE_FIELD = ('Mesh.MeshSizeExtendFromBoundary',
+                     'Mesh.MeshSizeFromPoints', 'Mesh.MeshSizeFromCurvature')
 #: DP-6545. The roles ``stages/roles.py`` embeds in a volume.
 #: ``Mesh.SubdivisionAlgorithm`` of "Split every cell about its centre".
 BARYCENTRIC = CELL_SHAPE['barycentric']

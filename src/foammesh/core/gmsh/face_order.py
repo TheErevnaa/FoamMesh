@@ -25,6 +25,9 @@ _MOST = 1500
 _SAME = 1e-7
 #: Between the turns of two large faces that cover each other.
 _STEP = 1e-7
+#: The most pairs of small faces that are looked at, and how many at a time:
+#: some 10 s for a drawing of a very large mesh.
+_PAIRS, _AT_ONCE = 60_000_000, 2048
 
 
 def put_in_order(scene, drawn) -> None:
@@ -46,6 +49,13 @@ def put_in_order(scene, drawn) -> None:
     starts = np.cumsum([0] + [len(xy) for _i, xy, _d, _f in blocks])
     large = np.flatnonzero(size > _LARGE)
     large = np.sort(large[np.argsort(-size[large], kind='stable')[:_MOST]])
+    small = np.ones(len(index), bool)
+    small[large] = False
+    settled = _settle_small(blocks, starts, small, index, turn)
+    for row in np.flatnonzero(settled != turn):
+        at = index[row]
+        scene.polygons[at] = (float(settled[row]), *scene.polygons[at][1:])
+    turn = settled
     faces = []
     for at in large:
         block = np.searchsorted(starts, at, side='right') - 1
@@ -57,8 +67,6 @@ def put_in_order(scene, drawn) -> None:
     for face, new in zip(faces, turns):
         scene.polygons[face.index] = (new, *scene.polygons[face.index][1:])
     if faces:
-        small = np.ones(len(index), bool)
-        small[large] = False
         _place_small(scene, faces, turns, blocks, starts, small, index, turn)
     _place_lines(scene, faces, turns)
     _place_points(scene, faces, turns)
@@ -101,6 +109,138 @@ class _Face:
         for corner, inward in self.sides:
             some = some[(xy[some] - corner) @ inward > -slack]
         return some
+
+
+class _Small:
+    """The small faces of one block, as arrays: their corners on the screen,
+    and the plane each lies in."""
+
+    def __init__(self, xy, depth, rows, index, turn):
+        self.rows, self.index, self.turn = rows, index, turn
+        self.xy = xy
+        self.low, self.high = xy.min(axis=1), xy.max(axis=1)
+        self.near, self.far = depth.min(axis=1), depth.max(axis=1)
+        self.middle = np.column_stack([xy.mean(axis=1), depth.mean(axis=1)])
+        whole = np.dstack([xy, depth]) - self.middle[:, None]
+        normal = np.cross(whole, np.roll(whole, -1, axis=1)).sum(axis=1)
+        self.area = normal[:, 2] / 2                # its sign: which way round
+        self.slope = -normal[:, :2] / np.where(
+            abs(normal[:, 2:]) < 1e-9, np.inf, normal[:, 2:])
+        # The middle, the corners and the middles of the sides, pulled in a
+        # little.
+        rim = np.concatenate([whole, (whole + np.roll(whole, -1, axis=1)) / 2],
+                             axis=1)[..., :2]
+        self.spots = self.middle[:, None, :2] + np.concatenate(
+            [0 * rim[:, :1], .9 * rim], axis=1)
+
+    def depth_at(self, some, spots):
+        """At the places *spots* (n, m, 2) in the planes of the faces *some*."""
+        return self.middle[some, 2, None] + np.einsum(
+            'nmi,ni->nm', spots - self.middle[some, None, :2],
+            self.slope[some])
+
+    def holds(self, some, spots):
+        """Which of the places *spots* (n, m, 2) are in the faces *some*."""
+        corners = self.xy[some]
+        inside = np.ones(spots.shape[:2], bool)
+        way = np.sign(self.area[some])[:, None]
+        for here, there in zip(np.moveaxis(corners, 1, 0), np.moveaxis(
+                np.roll(corners, -1, axis=1), 1, 0)):
+            run, away = (there - here)[:, None], spots - here[:, None]
+            inside &= way * (run[..., 0] * away[..., 1]
+                             - run[..., 1] * away[..., 0]) >= 0
+        return inside
+
+
+def _boxes(low, high, cell, across):
+    """``(cell of the screen, face)`` for each cell a face is in."""
+    first, last = (low // cell).astype(int), (high // cell).astype(int)
+    wide = last - first + 1
+    count = wide[:, 0] * wide[:, 1]
+    face = np.repeat(np.arange(len(low)), count)
+    step = np.arange(count.sum()) - np.repeat(count.cumsum() - count, count)
+    return ((first[face, 1] + step // wide[face, 0]) * across
+            + first[face, 0] + step % wide[face, 0]), face
+
+
+def _settle_small(blocks, starts, small, index, turn):
+    """DP-8667. The turns of the small faces, with those of one body put
+    before or behind the faces of another that they cover.
+
+    By their middles alone, paint a little behind a slanted surface was before
+    the faces beside the one it is under, and came out over them. The faces of
+    the block with fewer of them are moved, between those behind and those
+    before them where both are. Large faces are seen to elsewhere.
+    """
+    groups = []
+    for start, (_first, xy, depth, forward) in zip(starts, blocks):
+        rows = np.flatnonzero(small[start:start + len(xy)])
+        good = np.isfinite(xy[rows]).all(axis=(1, 2)) & np.isfinite(
+            depth[rows]).all(axis=1)
+        rows = rows[good & (xy[rows].max(axis=1) >= 0).all(axis=1)]
+        if len(rows):
+            groups.append(_Small(xy[rows].astype(float),
+                                 depth[rows].astype(float) + forward,
+                                 start + rows, index[start + rows],
+                                 turn[start + rows]))
+    turn, left = turn.copy(), _PAIRS
+    groups.sort(key=lambda group: -len(group.rows))
+    for at, group in enumerate(groups[1:], 1):
+        far = np.full(len(group.rows), np.inf)
+        near = np.full(len(group.rows), -np.inf)
+        for other in groups[:at]:
+            left = _hold_against(group, other, far, near, left)
+        moved = (far > near) & (np.isfinite(far) | np.isfinite(near))
+        group.turn = np.where(moved, np.clip(
+            group.turn, near + _STEP / 2, far - _STEP / 2), group.turn)
+        turn[group.rows] = group.turn
+    return turn
+
+
+def _hold_against(group, other, far, near, left) -> int:
+    """Take in *far* the turn of the first face of *other* to be drawn over
+    which each face of *group* lies, in *near* of those it is under. *left*: how many
+    pairs may still be looked at."""
+    cell = max(4.0, float(np.percentile(np.ptp(other.xy, axis=1), 90)))
+    across = int(max(group.high[:, 0].max(), other.high[:, 0].max())
+                 // cell) + 2
+    low = [np.maximum(some.low, 0) for some in (group, other)]
+    places, whose = _boxes(low[1], np.maximum(other.high, 0), cell, across)
+    order = np.argsort(places, kind='stable')
+    places, whose = places[order], whose[order]
+    for start in range(0, len(group.rows), _AT_ONCE):
+        if left <= 0:
+            break
+        here = slice(start, start + _AT_ONCE)
+        mine, who = _boxes(low[0][here], group.high[here], cell, across)
+        first = np.searchsorted(places, mine)
+        count = np.searchsorted(places, mine, side='right') - first
+        left -= int(count.sum())
+        step = np.arange(count.sum()) - np.repeat(
+            count.cumsum() - count, count)
+        a = np.repeat(who, count) + start
+        b = whose[np.repeat(first, count) + step]
+        meet = ((group.low[a] < other.high[b]) & (group.high[a] > other.low[b])
+                ).all(axis=1)
+        a, b = np.unique(np.column_stack([a[meet], b[meet]]), axis=0).T \
+            if meet.any() else (a[:0], b[:0])
+        # Those that are farther at every place come in the right order.
+        apart = np.where(group.near[a] > other.far[b], 1,
+                         np.where(group.far[a] < other.near[b], -1, 0))
+        spots = np.concatenate([group.spots[a], other.spots[b]], axis=1)
+        inside = group.holds(a, spots) & other.holds(b, spots)
+        meets = inside.any(axis=1)
+        a, b, spots, inside, apart = (
+            some[meets] for some in (a, b, spots, inside, apart))
+        gap = group.depth_at(a, spots) - other.depth_at(b, spots)
+        # Where they go through each other, by the most of what they share.
+        gap = np.where(inside, gap, 0).sum(axis=1) / inside.sum(axis=1)
+        same = abs(gap) < _SAME
+        over = np.where(apart != 0, apart < 0, np.where(
+            same, group.index[a] > other.index[b], gap < 0))
+        np.minimum.at(far, a[over], other.turn[b[over]])
+        np.maximum.at(near, a[~over], other.turn[b[~over]])
+    return left
 
 
 def _place(faces) -> list:

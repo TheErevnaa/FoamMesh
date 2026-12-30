@@ -1,6 +1,7 @@
 """Build, run, stream, and persist structured ``checkMesh`` reports."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -14,7 +15,8 @@ from foammesh.core.jobs import JobManager, JobRequest, JobResult, JobStatus
 from foammesh.support.utils import replace_retrying
 
 from .checkmesh_parser import CheckMeshResult, parse_checkmesh
-from .failed_cells import discover_check_surfaces, discover_set_details
+from .failed_cells import (
+    discover_check_surfaces, discover_set_details, flat_cells_outside_layers)
 
 
 def _now() -> str:
@@ -596,15 +598,19 @@ class MeshCheckRun:
 
 class MeshCheckService:
     def __init__(self, jobs: JobManager | None = None, *, utility: str = 'checkMesh',
-                 help_text: str | None = None, launcher=None):
+                 help_text: str | None = None, launcher=None,
+                 profile: CheckMeshProfile | None = None):
         self._jobs = jobs or JobManager()
         self._utility = utility
         self._profile = (CheckMeshProfile.from_help(help_text)
-                         if help_text is not None else CheckMeshProfile())
+                         if help_text is not None
+                         else profile or CheckMeshProfile())
         self._launcher = launcher
 
     async def run(self, case_path: str | Path, *, request: CheckMeshRequest | None = None,
-                  on_line=None) -> MeshCheckRun:
+                  on_line=None, judge=None) -> MeshCheckRun:
+        """Run checkMesh and file its result. *judge* is given the case and
+        the result before it is filed, on a worker thread."""
         case = Path(case_path)
         mesh = case / 'constant' / 'polyMesh'
         try:
@@ -649,6 +655,10 @@ class MeshCheckService:
             from .check_stopped import settle_job
 
             settle_job(result, job)                             # DP-8911
+        if judge is not None:
+            await asyncio.to_thread(judge, case, result)
+        if result.layers is None:
+            result.layers = _layers_of(case)
         sets = tuple(discover_set_details(case))
         result.reported_sets[:] = dict.fromkeys(
             (*result.reported_sets, *(item['name'] for item in sets)))
@@ -700,6 +710,8 @@ class MeshCheckService:
             (*result.reported_sets, *(item['name'] for item in sets)))
         if result.layers is None:
             result.layers = _layers_of(case)
+            if result.layers and result.layers['grown'] and not mesh_source:
+                result.layers['flatOutside'] = flat_cells_outside_layers(case)
         report = QualityReport(
             result=result, mesh_fingerprint=fingerprint_digest,
             checked_at=_now(), command=command, log_path=log_path, sets=sets,

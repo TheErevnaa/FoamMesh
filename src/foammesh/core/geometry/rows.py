@@ -82,6 +82,17 @@ def freed_note(names) -> str:
             'side was deleted.').format(', '.join(names))
 
 
+def refuse_volume_surface(data, ids) -> None:
+    """Raise :class:`VolumeSurfaceError` where one of *ids* is a surface of a
+    volume that is not among them."""
+    rows = {str(key): row for key, row in data.getElements(GEOMETRY).items()}
+    wanted = [str(key) for key in ids]
+    for key in wanted:
+        parent = _parent(rows[key])
+        if parent in rows and parent not in wanted:
+            raise VolumeSurfaceError(key, parent)
+
+
 def remove_geometry(data, ids, freed: list | None = None) -> list[str]:
     """Remove rows *ids* from *data*; a volume takes its surfaces with it.
 
@@ -94,10 +105,7 @@ def remove_geometry(data, ids, freed: list | None = None) -> list[str]:
     rows = {str(key): row for key, row in data.getElements(GEOMETRY).items()}
     wanted = [str(key) for key in ids]
     volumes = [key for key in wanted if _is_volume(rows[key])]
-    for key in wanted:
-        parent = _parent(rows[key])
-        if parent in rows and parent not in volumes:
-            raise VolumeSurfaceError(key, parent)
+    refuse_volume_surface(data, wanted)
     if freed is not None:
         shared = _shared_faces(data, rows, volumes)
         freed += _let_go(data, {face: volume for face, volume

@@ -92,7 +92,8 @@ class FluentMeshExportService:
             return FluentExportRun(job, None)
         output = case / expected
         from foammesh.core.import_export.fluent_zones import (
-            FluentZonesError, write_boundary_types, write_cell_zones)
+            FluentZonesError, pair_notes, write_boundary_types,
+            write_cell_zones)
         try:
             await asyncio.to_thread(write_boundary_types, output, purposes)
             said = await asyncio.to_thread(
@@ -101,6 +102,10 @@ class FluentMeshExportService:
         except (OSError, ValueError, FluentZonesError) as error:
             said = [f'The cell zones of the mesh are not in the Fluent file, '
                     f'which has one volume: {error}.']
+        try:
+            said = [*said, *pair_notes(classify_case(case).poly_mesh_path)]
+        except (OSError, ValueError):
+            pass            # the patches are named by the general line
         if destination is not None:
             output = await asyncio.to_thread(
                 _move_out, output, Path(destination).absolute())

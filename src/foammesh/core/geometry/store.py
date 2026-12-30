@@ -91,6 +91,28 @@ def is_cad_entry(entry) -> bool:
     return bool(entry.get('cad_artifact')) and not entry.get('cad_superseded_by')
 
 
+def flat_section_axis(entries) -> str | None:
+    """The axis (``x``, ``y`` or ``z``) every import is flat along, or ``None``.
+
+    CAD faces in one plane square to an axis are a section, which Gmsh meshes
+    in 2D. Such a model encloses no volume, so it has no 3D mesh.
+    """
+    boxes = []
+    for entry in entries or ():
+        box = entry.get('bbox') or ()
+        if not is_cad_entry(entry) or len(box) != 6:
+            return None
+        boxes.append([float(value) for value in box])
+    if not boxes:
+        return None
+    low = [min(box[2 * at] for box in boxes) for at in range(3)]
+    high = [max(box[2 * at + 1] for box in boxes) for at in range(3)]
+    extents = [b - a for a, b in zip(low, high)]
+    # A flat face is as thick as the rounding of its corners.
+    flat = [at for at in range(3) if extents[at] <= 1e-6 * max(extents)]
+    return 'xyz'[flat[0]] if len(flat) == 1 else None
+
+
 #: The operation (and the ``cad_superseded_by`` mark) of the explicit
 #: 'Convert CAD to surface' button on the Geometry step (Plan 42 SG22 Q1).
 CONVERT_OPERATION = 'geometry.cad.convert_to_surface'
@@ -1175,16 +1197,41 @@ def _edges_of_bodies(entry, wanted, bodies) -> set:
     return found
 
 
+def surface_of(entry):
+    """The surface of *entry*. One whose file named no piece is marked so for
+    as long as nobody has given a piece another name (DP-9466)."""
+    polydata = import_surface(entry['artifact']).surfaces[0].polydata
+    mark_unnamed_pieces(polydata, entry)
+    return polydata
+
+
+def mark_unnamed_pieces(polydata, entry) -> None:
+    from .diagnostics.checks import UNNAMED_PIECES
+
+    marks = getattr(polydata, 'GetFieldData', lambda: None)()
+    if marks is None:
+        return
+    marks.RemoveArray(UNNAMED_PIECES)
+    given = set(entry.get('unnamed_pieces') or ())
+    if given and given.issuperset(
+            str(patch.get('name')) for patch in entry.get('patches') or ()):
+        from vtkmodules.vtkCommonCore import vtkIntArray
+        mark = vtkIntArray()
+        mark.SetName(UNNAMED_PIECES)
+        marks.AddArray(mark)
+
+
 def _stray_fragments(entry, seams) -> int:
     """How many small shells of *entry* have no edge on *seams*: the pieces a
     body is left in by its interfaces are no stray ones (DP-8268)."""
-    import numpy as np
     from vtkmodules.util.numpy_support import vtk_to_numpy
     from vtkmodules.vtkFiltersCore import vtkPolyDataConnectivityFilter
 
+    from .diagnostics.checks import shells_and_fragments
+
+    source = surface_of(entry)
     connectivity = vtkPolyDataConnectivityFilter()
-    connectivity.SetInputData(
-        import_surface(entry['artifact']).surfaces[0].polydata)
+    connectivity.SetInputData(source)
     connectivity.SetExtractionModeToAllRegions()
     connectivity.ColorRegionsOn()
     connectivity.Update()
@@ -1192,11 +1239,7 @@ def _stray_fragments(entry, seams) -> int:
     if not surface.GetNumberOfCells():
         return 0
     shell = vtk_to_numpy(surface.GetPointData().GetArray('RegionId'))
-    first = vtk_to_numpy(
-        surface.GetPolys().GetConnectivityArray()).reshape(-1, 3)[:, 0]
-    sizes = np.bincount(shell[first])
-    small = set(np.flatnonzero((sizes > 0) & (sizes < max(
-        10, int(surface.GetNumberOfCells() * .001)))).tolist())
+    small = set(shells_and_fragments(source).details['stray'])
     on_seam = {point for edge in seams for point in edge}
     for index, point in enumerate(vtk_to_numpy(
             surface.GetPoints().GetData())):
@@ -2371,12 +2414,20 @@ class GeometryArtifactStore:
         # branch above the artifact is the user's bytes and the polydata is
         # what the reader kept, and the difference between them is what the
         # mesher will be handed and nothing had ever counted.
-        health = assess(result.surfaces[0].polydata, budget=budget,
-                        source_file=destination)
         fingerprint = self.entry_fingerprint({'artifact': str(destination)})
         patch_uuid = str(uuid4())
         patches, regions = self._solid_records(
             result.surfaces[0], shown, source=source, name=source.stem)
+        from .diagnostics.checks import UNNAMED_PIECES
+        # DP-9466. Names made up here for the pieces of a file without names
+        # do not say that somebody meant each piece as a surface.
+        unnamed = ([str(item['name']) for item in patches or ()]
+                   if surface.polydata.GetFieldData().HasArray(
+                       UNNAMED_PIECES) else [])
+        mark_unnamed_pieces(result.surfaces[0].polydata, {
+            'unnamed_pieces': unnamed, 'patches': patches})
+        health = assess(result.surfaces[0].polydata, budget=budget,
+                        source_file=destination)
         # DP-64. Off the artifact that was written, not off the file that was
         # picked. `result` is the re-read of `destination` wherever anything
         # was rewritten, so this is the file's own answer rather than a second
@@ -2434,12 +2485,33 @@ class GeometryArtifactStore:
             entry['regions'] = regions
         elif in_own_letters != written_name:
             entry['source_ref']['shown_name'] = in_own_letters
+        if unnamed:
+            entry['unnamed_pieces'] = unnamed
         if notes:
             entry['import_notes'] = notes
         entries = self.entries()
         entries.append(entry)
         self._save(entries)
         return entry
+
+    def already_there(self, entry) -> list[str]:
+        """The names of the geometries that hold what *entry*, just imported,
+        holds, in the same place: its file is in the case a second time. One
+        that was moved since is another part made from the same file."""
+        def first(item) -> str:
+            made = item.get('revisions') or [item]
+            return str(made[0].get('fingerprint') or '')
+
+        box = entry.get('bbox')
+        if not first(entry) or not box:
+            return []
+        reach = 1e-6 * max(high - low for low, high in zip(box[::2], box[1::2]))
+        return [str(item.get('name')) for item in self.entries()
+                if item.get('geometry_id') != entry.get('geometry_id')
+                and first(item) == first(entry)
+                and len(item.get('bbox') or ()) == len(box)
+                and all(abs(one - other) <= reach
+                        for one, other in zip(item['bbox'], box))]
 
     def remembered_override(self, source) -> dict | None:
         """Plan 54 T4. The deflection the last import of *source* carried.
@@ -2839,8 +2911,7 @@ class GeometryArtifactStore:
 
     def diagnostics_of(self, item, target_cell_size, engine) -> dict:
         """The diagnostics of one entry, read and graded here and now."""
-        imported = import_surface(item['artifact'])
-        polydata = imported.surfaces[0].polydata
+        polydata = surface_of(item)
         health = assess(polydata, target_cell_size=target_cell_size,
                         source_file=item['artifact'], engine=engine)
         # DP-396. A conjugate assembly's merged surface cannot close where
@@ -4663,6 +4734,14 @@ class GeometryArtifactStore:
                 stopped = True
                 break
             output, changes = execute_action(polydata, action_id, params)
+            for piece in changes.get('regions_dropped') or ():
+                named = self._patch_solid_names(entry)
+                shown = {self._face_number(member): str(record.get('name'))
+                         for record in entry.get('patches') or ()
+                         for member in record.get('members') or [record]}
+                piece['surfaces'] = sorted({
+                    shown.get(face) or named.get(face) or str(entry['name'])
+                    for face in piece.get('faces') or [None]})
             elapsed = time.perf_counter() - started
             timeout = float(params.get('timeout_per_action_s', 600))
             if timeout < 30:
@@ -5373,6 +5452,7 @@ class GeometryArtifactStore:
                 'deviation_budget': report['smoothing_deviation_budget'],
                 'patch_transfer': report['patch_transfer'],
                 'new_skin_fraction': report['new_skin_fraction'],
+                'volume': report.get('volume'),
                 'warnings': list(report.get('warnings', ())),
                 'triangle_count': int(coarse.GetNumberOfCells())},
         }
@@ -5476,7 +5556,9 @@ class GeometryArtifactStore:
         imported = import_surface(entry['artifact'])
         if not imported.surfaces:
             raise ValueError('geometry artifact contains no readable surfaces')
-        return imported.surfaces[0].polydata
+        polydata = imported.surfaces[0].polydata
+        mark_unnamed_pieces(polydata, entry)
+        return polydata
 
     @staticmethod
     def _require_known_unit(unit: str | None) -> None:
@@ -5548,6 +5630,14 @@ class GeometryArtifactStore:
         from vtkmodules.vtkIOGeometry import vtkOBJWriter, vtkSTLWriter
         if destination.suffix.lower() == '.stl':
             from foammesh.core.geometry.cad.surface_split import face_id_range
+            from .exact_points import far_and_exact
+            if face_id_range(polydata) is None and far_and_exact(polydata):
+                # DP-9467. The other writer keeps six digits of a point.
+                GeometryArtifactStore._write_named_solid_stl(
+                    polydata, destination, names={
+                        0: next(iter((names or {}).values()),
+                                destination.stem)})
+                return
             if face_id_range(polydata) is not None:
                 # A CAD import keeps one patch per face, and snappy resolves
                 # those patches by solid name inside the STL. vtkSTLWriter emits
@@ -5588,7 +5678,9 @@ class GeometryArtifactStore:
         points = polydata.GetPoints()
         grouped: dict[int, list[int]] = {}
         for cell_id in range(polydata.GetNumberOfCells()):
-            grouped.setdefault(int(face_ids.GetTuple1(cell_id)), []).append(cell_id)
+            grouped.setdefault(
+                0 if face_ids is None else int(face_ids.GetTuple1(cell_id)),
+                []).append(cell_id)
         temporary = destination.with_suffix(destination.suffix + '.solids')
         with temporary.open('w', encoding='utf-8') as stream:
             # DP-486. A negative id marks cells a repair created (a filled

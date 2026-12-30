@@ -47,6 +47,7 @@ class RecentFilesMenu(QObject):
             self._addClearAction()
         else:
             empty = self._root.addAction(self.tr('No recent cases'))
+            empty.setObjectName('actionNoRecentCases')
             empty.setEnabled(False)
 
     def addRecentest(self, path):
@@ -75,6 +76,7 @@ class RecentFilesMenu(QObject):
     def _addClearAction(self):
         self._root.addSeparator()
         clear = self._root.addAction(self.tr('Clear recent'))
+        clear.setObjectName('actionClearRecent')
         clear.triggered.connect(self.clearRequested)
 
     def updateRecentest(self, path):

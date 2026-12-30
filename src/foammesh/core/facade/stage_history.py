@@ -36,6 +36,7 @@ import os
 import logging
 import shutil
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from foammesh.core.jobs import stage_inputs
@@ -71,6 +72,7 @@ GEOMETRY_STEPS = {
     'geometry.repair.rollback': 'Restore geometry revision',
     'geometry.wrap.apply': 'Wrap geometry',
     'geometry.rename': 'Rename geometry',
+    'geometry.rename_many': 'Rename boundaries',
     'geometry.patches.rename': 'Rename boundary',
     'geometry.patches.merge': 'Merge boundaries',
     'geometry.patches.split': 'Split boundary',
@@ -576,6 +578,8 @@ def _restore_documents(session, store, action: dict) -> None:
     if documents is not None:
         store.restore_documents(documents.get('tasks'), documents.get('publications'))
         settle_old_layers_skip(session)
+        if action['stage'] == 'blockMesh':
+            store.open_after_mesh_of(snapshots.STAGE_TASKS['blockMesh'])
     restore_layers(session.case_path, action['revision'], action['stage'])
     restore_strips(session.case_path, action['revision'], action['stage'])
     restore_check(session.case_path, action['revision'], action['stage'])
@@ -594,7 +598,7 @@ def restore_layers(case_path, revision: str, stage: str) -> None:
 
 
 def steps_of_restored_mesh(session, store, documents: dict,
-                           stage: str = '') -> None:
+                           stage: str = '', before: tuple = ()) -> None:
     """DP-7958. The steps after *Restore previous mesh* put a mesh back.
 
     *documents* are the step states kept with that mesh, ``{}`` for none, and
@@ -602,7 +606,8 @@ def steps_of_restored_mesh(session, store, documents: dict,
     on holds the states from before that run, so the stage is recorded as the
     run would have, and what the stages after it left is out of date. The
     settings are the person's and stay: a step set otherwise since is out of
-    date too.
+    date too. *before* are the states as they were, for a mesh kept without
+    its own (DP-9524: they were opened while it was put back).
     """
     from .mesher_results import _stale_steps
 
@@ -611,6 +616,8 @@ def steps_of_restored_mesh(session, store, documents: dict,
         store.restore_documents(documents['tasks'],
                                 documents.get('publications'))
         settle_old_layers_skip(session)
+    elif before:
+        store.restore_documents(*before)
     task_id = snapshots.STAGE_TASKS.get(stage)
     if task_id and any(task.task_id == task_id
                        for task in store.descriptor.ordered_tasks()):
@@ -654,8 +661,38 @@ def _apply_stage(session, store, action: dict, direction: str) -> bool:
     return True
 
 
+@contextmanager
+def steps_open(session, store, task_id: str | None = None):
+    """DP-9524. The steps from *task_id* on are to run again while the mesh of
+    the case is exchanged; the caller writes the states of the new one after.
+
+    They were written last only: a program that ended in between, or a file in
+    use, left the other mesh with every step done. A failure that left the
+    mesh as it was puts the states back.
+    """
+    if store is None:                       # a case with no mesher chosen
+        yield
+        return
+    before = store.document_texts()
+    mesh = _mesh_stamp(session)
+    try:
+        store.open_from(task_id)
+        yield
+    except BaseException:
+        if _mesh_stamp(session) == mesh:
+            store.restore_documents(*before)
+        raise
+
+
 def put_stage_in_place(session, store, action: dict, *, leave=None) -> None:
     keep_reached_states(session, store)
+    states = store.document_texts()
+    with steps_open(session, store, None if action.get('no_mesh') else
+                    snapshots.STAGE_TASKS.get(action['stage'])):
+        _put_in_place(session, store, action, states, leave)
+
+
+def _put_in_place(session, store, action, states, leave) -> None:
     from foammesh.core.case import record_generated_mesh
     from foammesh.core.case.project_files import mesh_replacement
     from foammesh.core.jobs.run_records import discard_decomposition
@@ -680,6 +717,8 @@ def put_stage_in_place(session, store, action: dict, *, leave=None) -> None:
             leave()
         record_generated_mesh(case, provenance={
             'generated_by': f"snappy:{action['stage']}"})
+    if read_documents(case, action['revision'], action['stage']) is None:
+        store.restore_documents(*states)        # none were kept with it
     _restore_documents(session, store, action)
 
 
@@ -853,14 +892,23 @@ def _mesh_named(session) -> dict | None:
     return dict(companion, undo=action)
 
 
+def _task_of(companion: dict, action: dict) -> str | None:
+    """DP-9025. The step of the workflow a step of the history is about."""
+    if companion.get('kind', 'stage') == 'stage':
+        return None if action.get('no_mesh') else snapshots.STAGE_TASKS.get(
+            action.get('stage'))
+    return companion.get('task_id')
+
+
 async def step(session, direction: str, count: int,
-               moved: set | None = None) -> int:
+               moved: set | None = None, reached: dict | None = None) -> int:
     """Take *count* steps back (``'undo'``) or forward (``'redo'``).
 
     Returns how many were taken. A step that moves more than the settings
     restores it first, off the owner loop; the history only moves once that
     has worked. ``moved``, when given, receives the kinds of step taken, and
     ``'loaded_mesh'`` when a loaded mesh was replaced and kept (DP-7830).
+    ``reached`` receives the ``task`` the last of them is about (DP-9025).
     """
     from .domain_operations import _follow_new_names, _names_to_follow
     from .facade import (_follow_history, _referenced_geometry_ids,
@@ -904,6 +952,8 @@ async def step(session, direction: str, count: int,
                     f'{"undone" if direction == "undo" else "redone"}: {error}',
                     details={'reason': reason, 'label': label}) from error
             kinds.add(companion.get('kind', 'stage'))
+            if reached is not None and _task_of(companion, action):
+                reached['task'] = _task_of(companion, action)
             if moves:
                 kinds.add('geometry')
             if companion.get('kind', 'stage') == 'stage':
@@ -1141,19 +1191,24 @@ def manifest_artifacts(text: str | None) -> set[str]:
 
 
 def record_geometry_step(session, operation: str, before: str | None,
-                         after: str | None, mark: int) -> bool:
+                         after: str | None, mark: int, *,
+                         build=None) -> bool:
     """Add the geometry operation that just ran to the undo history.
 
     Nothing is recorded when the manifest did not change: such an operation
     moved no geometry (a refused edit, a preview) and its settings commits, if
-    any, remain steps of their own.
+    any, remain steps of their own. *build*: the matrix by which what Build
+    solid made went along (DP-9505).
     """
     if before == after or operation not in GEOMETRY_STEPS:
         return False
     session.state.record_step(
         GEOMETRY_STEPS[operation],
         {'kind': 'geometry', 'operation': operation,
-         'undo': {'manifest': before}, 'redo': {'manifest': after}},
+         'undo': {'manifest': before, **({} if build is None else {
+             'build_back': build})},
+         'redo': {'manifest': after, **({} if build is None else {
+             'build': build})}},
         mark)
     return True
 
@@ -1226,6 +1281,15 @@ def _apply_geometry(session, action: dict) -> None:
             f'a geometry file this step needs is gone ({Path(missing[0]).name})',
             'geometry_file_missing')
     _write_manifest(session.case_path, text)
+    back, on = action.get('build_back'), action.get('build')
+    if back is not None or on is not None:                         # DP-9505
+        import numpy
+        from foammesh.core.gmsh import build_move
+
+        if build_move.carry(session.case_path, on if back is None
+                            else numpy.linalg.inv(numpy.array(back)),
+                            back=back is not None)[0]:
+            build_move.tell(session)
 
 
 def _write_manifest(case_path, text: str | None) -> None:

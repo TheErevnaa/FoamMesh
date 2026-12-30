@@ -129,6 +129,17 @@ def _entries(text: str):
             yield match.group(1), match.start(2), match.end(2)
 
 
+def patch_faces(poly_mesh) -> dict[str, int]:
+    """``{patch: number of faces}`` of a mesh, by its boundary file."""
+    text = boundary_text(poly_mesh)
+    found = {}
+    for name, start, end in _entries(text):
+        count = re.search(r'\bnFaces\s+(\d+)\s*;', text[start:end])
+        if count:
+            found[name] = int(count.group(1))
+    return found
+
+
 def _vector(entry: str, key: str):
     found = re.search(rf'\b{key}\s+{_VECTOR}\s*;', entry)
     return [float(v) for v in found.groups()] if found else None

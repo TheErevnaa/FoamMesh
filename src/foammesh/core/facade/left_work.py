@@ -175,6 +175,8 @@ def answer(session, choice: str | None, note: dict | None = None):
         autosave.discard_recovery()
         if typed:
             autosave.typed.settle()
+        from .mesher_results import steps_of_the_mesh
+        steps_of_the_mesh(session)
         return {**(note or {}), 'state': 'discarded', 'changes': count}
     offer = autosave.pending_recovery()
     autosave.restore()

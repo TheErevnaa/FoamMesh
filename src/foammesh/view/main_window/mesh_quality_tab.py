@@ -35,10 +35,13 @@ from PySide6.QtWidgets import (
 from foammesh.core.quality.level import (
     GOOD, LEVEL_MARKS, LEVEL_STATUS, UNUSABLE, level_word, metric_level,
     with_level, for_mesher)
+from foammesh.core.quality.mesh_report import (
+    asked_size_cells, asked_size_headings)
 from foammesh.core.quality.phrasing import NO_MESH_YET, NOT_CHECKED_YET
 from foammesh.core.quality.policy import tier_name
 from foammesh.core.quality.quality_report import rows_with_layers
-from foammesh.core.quality.verdict import verdict_source, verdict_tier_line
+from foammesh.core.quality.verdict import (
+    not_acceptable, verdict_source, verdict_tier_line)
 
 from .flow_layout import FlowLayout
 from .quality_histogram import QualityHistogram
@@ -64,7 +67,7 @@ _METRIC_COLUMNS = ('Metric', 'Limit', 'Worst', 'Mean', 'Below', 'Allowance',
 #: QTableWidget's own minimum is a couple of pixels, so the band could
 #: honestly report that it fitted. A table that needs room now says so.
 _VISIBLE_ROWS = 3
-_ELEMENT_COLUMNS = ('Element', 'Value', 'Position', 'Zone')
+_ELEMENT_COLUMNS = ('Element', 'Value', 'Position', 'Zone', 'Patch')
 
 #: Plan 39 VI8. The metrics a ranked list can be asked for, in the order the
 #: Worst cells button offers them (field name, label).
@@ -96,9 +99,14 @@ class MeshQualityTab(QWidget):
     #: Emitted with an offending element record when the user selects one, so
     #: the viewport can put a camera on it.
     elementSelected = Signal(dict)
+    #: A size control of the sizes table was chosen: show where it is.
+    sizeSelected = Signal(dict)
     #: Plan 39 VI8. The user asked for the worst cells of this metric (a field
     #: name of ``core.quality.cell_fields``).
     rankRequested = Signal(str)
+    #: The worst cells and the count beyond the limit are asked of the cells
+    #: at this patch; '' for the whole mesh.
+    patchChanged = Signal(str)
     #: Plan 39 VI9. The Quality inspector. The metric changed (field name).
     metricChanged = Signal(str)
     #: The user typed or dragged a limit (float), or cleared it (None).
@@ -306,6 +314,22 @@ class MeshQualityTab(QWidget):
         worst_row.addWidget(worst_label)
         worst_row.addWidget(self._rank_count)
         worst_row.addWidget(QLabel(self.tr('cells'), self._rank_bar))
+        self._rank_patch = QComboBox(self._rank_bar)
+        self._rank_patch.setObjectName('meshQualityRankPatch')
+        self._rank_patch.setAccessibleName(
+            self.tr('Patch whose cells are listed and counted'))
+        self._rank_patch.setToolTip(self.tr(
+            'List and count only the cells at one patch: those that touch it '
+            'and those within two cells of it. A cell near several patches '
+            'counts for the nearest.'))
+        self._rank_patch.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._rank_patch.setMinimumContentsLength(10)
+        self._rank_patch.addItem(self.tr('All patches'), '')
+        self._rank_patch.setVisible(False)
+        self._rank_patch.currentIndexChanged.connect(
+            lambda _index: self.patchChanged.emit(self.rank_patch()))
+        worst_row.addWidget(self._rank_patch)
         worst_row.addWidget(self._rank_button)
         inspector.addLayout(worst_row)
 
@@ -422,6 +446,20 @@ class MeshQualityTab(QWidget):
         self._elements_box.setObjectName('meshQualityElementsBox')
         QVBoxLayout(self._elements_box).addWidget(self._elements)
 
+        # The size each control asked for beside the size the mesh has there.
+        self._sizes = _table(asked_size_headings(), self,
+                             'Sizes asked and measured')
+        self._sizes.setObjectName('meshQualitySizes')
+        self._sizes.setToolTip(self.tr(
+            'The middle edge length of the cells on each body, surface, curve '
+            'or point that has a size of its own. Click a row to see where '
+            'it is.'))
+        self._sizes.itemClicked.connect(self._on_size_selected)
+        self._sizes_box = QGroupBox(self.tr('Sizes asked and measured'), self)
+        self._sizes_box.setObjectName('meshQualitySizesBox')
+        QVBoxLayout(self._sizes_box).addWidget(self._sizes)
+        self._sizes_box.setVisible(False)
+
         # Plan 43 LY10. The metric cards of layout A: one card per metric row,
         # holding every column of the table.
         self._cards_area = _hold(QScrollArea, self)
@@ -467,6 +505,9 @@ class MeshQualityTab(QWidget):
         self._tabs = _hold(QTabWidget, self)
         self._tabs.setObjectName('meshQualityTabs')
         self._tabs.setDocumentMode(True)
+        # DP-9636. The line beside the tabs is drawn in the light colour of
+        # the palette, white in the dark theme.
+        self._tabs.tabBar().setDrawBase(False)
         # DP-1776. The body is held in a scroll area: when the band is shorter
         # or narrower than the columns need, the columns keep the size they
         # need and the body scrolls, instead of the groups being squeezed over
@@ -533,6 +574,7 @@ class MeshQualityTab(QWidget):
         the click on a cell were for the mesh of the case that closed."""
         self._rank_metric.setCurrentIndex(0)
         self._rank_count.setValue(100)
+        self.set_rank_patches(())
         self._selection_name.clear()
         self.set_picking_element(False)
         self.show_inspection([])                                # DP-8728
@@ -554,7 +596,8 @@ class MeshQualityTab(QWidget):
             return
         self._mode = mode
         movable = (self._metrics_box, self._distribution_box,
-                   self._statistics_box, self._elements_box, self._rank_bar)
+                   self._statistics_box, self._elements_box, self._rank_bar,
+                   self._sizes_box)
         # Moving a widget between parents forgets that it was hidden on
         # purpose (no mesh, no rows): remember it and put it back.
         hidden = {widget: widget.isHidden() for widget in movable}
@@ -616,6 +659,7 @@ class MeshQualityTab(QWidget):
         column = self._distribution_column.layout()
         column.addWidget(self._distribution_box, 1)
         column.addWidget(self._statistics_box, 1)
+        column.addWidget(self._sizes_box, 1)
         grid.addWidget(self._distribution_column, 2)
         grid.addWidget(self._elements_box, 2)
         self._inspector_scroll.setWidget(self._rank_bar)
@@ -646,6 +690,7 @@ class MeshQualityTab(QWidget):
                            (self._distribution_box, 'Distribution'),
                            (self._elements_box, 'Offending elements'),
                            (self._statistics_box, 'Mesh statistics'),
+                           (self._sizes_box, 'Sizes'),
                            (self._rank_bar, 'Inspect cells')):
             if box is self._rank_bar:
                 # The inspector is tall: it scrolls inside its tab.
@@ -664,13 +709,14 @@ class MeshQualityTab(QWidget):
         not hide its holder by itself)."""
         self._distribution_column.setVisible(not (
             self._distribution_box.isHidden()
-            and self._statistics_box.isHidden()))
+            and self._statistics_box.isHidden()
+            and self._sizes_box.isHidden()))
         if self._mode != 'C':
             self._inspector_scroll.setVisible(not self._rank_bar.isHidden())
         if self._mode == 'C':
             boxes = (self._metrics_box, self._distribution_box,
                      self._elements_box, self._statistics_box,
-                     self._rank_bar)
+                     self._sizes_box, self._rank_bar)
             for position, box in enumerate(boxes):
                 self._tabs.setTabVisible(position, not box.isHidden())
 
@@ -802,6 +848,8 @@ class MeshQualityTab(QWidget):
         self._set_status(self._headline, '')
         self._metrics.setRowCount(0)
         self._elements.setRowCount(0)
+        self._worst_listed = False
+        self._populate_sizes(())
         self._populate_findings({})
         self._tier_line.setVisible(False)
         self._tier_line.setText('')
@@ -853,6 +901,7 @@ class MeshQualityTab(QWidget):
         self._populate_metrics(self._verdict.get('metrics') or ())
         self._elements_box.setTitle(self.tr(_OFFENDING_TITLE))
         self._populate_elements(self._verdict.get('offending') or ())
+        self._populate_sizes(self._verdict.get('askedSizes') or ())
         # The inspector stands beside the gate's own offending elements: the
         # user may ask for the worst cells of any metric, and for the cells
         # beyond a limit, whether or not the verdict named some.
@@ -875,6 +924,7 @@ class MeshQualityTab(QWidget):
         """
         rows = list(rows or ())
         self._populate_elements(rows)
+        self._worst_listed = True
         self._elements_box.setTitle(
             self.tr('Worst cells: {0}').format(metric_label) if rows
             else self.tr(_OFFENDING_TITLE))
@@ -1022,6 +1072,28 @@ class MeshQualityTab(QWidget):
         if position >= 0 and position != self._rank_metric.currentIndex():
             self._rank_metric.setCurrentIndex(position)
 
+    def set_rank_patches(self, names, current: str = '') -> None:
+        """Offer all patches and each of *names*, with *current* chosen."""
+        names = [str(name) for name in names]
+        combo = self._rank_patch
+        blocked = combo.blockSignals(True)
+        if [combo.itemData(i) for i in range(1, combo.count())] != names:
+            while combo.count() > 1:
+                combo.removeItem(1)
+            for name in names:
+                combo.addItem(name, name)
+            combo.setVisible(bool(names))
+        combo.setCurrentIndex(max(combo.findData(str(current)), 0))
+        combo.blockSignals(blocked)
+
+    def rank_patch(self) -> str:
+        return str(self._rank_patch.currentData() or '')
+
+    def lists_worst(self) -> bool:
+        """Whether the table holds the worst cells asked for, and not the
+        elements a check named."""
+        return self._worst_listed
+
     def rank_metric(self) -> str:
         return str(self._rank_metric.currentData() or '')
 
@@ -1125,9 +1197,12 @@ class MeshQualityTab(QWidget):
                     self._in_unit(limit)))
         else:
             beyond, total = counts
-            self._beyond_label.setText(str(self.tr(
-                '{0:,} of {1:,} cells are beyond {2}.')).format(
-                    beyond, total, self._in_unit(limit)))
+            patch = self.rank_patch()
+            self._beyond_label.setText(str(
+                self.tr('{0:,} of the {1:,} cells at {3} are beyond {2}.')
+                if patch else
+                self.tr('{0:,} of {1:,} cells are beyond {2}.')).format(
+                    beyond, total, self._in_unit(limit), patch))
         self._emit_inspector_changed()
 
     def beyond_text(self) -> str:
@@ -1325,7 +1400,7 @@ class MeshQualityTab(QWidget):
         """
         drawn = any(not box.isHidden() for box in (
             self._metrics_box, self._elements_box, self._distribution_box,
-            self._rank_bar, self._statistics_box))
+            self._rank_bar, self._statistics_box, self._sizes_box))
         self._filler.setVisible(not drawn)
         self._body_scroll.setVisible(drawn)
         self._sync_columns()
@@ -1382,14 +1457,19 @@ class MeshQualityTab(QWidget):
         self._columns_note.setVisible(bool(said))
         self._columns_note.setText(' '.join(said))
 
+    _worst_listed = False
+
     def _populate_elements(self, offending) -> None:
         rows = list(offending)
+        self._worst_listed = False
         self._elements_box.setVisible(bool(rows))
         self._elements.horizontalHeaderItem(2).setText(
             self._position_heading())
         # The zone column is only worth its width where some cell has one.
         self._elements.setColumnHidden(
             3, not any(element.get('zone') for element in rows))
+        self._elements.setColumnHidden(
+            4, not any(element.get('patch') for element in rows))
         with filling(self._elements):
             self._elements.setRowCount(len(rows))
             for row, element in enumerate(rows):
@@ -1401,12 +1481,32 @@ class MeshQualityTab(QWidget):
                     # reads as three unrelated numbers.
                     self._position_text(centroid),
                     str(element.get('zone') or ''),
+                    str(element.get('patch') or ''),
                 )
                 for column, value in enumerate(values):
                     item = QTableWidgetItem(value)
                     if column == 0:
                         item.setData(_ELEMENT_ROLE, dict(element))
                     self._elements.setItem(row, column, item)
+
+    def _populate_sizes(self, rows) -> None:
+        rows = list(rows)
+        self._sizes_box.setVisible(bool(rows))
+        for column, heading in enumerate(asked_size_headings()):
+            self._sizes.horizontalHeaderItem(column).setText(heading)
+        with filling(self._sizes):
+            self._sizes.setRowCount(len(rows))
+            for row, asked in enumerate(rows):
+                for column, text in enumerate(asked_size_cells(asked)):
+                    item = QTableWidgetItem(text)
+                    if column == 0:
+                        item.setData(_ELEMENT_ROLE, dict(asked))
+                    self._sizes.setItem(row, column, item)
+
+    def _on_size_selected(self, item) -> None:
+        asked = self._sizes.item(item.row(), 0).data(_ELEMENT_ROLE)
+        if asked:
+            self.sizeSelected.emit(dict(asked))
 
     def _on_display_unit(self) -> None:
         """The project's length unit changed: say the places in it. The rows
@@ -1421,6 +1521,7 @@ class MeshQualityTab(QWidget):
         if self._verdict:
             self._headline.setText(self._headline_text())
             self._populate_metrics(self._verdict.get('metrics') or ())
+            self._populate_sizes(self._verdict.get('askedSizes') or ())
         # The limit is kept in m³: the same limit, said in the new unit.
         self._show_limit(self._shown_limit[1])
         if 'sources' in self._told:
@@ -1487,6 +1588,13 @@ class MeshQualityTab(QWidget):
             self._set_accept(False, self.tr(
                 'A solver cannot run on this mesh, so it cannot be accepted. '
                 'Mesh again instead.'))
+        elif not self._verdict.get('overridable') \
+                and self._verdict.get('source') \
+                and (why := not_acceptable(self._verdict.get('blocking'))):
+            # DP-9024. A mesh that leaks was said to have no run behind it.
+            self._set_accept(False, str(self.tr(
+                'This mesh cannot be accepted: {0}. Put this right and mesh '
+                'again.')).format(why[0].rstrip('. ')))
         elif not self._verdict.get('overridable') \
                 and self._verdict.get('source'):
             # An opened mesh has no run behind it to re-publish, so there is

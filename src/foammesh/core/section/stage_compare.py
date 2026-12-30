@@ -72,6 +72,12 @@ def stage_list(gmsh: bool) -> tuple:
     return _GMSH_LABELS if gmsh else _STAGE_LABELS
 
 
+def _pass_name(stage) -> str:
+    """DP-9615. A pass of Gmsh as its tick box names it; '' for a stage."""
+    return next((label for name, label, _on in _GMSH_LABELS
+                 if name == stage), '')
+
+
 #: The prefix of a compare job's case id (never the live case's id, so a
 #: compare can never be taken for, or cancel, the live section).
 CASE_ID_PREFIX = 'compare'
@@ -96,6 +102,10 @@ class CompareTarget:
 
     @property
     def label(self) -> str:
+        name = _pass_name(self.stage)
+        if name:
+            # DP-9615. A pass is kept once: it has no revision to tell.
+            return name if self.available else f'{name} · unavailable'
         if self.available:
             return f'{step_name(self.stage)} · {self.revision}'
         return f'{step_name(self.stage)} · unavailable'
@@ -136,7 +146,7 @@ def _gmsh_pass_target(case, stage, verify) -> CompareTarget:
     path = pass_snapshots.mesh_path(case, key)
     if manifest is None or path is None:
         return CompareTarget(
-            stage, reason=f'no {key} pass is kept: run it in the Gmsh '
+            stage, reason=f'no {_pass_name(stage) or key} pass is kept: run it in the Gmsh '
                           'session first.')
     fields = dict(revision=key, digest=manifest.get('digest'),
                   mesh_identity=json.dumps(manifest.get('mesh_identity') or {},
@@ -144,7 +154,7 @@ def _gmsh_pass_target(case, stage, verify) -> CompareTarget:
                   captured_at=manifest.get('captured_at'))
     if verify and not pass_snapshots.verify(case, key).get('ok'):
         return CompareTarget(
-            stage, reason=f'the {key} pass cannot be verified: mesh.vtu no '
+            stage, reason=f'the {_pass_name(stage) or key} pass cannot be verified: mesh.vtu no '
                           'longer matches what was kept.', **fields)
     return CompareTarget(stage, path=str(path), **fields)
 

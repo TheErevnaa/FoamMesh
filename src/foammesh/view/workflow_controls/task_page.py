@@ -2650,6 +2650,11 @@ class EngineTaskPage(TypedOverStored, QWidget):
         # C31-12. The patch is scheduled rather than run on the GUI thread;
         # everything that used to follow it runs in `applied` when it lands,
         # so the order is unchanged and the window stays live meanwhile.
+        filled_in = proposal and bool(carried) and not set(carried) - set(own)
+        if filled_in:
+            # DP-9499. The page's own values alone are no step of the history.
+            return submit(self._client, 'configuration.patch',
+                          {'patch': carried, 'filled_in': True}, then=applied)
         with one_edit(self._client, self._title.text()):
             return submit(self._client, 'configuration.patch',
                           {'patch': carried}, then=applied)

@@ -3717,11 +3717,14 @@ class StepManager(QObject):
         told = getattr(getattr(getattr(self, '_methodBranch', None),
                                'branch', None), 'told_in_act', None)
         told = set() if told is None else told
+        moved = (getattr(result, 'payload', None) or {}).get(
+            'region_warnings') or ()
         for warning in getattr(result, 'warnings', None) or ():
             if console is not None and warning not in told:
                 told.add(warning)
-                console.append(display_unit.in_text(
-                    self.tr('Refinement: %s') % warning))
+                said = (self.tr('Regions: %s') if warning in moved
+                        else self.tr('Refinement: %s'))
+                console.append(display_unit.in_text(said % warning))
 
     def _snappyDomainBounds(self) -> list:
         """The geometry extent the base grid is derived from.
@@ -3744,7 +3747,8 @@ class StepManager(QObject):
         if (len(values) != 6
                 or any(math.isnan(v) or math.isinf(v) for v in values)
                 or any(values[i + 1] <= values[i] for i in (0, 2, 4))):
-            raise ValueError(self.tr(
+            from foammesh.core.geometry.bbox import flat_sentence
+            raise ValueError(flat_sentence(values) or self.tr(   # DP-9512
                 'The base grid has no valid domain. Set it on the Base grid page.'))
         return values
 

@@ -515,6 +515,10 @@ class ElementDisplayPanel(QWidget):
     def isShown(self) -> bool:
         return self._show.isChecked()
 
+    def setShownByTick(self, on: bool) -> None:
+        """Show or hide the elements as the tick does, the tick with them."""
+        self._show.setChecked(bool(on))
+
     def notice(self) -> str:
         """Why the last request was refused ('' when it was not)."""
         return self._notice.text()
@@ -607,6 +611,10 @@ class ElementDisplayPanel(QWidget):
         self.clear()                    # DP-8750. Nor does the last drawing.
         self._setNotice(reason)
         self._tick(False)
+        if self._wantColour is not None:
+            self._wantColour = None
+            if self._colourRefused is not None:
+                self._colourRefused(reason)
         self.changed.emit()
 
     def _onSource(self, source) -> None:
@@ -639,10 +647,17 @@ class ElementDisplayPanel(QWidget):
 
     #: DP-9309. A colouring asked for before the elements were drawn.
     _wantColour = None
+    #: DP-9579. Told when that colouring cannot be; and whether the elements
+    #: were asked for only to colour them.
+    _colourRefused = None
+    _onlyToColour = False
 
-    def showColoured(self, mode) -> None:
-        """Show the elements, coloured by *mode* once they are drawn."""
-        self._wantColour = mode
+    def showColoured(self, mode, refused=None) -> None:
+        """Show the elements, coloured by *mode* once they are drawn. Where
+        the mesh has no such colouring nothing is shown, and *refused* is
+        called, with the reason where it is another one."""
+        self._wantColour, self._colourRefused = mode, refused
+        self._onlyToColour = not self._show.isChecked()
         if self._source is None:
             self._tick(True)
             self.setShown(True)
@@ -656,14 +671,33 @@ class ElementDisplayPanel(QWidget):
         index = self._colour.findData(mode)
         if index >= 0:
             self._colour.setCurrentIndex(index)
-        else:
+        elif self._colourRefused is None:
             self._say(self.tr('This mesh has not been partitioned.'))
+        else:
+            self._colourRefused()
         self.changed.emit()
+
+    def _nothingToColour(self, source) -> bool:
+        """DP-9579. The elements of *source* were asked for only for a
+        colouring it has not: they stay off."""
+        if self._wantColour is None or not self._onlyToColour or any(
+                mode == self._wantColour
+                for mode, _label in ed.colour_modes(source)):
+            return False
+        self._wantColour = None
+        self.clear()
+        self._tick(False)
+        if self._colourRefused is not None:
+            self._colourRefused()
+        self.changed.emit()
+        return True
 
     def showSource(self, source) -> dict:
         """Draw *source* and fit the controls to it."""
         from foammesh.rendering.gmsh_mesh_view import GmshMeshView
 
+        if self._nothingToColour(source):
+            return {}
         self._source = source
         if self._mesh_view is None or self._mesh_view._view is not self._view:
             self._mesh_view = GmshMeshView(self._view)

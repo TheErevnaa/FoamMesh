@@ -728,6 +728,38 @@ class SnappyMeshingEngine:
                 for surface, patch in builder._drawn_walls()]
 
     @staticmethod
+    def drawn_sheets(db) -> list:
+        """``{'name', 'patch', 'triangles', 'jump'}`` of every drawn shape
+        whose surface is a blocking baffle, a jump surface or an interface;
+        its faces are named as the surface."""
+        from foammesh.db import surface_intent as model
+        from foammesh.core.mesh.zone_names import shape_word
+
+        builder = CaseBuilder(db, _unit_bbox())
+        intent, found = None, []
+        for _key, surface in builder._elements('geometry').items():
+            volume = (builder._owning_volume(surface)
+                      if builder._item_value(surface, 'gType') == 'surface'
+                      and builder._item_value(surface, 'shape')
+                      in builder._CLOSED_PRIMITIVE_SHAPES else None)
+            if volume is None:
+                continue
+            intent = intent or builder._surface_intent()
+            key = builder._intent_key_of(intent, surface)
+            role = None if key is None else intent.role(key)
+            if role not in (model.JUMP, model.BAFFLE, model.CONFORMAL,
+                            model.NON_CONFORMAL):
+                continue
+            triangles = builder.drawn_shape_triangles(
+                builder._drawn_shape(volume))
+            if triangles is not None:
+                name = str(builder._item_value(surface, 'name', ''))
+                found.append({'name': name, 'patch': shape_word(name),
+                              'triangles': triangles,
+                              'jump': role == model.JUMP})
+        return found
+
+    @staticmethod
     def background_box(db, prepared_geometry):
         """The bounds of the background grid, or ``None`` without one."""
         builder = CaseBuilder(db, None)

@@ -117,6 +117,8 @@ class Proposal:
     #: DP-7951. Why the value is less than what was asked for. Kept here and
     #: answered to whoever asks; the window shows the number alone.
     reason: str = ''
+    #: The control's name before its group was renamed, for an Undo of that.
+    was: str = ''
 
     def __post_init__(self):
         if not self.engine:
@@ -247,6 +249,14 @@ class ProposalStore:
         if entry is not None:
             entry.source = SOURCE_USER
 
+    def rename(self, target: str, to: str) -> Proposal:
+        """The control *target* has the name *to* now; its proposal, whose
+        its value is and its lock stay."""
+        entry = self.entries.pop(target)
+        entry.target, entry.was = to, target
+        self.entries[to] = entry
+        return entry
+
     # -- a step of the history --------------------------------------------- #
 
     def give_back(self, rows: dict) -> bool:
@@ -258,6 +268,14 @@ class ProposalStore:
         with the settings. Returns whether anything changed.
         """
         before = self.to_dict()
+        for target, row in rows.items():
+            if target in self.entries:
+                continue
+            for other in [key for key, entry in self.entries.items()
+                          if key not in rows and (
+                              entry.was == target or row.get('was') == key)]:
+                self.rename(other, target).was = row.get('was', '')
+                break
         for target, entry in self.entries.items():
             row = rows.get(target, {})
             entry.source = row.get('source', SOURCE_FIELD)

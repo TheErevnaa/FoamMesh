@@ -103,6 +103,19 @@ def format_for(name) -> ImageFormat:
             + ', '.join(BY_ID)) from None
 
 
+def file_named(path, fmt) -> Path:
+    """DP-9548. The file a picture *path* is written to: *path* with the
+    ending of the format, in place of the ending of another picture only. What
+    follows the last dot of ``mesh v1.2`` is part of the name."""
+    path, item = Path(path), format_for(fmt)
+    ending = path.suffix.lower()
+    if ending == item.suffix or (item.id, ending) == ('JPEG', '.jpeg'):
+        return path
+    if ending in {'.jpeg', *(one.suffix for one in FORMATS)}:
+        return path.with_suffix(item.suffix)
+    return path.with_name(path.name + item.suffix)
+
+
 def listing() -> list:
     """The formats as plain rows (for the Save picture dialog and the API),
     with whether each can be written here and, if not, why."""
@@ -309,7 +322,7 @@ def write_raster(buffer, path, fmt, background=(255, 255, 255)) -> Path:
         raise ImageFormatError(
             f'{item.id} is not written from a buffer; the raster formats '
             'here are ' + ', '.join(RASTER_WRITERS))
-    target = Path(path).with_suffix(item.suffix)
+    target = file_named(path, item.id)
     return writer(buffer, target, background)
 
 
@@ -585,7 +598,7 @@ def write_vector_text(svg_path, path, fmt) -> Path:
         raise ImageFormatError(f'{item.id} is not PGF or TikZ')
     text = Path(svg_path).read_text(encoding='utf-8')
     body = svg_to_tikz(text) if item.id == 'TIKZ' else svg_to_pgf(text)
-    target = Path(path).with_suffix(item.suffix)
+    target = file_named(path, item.id)
     target.write_text(body, encoding='utf-8')
     return target
 
@@ -616,7 +629,7 @@ def write_tex(render_window, path, companion='EPS', notes=None) -> tuple:
     """
     import vtk
 
-    target = Path(path).with_suffix('.tex')
+    target = file_named(path, 'TEX')
     companion = str(companion).upper()
     if companion not in ('EPS', 'PDF'):
         raise ImageFormatError('a .tex goes with an EPS or a PDF')

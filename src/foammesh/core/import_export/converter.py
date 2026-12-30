@@ -14,6 +14,7 @@ import shutil
 import time
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
@@ -67,6 +68,47 @@ class ConverterFormat(str, Enum):
 
 #: The utility for the files of pro-STAR 4; star3ToFoam reads those of 3.
 _STAR4 = 'star4ToFoam'
+#: The utility for a Fluent file with polyhedra; fluentMeshToFoam knows
+#: tetrahedra, hexahedra, pyramids and wedges alone.
+_FLUENT_3D = 'fluent3DMeshToFoam'
+
+
+def _has_polyhedra(source: Path) -> bool:
+    """Whether a Fluent file has polyhedral cells (type 7).
+
+    A section of cells of one type names it; one of several types (0) lists
+    the type of every cell after its opening line.
+    """
+    try:
+        state = source.stat()
+    except OSError:
+        return False
+    return _polyhedra_in(source, state.st_size, state.st_mtime_ns)
+
+
+@lru_cache(maxsize=16)
+def _polyhedra_in(source: Path, _size: int, _changed: int) -> bool:
+    title = re.compile(rb'\s*\(\s*12\s*\(([^()]*)\)(.*)', re.S)
+    listed = False
+    with source.open('rb') as lines:
+        for line in lines:
+            if listed:
+                if b'7' in line.split(b')')[0].replace(b'(', b' ').split():
+                    return True
+                listed = b')' not in line
+            elif b'(12' in line or b'( 12' in line:
+                found = title.match(line)
+                words = found.group(1).split() if found else []
+                if len(words) < 5 or words[0] == b'0':
+                    continue                # the count of all the cells
+                if int(words[4], 16) == 7:
+                    return True
+                if int(words[4], 16) == 0:
+                    rest = found.group(2)
+                    if b'7' in rest.split(b')')[0].replace(b'(', b' ').split():
+                        return True
+                    listed = b')' not in rest
+    return False
 
 
 def _star_files(source: Path) -> list[Path]:
@@ -80,8 +122,14 @@ def _star_files(source: Path) -> list[Path]:
 class ConverterRequest:
     format: ConverterFormat
     source: Path
+    #: The unit the lengths in the file are in; the mesh is made in metres.
+    unit: str = 'm'
 
     def validate(self):
+        from .mesh_file_size import UNITS
+        if self.unit not in UNITS:
+            raise ValueError(
+                f'the unit of a mesh file is one of: {", ".join(UNITS)}')
         if not self.source.is_file():
             raise FileNotFoundError(f'converter source does not exist: {self.source}')
         if self.source.suffix.lower() not in self.format.extensions:
@@ -90,8 +138,14 @@ class ConverterRequest:
 
     @property
     def utility_name(self) -> str:
-        """The utility for this file: pro-STAR 4 files have one of their own."""
-        return _STAR4 if self._is_star4() else self.format.utility_name
+        """The utility for this file: pro-STAR 4 files have one of their own,
+        and so have Fluent files with polyhedra."""
+        if self._is_star4():
+            return _STAR4
+        if (self.format is ConverterFormat.FLUENT
+                and _has_polyhedra(self.source)):
+            return _FLUENT_3D
+        return self.format.utility_name
 
     def _is_star4(self) -> bool:
         """DP-8895. star3ToFoam called a pro-STAR 4 file damaged. Its files
@@ -131,6 +185,7 @@ class ConverterImportResult:
     def to_dict(self) -> dict:
         return {
             'format': self.request.format.value,
+            'unit': self.request.unit,
             'source': str(self.request.source),
             'target_case': str(self.target_case),
             'job': self.job.to_dict(),
@@ -223,7 +278,7 @@ class ConverterImportService:
         target = Path(target_case).resolve()
         if not target.is_dir():
             raise FileNotFoundError(f'target case does not exist: {target}')
-        request = ConverterRequest(request.format, Path(request.source).resolve())
+        request = replace(request, source=Path(request.source).resolve())
         # One Cancel for all of it, also between two programs.
         token = pipeline_cancel.start(target)
         try:
@@ -232,7 +287,9 @@ class ConverterImportService:
             pipeline_cancel.finish(token)
 
     async def _import(self, target, request, token) -> ConverterImportResult:
-        utility = self._utilities.get(request.utility_name)
+        # The first look at the file is off the window's thread, and is kept.
+        utility = self._utilities.get(
+            await asyncio.to_thread(lambda: request.utility_name))
         semantic = request.argv(request.utility_name)[1:]
         # The files can be large, and the window runs this coroutine: only
         # the start of a program and the wait for it stay on its thread.
@@ -341,6 +398,7 @@ class ConverterImportService:
     def _take_in(self, target, request, mesh, recovery, before, staging, job,
                  argv, come, token) -> ConverterImportResult:
         try:
+            self._out_of_its_region(staging)
             classification = classify_case(staging)
             if classification.poly_mesh_path is None:
                 raise ValueError(
@@ -355,6 +413,7 @@ class ConverterImportService:
                     f'{request.utility_name} found no cells in '
                     f'{request.source.name}; is it a file of the format '
                     f'{request.format.label}?')
+            _to_metres(staged_mesh, request)
             outside = _solid_default_patches(staged_mesh, request.source.name)
             fingerprint = fingerprint_poly_mesh(staged_mesh)
             token.commit()                          # no Cancel from here on
@@ -364,6 +423,7 @@ class ConverterImportService:
                 'source_sha256': _sha256(request.source),
                 'converter': request.utility_name,
                 'converter_format': request.format.value,
+                'source_unit': request.unit,
             }
             try:
                 previous = load_case_metadata(target)
@@ -400,11 +460,21 @@ class ConverterImportService:
             command=argv, before_fingerprint=before, after_fingerprint=fingerprint.digest,
             recovery_id=recovery.recovery_id if recovery else None,
             recovery_status='available' if recovery else 'not_required',
-            details={'source_file': str(request.source)})
+            details={'source_file': str(request.source),
+                     'source_unit': request.unit})
         return ConverterImportResult(
             request, target, job, recovery, False, fingerprint.digest,
             warnings=(*_unit_read(request), *outside, *_names_left_out(
                 request, target / 'constant' / 'polyMesh', come)))
+
+    @staticmethod
+    def _out_of_its_region(staging: Path) -> None:
+        """fluent3DMeshToFoam writes a region of its own; the mesh is put
+        where the other converters leave theirs, still in *staging*."""
+        region = staging / 'constant' / 'region0' / 'polyMesh'
+        whole = staging / 'constant' / 'polyMesh'
+        if region.is_dir() and not whole.exists():
+            replace_retrying(region, whole)
 
     @staticmethod
     @replaces_case_mesh(lambda target_mesh, _staged: target_mesh.parents[1])
@@ -433,10 +503,28 @@ class ConverterImportService:
             shutil.rmtree(mesh, ignore_errors=True)
 
 
+def _to_metres(poly_mesh: Path, request: ConverterRequest) -> None:
+    """Make metres of the lengths of the file, before the mesh is taken in."""
+    if request.unit == 'm':
+        return
+    from foammesh.core.export.poly_mesh_writer import _write_points
+    from foammesh.core.mesh.poly_mesh_boundary import read_points
+
+    from .mesh_file_size import UNITS
+    try:
+        points = read_points(poly_mesh) * UNITS[request.unit]
+    except MemoryError:
+        raise ValueError(
+            'There is not enough memory to change the unit of this mesh. '
+            'Load it in m and use Mesh\u00a0\u2192\u00a0Scale.') from None
+    (poly_mesh / 'points.gz').unlink(missing_ok=True)
+    _write_points(poly_mesh / 'points', points)
+
+
 def _unit_read(request: ConverterRequest) -> tuple[str, ...]:
     """The help of star4ToFoam says that it makes metres of millimetres; the
     one of OpenFOAM 13 leaves every length as it is, whatever it is told."""
-    return () if request.utility_name != _STAR4 else (
+    return () if request.unit != 'm' or request.utility_name != _STAR4 else (
         f'The lengths in {request.source.name} were taken as metres. A '
         'pro-STAR 4 file is often in millimetres: if this one is, use '
         'Mesh\u00a0\u2192\u00a0Scale with 0.001.',)
@@ -755,9 +843,11 @@ def _staged_copy(request: ConverterRequest, staging: Path) -> tuple | None:
                 copy.write(line if kind not in _UNV_SAME_AS_2467
                            else line.replace(kind, b'2467'))
         return ('mesh.unv',)
-    # fluentMeshToFoam leaves the volumes of the file out unless it is asked.
+    # fluentMeshToFoam leaves the volumes of the file out unless it is asked;
+    # fluent3DMeshToFoam always writes them.
     arguments = (_plot3d_arguments(source) if fmt is ConverterFormat.PLOT3D
-                 else ('-writeZones',) if fmt is ConverterFormat.FLUENT
+                 else ('-writeZones',) if (fmt is ConverterFormat.FLUENT
+                                         and request.utility_name != _FLUENT_3D)
                  else ())
     if is_unsafe(source.name):
         plain = f'mesh{source.suffix.lower()}'

@@ -17,6 +17,7 @@ from foammesh.core.geometry.units import UNIT_TO_M, suggest_unit
 from foammesh.view.theming.metrics import CompactSpinBox, unit_cell
 from .geometry_import_dialog_ui import Ui_ImportDialog
 from widgets import async_message_box as messages
+from widgets.grow_to_fit import grow_to_fit
 
 
 #: Offered in the order an engineer thinks of them, not alphabetically.
@@ -437,27 +438,7 @@ class ImportDialog(QDialog):
         size: "Split surface" stood in 57 of the 76 pixels it needs. It never
         gets smaller here, so a size the person gave it stays.
         """
-        # A row on screen keeps its old size hint until its own layout is
-        # asked again: the sheet was measured without the new unit hint.
-        for row in (self._ui.unitRow, self._ownUnitRows):
-            if row.layout() is not None:
-                row.layout().activate()
-                row.updateGeometry()
-        layout = self.layout()
-        layout.invalidate()
-        layout.activate()
-        screen = self.screen()
-        room = None if screen is None else screen.availableSize()
-        wanted = self.size().expandedTo(self.sizeHint())
-        if room is not None:
-            wanted = wanted.boundedTo(room)
-        if layout.hasHeightForWidth():
-            # For the width it will have, which the screen may have cut.
-            wanted.setHeight(max(wanted.height(),
-                                 layout.totalHeightForWidth(wanted.width())))
-        if room is not None:
-            wanted = wanted.boundedTo(room)
-        self.resize(wanted.expandedTo(self.size()))
+        grow_to_fit(self)
 
     def _receiveFoamCad(self, path, leftOut=0):
         """A FoamCAD model was chosen or dropped: the window loads it.
@@ -535,13 +516,27 @@ class ImportDialog(QDialog):
                 parseFeatureAngle(self.featureAngle())
             except ValueError as error:
                 return str(error)
-        # SG22 (Q1 C): the mix of CAD and surfaces is not judged here. The
-        # import is the same for both engines; a mesher that cannot take the
-        # mix refuses it on its own first page (choosing the engine), and the
-        # Convert CAD to surface button on Geometry is the way through.
         if self.files() and self._unitMissing():          # DP-9331
             return self.tr('Choose the unit the files are written in.')
-        return None
+        return self._mixRefusal()
+
+    def _mixRefusal(self):
+        """DP-9221. Why these files cannot stand beside each other, or beside
+        what the case has, on the mesher of the case or of this window."""
+        from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.geometry.store import gmsh_mixed_sources_refusal
+        from foammesh.view.engine_context import (
+            WHEN_GMSH, configured_engine, engine_holds)
+
+        route = self.route()
+        try:
+            engine = route.engine_id if route else configured_engine()
+            if not self.files() or not engine_holds(engine, *WHEN_GMSH):
+                return None
+            entries = GeometryArtifactStore(app.project.path).entries()
+        except Exception:                                    # noqa: BLE001
+            return None
+        return gmsh_mixed_sources_refusal(entries, self.files())
 
     def accept(self):
         refusal = self.refusal()

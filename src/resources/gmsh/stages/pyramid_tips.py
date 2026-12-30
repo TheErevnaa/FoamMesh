@@ -23,6 +23,8 @@ from itertools import combinations
 
 import numpy as np
 
+from .one_cell import cut_on_axis, swept_once
+
 TET, PYRAMID = 4, 7
 #: The sides of a cell, seen from outside.
 TET_SIDES = ((0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3))
@@ -57,6 +59,7 @@ def mended(gmsh, quads=True):
         for name in held:
             put(name, 0)
         yield
+        cut_on_axis(gmsh)                                       # DP-9487
         found = mend(gmsh)
     finally:
         for name, value in held.items():
@@ -212,7 +215,8 @@ def mend(gmsh) -> dict:
     the cells that lay in others, the nodes moved, the cells that still do."""
     found = {'cells': 0, 'moved': 0, 'left': 0}
     for _dim, tag in gmsh.model.getEntities(3):
-        if PYRAMID in gmsh.model.mesh.getElementTypes(3, tag):
+        if PYRAMID in gmsh.model.mesh.getElementTypes(3, tag) \
+                and not swept_once(gmsh, tag):
             for name, count in _mend_volume(gmsh, tag).items():
                 found[name] += count
     return found

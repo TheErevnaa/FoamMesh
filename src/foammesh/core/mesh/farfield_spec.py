@@ -42,7 +42,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from foammesh.support import resource_module
 
@@ -135,6 +135,12 @@ class FarfieldSpec:
     #: ``(label, distance or None, name, type)`` in the order of the axes.
     each_side: bool = False
     sides: tuple = ()
+    #: snappy only: the padded box as one patch, cut out of a larger base
+    #: grid, instead of the base grid itself with its six faces as patches.
+    one_patch: bool = False
+    #: Not stored: a padded box that snappy writes as the base grid
+    #: (``snappy_farfield.active``).
+    is_base_grid: bool = False
     extra: dict = field(default_factory=dict, compare=False, repr=False)
 
     # -- the store ---------------------------------------------------------
@@ -156,6 +162,7 @@ class FarfieldSpec:
             sealed_cavities=_enum_text(values.get('sealedCavities'), 'discard'),
             each_side=base.each_side(values),
             sides=_side_rows(values.get('sides')),
+            one_patch=_truthy(values.get('onePatch', False)),
         )
 
     def to_values(self) -> dict:
@@ -169,12 +176,14 @@ class FarfieldSpec:
         }
         if self.sided:
             values.update(eachSide=True, sides=self._sides())
+        if self.one_patch:
+            values['onePatch'] = True
         return values
 
     @property
     def sided(self) -> bool:
         """Whether the box is built from its six sides (DP-9111)."""
-        return self.each_side and self.shape == 'box'
+        return self.shape == 'box' and (self.each_side or self.is_base_grid)
 
     def _sides(self) -> dict:
         """The sides, with the names as the mesh writes them."""
@@ -204,6 +213,15 @@ class FarfieldSpec:
         ``xmin, ymin, zmin, xmax, ymax, zmax``); raises ``FarfieldError`` for
         an invalid spec or one that does not contain the model with
         clearance."""
+        if self.is_base_grid and not self.each_side:
+            # The padded box as it is, round a centre of its own as well,
+            # with the names its six sides have on Gmsh.
+            primitive = replace(self, is_base_grid=False).resolve(bounds)
+            primitive['sides'] = {
+                label: {'distance': primitive['standoff'],
+                        'name': primitives().side_name(label),
+                        'type': 'far_field'} for label in primitives().SIDES}
+            return primitive
         return primitives().resolve(self.to_values(), bounds)
 
     def is_legacy_box(self) -> bool:
@@ -255,7 +273,7 @@ class FarfieldSpec:
                          'geometryRevision': str(geometry_revision or '')}
         if self.enabled:
             try:
-                canonical = self.canonical()
+                canonical = replace(self, is_base_grid=False).canonical()
             except primitives().FarfieldError:
                 canonical = dict(self.to_values(), invalid=True)
                 canonical.pop('enabled', None)
@@ -263,6 +281,8 @@ class FarfieldSpec:
             if canonical.get('centreMode') == 'auto':
                 canonical.pop('centre', None)
             payload['primitive'] = _canonical_numbers(canonical)
+            if self.is_base_grid:
+                payload['baseGrid'] = True
         text = json.dumps(payload, sort_keys=True, separators=(',', ':'))
         return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
@@ -329,7 +349,7 @@ def read(db) -> FarfieldSpec:
         return FarfieldSpec()
     values: dict = {}
     for key in ('enabled', 'shape', 'centreMode', 'padding', 'radius',
-                'length', 'sealedCavities', 'eachSide'):
+                'length', 'sealedCavities', 'eachSide', 'onePatch'):
         try:
             values[key] = db.getValue(f'{STORE}/{key}')
         except Exception:  # noqa: BLE001 - an older document or a double
@@ -463,7 +483,8 @@ def leaves_read(shape, centre_mode='auto', each_side=False
     mode = _enum_text(centre_mode, base.CENTRE_AUTO)
     if shape == base.BOX and each_side:
         return ('eachSide', 'sides')
-    leaves: list[str] = ['eachSide'] if shape == base.BOX else []
+    leaves: list[str] = (
+        ['eachSide', 'onePatch'] if shape == base.BOX else [])
     if mode == base.CENTRE_EXPLICIT:
         leaves.append('centre')
     if shape == base.BOX:
@@ -502,8 +523,6 @@ def fitted(spec: FarfieldSpec, bounds) -> FarfieldSpec:
     axis direction and every other leaf are kept; a box is returned as it is,
     since its padding follows the model already.
     """
-    from dataclasses import replace
-
     base = primitives()
     if spec.shape not in (base.SPHERE, base.CYLINDER):
         return spec
@@ -511,6 +530,57 @@ def fitted(spec: FarfieldSpec, bounds) -> FarfieldSpec:
     sized = base.suggest(spec.shape, bounds, spec.padding, axis)
     return replace(spec, radius=float(sized['radius']),
                    length=float(sized.get('length', spec.length)))
+
+
+#: The ready set-ups for the six sides of a box, in the order of the list.
+START_FROM = ('open', 'ground', 'half', 'ground_half')
+#: Their distances, in bounding-box diagonals: the wake needs the most room.
+_AROUND, _BEHIND = 3.0, 6.0
+
+
+def ground_side(flow: str = '') -> str:
+    """The side a ground lies on: under the model, whatever way it flows."""
+    return 'yMin' if flow[1:] == 'z' else 'zMin'
+
+
+def symmetry_sides(kind: str, flow: str = '') -> tuple[str, ...]:
+    """The sides half a model can be cut at, the usual one first."""
+    taken = [ground_side(flow)] if kind == 'ground_half' else []
+    free = [label for label in primitives().SIDES
+            if label[0] != flow[1:] and label not in taken]
+    return tuple(sorted(free, key=lambda label: label != 'yMin'))
+
+
+def start_from(kind: str, flow: str = '', symmetry: str = '') -> dict:
+    """``{label: (distance, name, type)}`` of the ready set-up *kind*.
+
+    *flow* is ``+x`` .. ``-z``: it comes in at the inlet and leaves at the
+    outlet; empty for neither. *symmetry* is the side half a model is cut at.
+    """
+    rows = {label: (_AROUND, '', 'far_field') for label in primitives().SIDES}
+    if flow:
+        ends = (flow[1] + 'Min', flow[1] + 'Max')
+        inlet, outlet = ends if flow[0] == '+' else ends[::-1]
+        rows[inlet] = (_AROUND, 'inlet', 'inlet')
+        rows[outlet] = (_BEHIND, 'outlet', 'outlet')
+    if kind in ('ground', 'ground_half'):
+        rows[ground_side(flow)] = (0.0, 'ground', 'wall')
+    if kind in ('half', 'ground_half'):
+        allowed = symmetry_sides(kind, flow)
+        rows[symmetry if symmetry in allowed else allowed[0]] = (
+            0.0, 'symmetry', 'symmetry')
+    return rows
+
+
+def blockage(primitive, bounds) -> tuple[float, float, float] | None:
+    """The share of the section across each axis that the box round the model
+    (*bounds*, Gmsh order) fills; ``None`` for a sphere or a cylinder."""
+    if primitive['shape'] != 'box':
+        return None
+    shares = [(float(bounds[axis + 3]) - float(bounds[axis]))
+              / float(primitive['span'][axis]) for axis in range(3)]
+    return tuple(math.prod(share for at, share in enumerate(shares)
+                           if at != axis) for axis in range(3))
 
 
 def title(spec: FarfieldSpec) -> str:

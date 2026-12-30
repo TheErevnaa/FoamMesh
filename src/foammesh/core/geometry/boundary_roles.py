@@ -195,6 +195,45 @@ def flat_boundaries(boundaries: Iterable) -> tuple[str, ...]:
     return tuple(names)
 
 
+def only_walls_sentence(boundaries: Iterable) -> str:
+    """What a page says of a closed model with no opening, or ``''``.
+
+    For a flow inside the model: a pipe whose ends nobody named goes out with
+    walls alone. A face between two parts is no boundary and is not counted.
+    """
+    roles = {}
+    for entry in boundaries:
+        name, category = _pair(entry)
+        role = boundary_role(name, category)
+        if name and role != 'interface':
+            roles.setdefault(name, role)
+    if not roles or set(roles.values()) != {'wall'}:
+        return ''
+    said = ('The only boundary is a wall' if len(roles) == 1
+            else f'All {len(roles)} boundaries are walls')
+    return f'{said}: the flow has no inlet and no outlet.'
+
+
+def mesh_boundaries(patches: Iterable[Mapping]) -> tuple[tuple[str, str], ...]:
+    """``(name, role)`` of the patches of a written mesh that hold faces.
+
+    A wall is known by its type; what joins two parts or two processors is
+    ``interface``, and any other type is an opening or a plane of symmetry.
+    """
+    result = []
+    for patch in patches:
+        kind = str(patch.get('type') or '').strip().lower()
+        if patch.get('nFaces') == 0:
+            continue
+        if kind.startswith(('mapped', 'cyclic', 'nonconformal', 'processor',
+                            'internal')):
+            role = 'interface'
+        else:
+            role = 'wall' if kind == 'wall' else UNKNOWN_ROLE
+        result.append((str(patch.get('name') or ''), role))
+    return tuple(result)
+
+
 def default_layer_pattern(names: Sequence[str]) -> str:
     """The ``addLayersControls/layers`` key that selects exactly *names*.
 
@@ -208,13 +247,15 @@ def default_layer_pattern(names: Sequence[str]) -> str:
 
 
 def defaulted_targets_sentence(targets: Sequence[str],
-                               flat: Sequence[str] = ()) -> str:
+                               flat: Sequence[str] = (),
+                               outer: Sequence[str] = ()) -> str:
     """What a layers page says about targets it chose rather than was given.
 
     Plan 32 W4 asks for the defaulted targets to be highlighted. A colour is
     not a statement, so the mark is this sentence, naming every boundary the
     role rule picked and every boundary it left flat: the first of them and
-    how many there are, where they are many (DP-8543).
+    how many there are, where they are many (DP-8543). *outer*: the sides of
+    the outer domain that are walls and are not among them (DP-9565).
     """
     if not targets:
         return ''
@@ -227,4 +268,10 @@ def defaulted_targets_sentence(targets: Sequence[str],
         text += ' %s %s no layers, because %s role is not wall.' % (
             names_text(flat), agreeing(len(flat), 'grows', 'grow'),
             agreeing(len(flat), 'its', 'their'))
+    if outer:
+        text += (' %s, %s of the outer domain, %s no layers either; add the '
+                 'name to a group here to grow them there.' % (
+                     names_text(outer),
+                     agreeing(len(outer), 'a wall side', 'wall sides'),
+                     agreeing(len(outer), 'grows', 'grow')))
     return text

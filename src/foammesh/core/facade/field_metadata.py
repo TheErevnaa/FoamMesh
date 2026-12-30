@@ -1741,7 +1741,7 @@ FIELD_OVERRIDES: dict[str, dict] = {
                          'for OpenFOAM it is published one cell thick between '
                          'empty patches, or as a wedge between wedge patches; '
                          'for SU2 it is written as a 2D mesh (NDIME= 2). '
-                         'Boundary layers and the farfield box are not '
+                         'Boundary layers and the outer domain are not '
                          'applied to a section.',
     },
     'gmsh.dimensionality.wedge_axis': {
@@ -1770,9 +1770,9 @@ FIELD_OVERRIDES: dict[str, dict] = {
                          'gmsh.dimensionality.mode != three_d',),
         'documentation': 'Patch names for the boundary curves of the '
                          'section, as "inlet: 1; outlet: 3; walls: 2, 4". '
-                         'The numbers are the curve tags a run without names '
-                         'publishes as edge_1, edge_2, ...; a curve not '
-                         'listed keeps that name. The names become the '
+                         'The numbers are those of the curves in the list '
+                         'under this field; a curve without a name is '
+                         'published as edge_1, edge_2, ... The names become the '
                          'OpenFOAM patches and the SU2 markers, and a name '
                          'starting with a boundary category (inlet, outlet, '
                          'symmetry, wall ...) is typed as one.',
@@ -1855,12 +1855,13 @@ FIELD_OVERRIDES: dict[str, dict] = {
     'gmsh.options.overrides': {'ui_location': 'workflow.gmsh.compute'},
     'gmsh.size_fields.controls/{id}/size_inside': {
         'documentation': 'Element size the field asks for inside its region '
-                         '(on the scope, inside the ball, box or cylinder).',
+                         '(on the scope, inside the ball, box or cylinder). '
+                         'A larger size than the target size is cut to it.',
     },
     'gmsh.size_fields.controls/{id}/size_outside': {
         'documentation': 'Element size the field asks for away from its '
-                         'region. Under the Min combiner a size larger than '
-                         'the global target does not coarsen anything.',
+                         'region. A larger size than the target size is cut '
+                         'to it, however the size fields combine.',
     },
     'gmsh.size_fields.controls/{id}/distance_min': {
         'documentation': 'Distance threshold only: up to this distance from '
@@ -2013,7 +2014,8 @@ FIELD_OVERRIDES: dict[str, dict] = {
             'Element size at To, and everywhere past it.'),
     },
     'gmsh.surface_sizes.controls/{id}/target_size': {
-        'documentation': 'Element size on this surface.',
+        'documentation': 'Element size on this surface. A larger size than '
+                         'the target size is cut to it.',
     },
     'gmsh.surface_sizes.controls/{id}/blend_distance': {
         'documentation': 'Distance over which the size grows from this '
@@ -2034,11 +2036,13 @@ FIELD_OVERRIDES: dict[str, dict] = {
                          'each curve in scope. Gmsh reads point sizes only '
                          'while "From points" is ticked on the Sizing '
                          'page; with it off the row is skipped with a '
-                         'warning.',
+                         'warning. Beside the automatic size field the size '
+                         'is a size field of its own.',
     },
     'gmsh.volume_controls.controls/{id}/target_size': {
         'documentation': 'Element size inside this volume. Auto uses the '
-                         'global target size.',
+                         'target size, and a larger size than that is cut '
+                         'to it.',
     },
     # Plan 36 RP11.
     'gmsh.volume_controls.controls/{id}/volume_type': {
@@ -2147,12 +2151,14 @@ FIELD_OVERRIDES: dict[str, dict] = {
     'gmsh.describe_geometry.shape': {
         'title': 'Outer domain shape',
         'documentation': 'Box, sphere or cylinder. The shape is cut against '
-                         'the solids. On Gmsh its faces publish as '
-                         'far_field_xMin .. far_field_zMax (box), far_field '
-                         '(sphere), or far_field_side, far_field_inlet and '
-                         'far_field_outlet (cylinder, the caps ordered along '
-                         'the axis); on snappyHexMesh the whole shape is one '
-                         'patch, far_field. Those are names, not boundary '
+                         'the solids. A box has six patches, '
+                         'far_field_xMin .. far_field_zMax, or the names '
+                         'given to its sides; with One patch it has one, '
+                         'far_field. A sphere is one patch, far_field. A '
+                         'cylinder is far_field_side, far_field_inlet and '
+                         'far_field_outlet on Gmsh (the caps ordered along '
+                         'the axis), and one patch, far_field, on '
+                         'snappyHexMesh. Those are names, not boundary '
                          'conditions.',
     },
     'gmsh.describe_geometry.centre_mode': {
@@ -2188,6 +2194,16 @@ FIELD_OVERRIDES: dict[str, dict] = {
                          'padding.',
         'applies_when': ('gmsh.describe_geometry.shape == box',),
     },
+    'gmsh.describe_geometry.one_patch': {
+        'title': 'One patch',
+        'documentation': 'Padded box with snappyHexMesh only: join the six '
+                         'sides in one patch, far_field. The box is then cut '
+                         'out of a larger base grid. Off, the box is the base '
+                         'grid and each side is a patch of its own, as with '
+                         'Gmsh.',
+        'applies_when': ('gmsh.describe_geometry.shape == box',
+                         'gmsh.describe_geometry.each_side == false'),
+    },
     **{
         f'gmsh.describe_geometry.sides.{axis}_{end}.{leaf}': {
             'title': f'{axis.upper()} {end} {leaf}',
@@ -2220,7 +2236,7 @@ FIELD_OVERRIDES: dict[str, dict] = {
     },
     'gmsh.describe_geometry.length': {
         'title': 'Cylinder length',
-        'documentation': 'Cap to cap, in metres, centred on the farfield '
+        'documentation': 'Cap to cap, in metres, centred on the outer domain '
                          'centre. It must hold every body with clearance '
                          'along the axis.',
         'unit': 'm',

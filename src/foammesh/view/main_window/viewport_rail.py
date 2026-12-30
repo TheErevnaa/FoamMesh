@@ -712,7 +712,7 @@ class ViewportRail(QObject):
         if widget is not button and widget.layout() is not None:
             widget.layout().setContentsMargins(0, 0, 0, 0)
         if isinstance(button, QToolButton):
-            # A push button (the axes, the ruler) would print the words.
+            # A push button (the axes) would print the words.
             if not button.text():
                 button.setText(title)
             button.setAutoRaise(True)
@@ -1146,6 +1146,7 @@ class ViewportRail(QObject):
                 # The switch itself is hidden; its entry says its state.
                 button = tool.button
                 action = menu.addAction(button.icon(), tool.title)
+                action.setObjectName(f'railMore_{key}')
                 action.setToolTip(tool.tip)
                 action.setEnabled(button.isEnabled())
                 if button.isCheckable():
@@ -1157,6 +1158,7 @@ class ViewportRail(QObject):
             action = menu.addAction(
                 tinted_icon(':/graphicsIcons/' + tool.icon,
                             QSize(GLYPH, GLYPH), GLYPH_STROKE_PX), tool.title)
+            action.setObjectName(f'railMore_{key}')
             action.setToolTip(tool.tip)
             action.setEnabled(tool.enabled)
             action.triggered.connect(
@@ -1166,8 +1168,9 @@ class ViewportRail(QObject):
                 menu.addSeparator()
             self._extraOverflow(menu)
         if menu.isEmpty():
-            menu.addAction(self.tr('Everything fits at this size')).setEnabled(
-                False)
+            nothing = menu.addAction(self.tr('Everything fits at this size'))
+            nothing.setObjectName('railMoreNothing')
+            nothing.setEnabled(False)
 
     # -- a rail tool's own menu (Plan 45 N) -------------------------------- #
 

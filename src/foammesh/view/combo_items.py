@@ -12,7 +12,7 @@ item wrapper at all.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 
 #: The role a QStandardItem keeps its flags in.
 FLAGS_ROLE = Qt.ItemDataRole.UserRole - 1
@@ -28,6 +28,34 @@ def set_item_enabled(combo, index: int, enabled: bool) -> None:
     flags = (flags | Qt.ItemFlag.ItemIsEnabled) if enabled else (
         flags & ~Qt.ItemFlag.ItemIsEnabled)
     model.setData(cell, int(flags.value), FLAGS_ROLE)
+
+
+class GreyRows(QObject):
+    """DP-9611. A press on a grey row of *combo*'s list chooses nothing.
+
+    Qt closes the list and tells ``activated`` for the row that was current
+    before it. The press ends here instead, and *say* is given the tip of the
+    row, which is why it is grey.
+    """
+
+    _PRESSES = (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+                QEvent.Type.MouseButtonDblClick)
+
+    def __init__(self, combo, say):
+        super().__init__(combo)
+        self._combo = combo
+        self._say = say
+        combo.view().viewport().installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() not in self._PRESSES:
+            return False
+        cell = self._combo.view().indexAt(event.position().toPoint())
+        if not cell.isValid() or cell.flags() & Qt.ItemFlag.ItemIsEnabled:
+            return False
+        if event.type() == QEvent.Type.MouseButtonRelease:
+            self._say(str(cell.data(Qt.ItemDataRole.ToolTipRole) or ''))
+        return True
 
 
 def item_enabled(combo, index: int) -> bool | None:

@@ -178,7 +178,7 @@ def _swept(gmsh, out) -> list:
     twice. A number whose curve is not in the model stays as it came.
     """
     gmsh.model.geo.synchronize()
-    raw = vars(gmsh).get('_t', gmsh)                    # past the log
+    raw = getattr(gmsh, '__dict__', {}).get('_t', gmsh)                    # past the log
     there = {(int(d), int(t)) for d, t in raw.model.getEntities()}
     rows = [(int(d), int(t)) for d, t in out]
     return list(dict.fromkeys(
@@ -187,7 +187,7 @@ def _swept(gmsh, out) -> list:
 
 def _errors(gmsh) -> tuple:
     """How far Gmsh has told its errors, for :func:`_said_since`."""
-    raw = vars(gmsh).get('_t', gmsh)                    # past the log
+    raw = getattr(gmsh, '__dict__', {}).get('_t', gmsh)                    # past the log
     try:
         return str(raw.logger.getLastError() or ''), len(raw.logger.get())
     except Exception:                                      # noqa: BLE001
@@ -197,7 +197,7 @@ def _errors(gmsh) -> tuple:
 def _said_since(gmsh, mark) -> str:
     """DP-8508. The error Gmsh told after *mark*, or ``''``: its "last error"
     stays the last one for as long as the program runs."""
-    raw = vars(gmsh).get('_t', gmsh)
+    raw = getattr(gmsh, '__dict__', {}).get('_t', gmsh)
     try:
         last = str(raw.logger.getLastError() or '')
         told = [line for line in raw.logger.get()[mark[1]:]
@@ -358,9 +358,129 @@ def shaped_faces(gmsh, kind: str, params: dict) -> list:
     return sorted(faces)
 
 
+#: DP-9505. ``{(dim, tag): box}`` of what the build steps made in this
+#: process and is still there. The box tells it from what took its number
+#: after the model was emptied.
+_BUILT: dict = {}
+
+
+def _present(gmsh) -> set:
+    raw = getattr(gmsh, '__dict__', {}).get('_t', gmsh)                    # past the log
+    try:
+        return {(int(d), int(t)) for d, t in raw.model.getEntities()}
+    except Exception:                                      # noqa: BLE001
+        return set()
+
+
+def _still_built(gmsh, there) -> set:
+    if not _BUILT:
+        return set()
+    raw = getattr(gmsh, '__dict__', {}).get('_t', gmsh)
+    tolerance = _model_tolerance(raw)
+    return {key for key, box in _BUILT.items() if key in there
+            and _same_box(_box_of(raw, *key), box, tolerance)}
+
+
+def is_own(gmsh, kind: str, params) -> bool:
+    """DP-9505. Whether a step names only what the build steps made: then it
+    is the same step wherever the imported geometry lies."""
+    if kind == 'farfield':
+        return False
+    try:
+        built = _still_built(gmsh, _present(gmsh))
+        return all((dim, tag) in built for dim, tags
+                   in _named(dict(params or {})).items() if dim >= 0
+                   for tag in tags)
+    except Exception:                                      # noqa: BLE001
+        return False
+
+
+def _move_built(gmsh, params) -> dict:
+    """DP-9505. Everything the build steps made, moved by one matrix: the
+    move of the whole model, which the imported geometry has made already.
+
+    A turn, an even scale and a move keep a cylinder a cylinder; Gmsh's
+    affine transformation makes a spline surface of it, so it is only for
+    what they cannot do.
+    """
+    matrix = _floats(params.get('matrix'), 'matrix entry')
+    rows = [matrix[at:at + 4] for at in (0, 4, 8)]
+    raw = getattr(gmsh, '__dict__', {}).get('_t', gmsh)
+    built = _still_built(gmsh, _present(gmsh))
+    top = sorted(key for key in built if not any(
+        (key[0] + 1, int(up)) in built
+        for up in raw.model.getAdjacencies(*key)[0]))
+    turn = _even(rows)
+    for kernel in KERNELS:
+        chosen = [key for key in top if entity_kernel(raw, *key) == kernel]
+        if not chosen:
+            continue
+        space = getattr(gmsh.model, kernel)
+        if turn is None:
+            if kernel == 'geo':
+                raise BuildError(
+                    'the Built-in kernel cannot mirror or stretch what was '
+                    'built with it; build it again on the Geometry build '
+                    'panel')
+            space.affineTransform(chosen, matrix[:12] + [0., 0., 0., 1.])
+        else:
+            axis, angle, factor = turn
+            if angle:
+                space.rotate(chosen, 0, 0, 0, *axis, angle)
+            if abs(factor - 1) > 1e-12:
+                space.dilate(chosen, 0, 0, 0, factor, factor, factor)
+            if any(row[3] for row in rows):
+                space.translate(chosen, *(row[3] for row in rows))
+        space.synchronize()
+    return {'created': [], 'moved': _created(top)}
+
+
+def _even(rows):
+    """``(axis, angle, factor)`` of a turn with an even scale, or ``None``."""
+    a = [row[:3] for row in rows]
+    volume = (a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+              - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+              + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]))
+    if volume <= 0:
+        return None
+    factor = volume ** (1 / 3)
+    r = [[value / factor for value in row] for row in a]
+    if any(abs(sum(r[i][k] * r[j][k] for k in range(3)) - (i == j)) > 1e-9
+           for i in range(3) for j in range(3)):
+        return None
+    # the quaternion from its largest part, which holds at half a turn too
+    parts = [1 + r[0][0] + r[1][1] + r[2][2], 1 + r[0][0] - r[1][1] - r[2][2],
+             1 - r[0][0] + r[1][1] - r[2][2], 1 - r[0][0] - r[1][1] + r[2][2]]
+    x, y, z = r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]
+    xy, xz, yz = r[0][1] + r[1][0], r[0][2] + r[2][0], r[1][2] + r[2][1]
+    w, x, y, z = ((parts[0], x, y, z), (x, parts[1], xy, xz),
+                  (y, xy, parts[2], yz), (z, xz, yz, parts[3])
+                  )[parts.index(max(parts))]
+    size = math.sqrt(x * x + y * y + z * z)
+    if size <= 1e-12 * abs(w):
+        return (0., 0., 1.), 0., factor
+    return (x / size, y / size, z / size), 2 * math.atan2(size, w), factor
+
+
 def apply(gmsh, kind: str, params: dict) -> dict:
     """Run one operation on the kernel in ``params['kernel']`` (default
     OpenCASCADE).  An operation the kernel lacks is refused with the reason."""
+    before = _present(gmsh)
+    built = _still_built(gmsh, before)
+    if kind == 'affine_transform' and (params or {}).get('built'):
+        with numbers_of_their_own(gmsh):
+            result = _move_built(gmsh, params)
+    else:
+        result = _apply(gmsh, kind, params)
+    there = _present(gmsh)
+    raw = getattr(gmsh, '__dict__', {}).get('_t', gmsh)
+    _BUILT.clear()
+    _BUILT.update({key: _box_of(raw, *key)
+                   for key in (built & there) | (there - before)})
+    return result
+
+
+def _apply(gmsh, kind: str, params: dict) -> dict:
     params = dict(params or {})
     # DP-7139: the entities the step names are found again by their boxes.
     params = follow_operands(gmsh, params, params.pop('operands', None))
@@ -516,7 +636,7 @@ def _shape(gmsh, p, make):
     the body was gone, and a step that made nothing was listed. The trial
     goes past the log of the calls and is taken away again.
     """
-    raw = vars(gmsh).get('_t', gmsh)                    # past the log
+    raw = getattr(gmsh, '__dict__', {}).get('_t', gmsh)                    # past the log
     occ = raw.model.occ
     mark = _errors(gmsh)
     counted = [occ.getMaxTag(dim) for dim in range(4)]
@@ -933,7 +1053,7 @@ def _join(gmsh, faces, where: str, loose: int) -> str:
     """DP-8504. Join the edges of *faces* that lie in one place, when that
     closes them, and answer ``''``. Else where they are open; the model is
     then as it was: copies are tried first, past the log of the calls."""
-    raw = vars(gmsh).get('_t', gmsh)
+    raw = getattr(gmsh, '__dict__', {}).get('_t', gmsh)
     occ = raw.model.occ
     named = [(2, face) for face in faces]
     counted, made = [occ.getMaxTag(dim) for dim in range(4)], []
@@ -1587,7 +1707,7 @@ def _sewing_fills(gmsh, selection, repairs) -> bool:
     Tried in a model of its own: a copy healed beside the bodies left its old
     faces in the model, also when the step was refused (DP-9441).
     """
-    raw = vars(gmsh).get('_t', gmsh)                    # past the log
+    raw = getattr(gmsh, '__dict__', {}).get('_t', gmsh)                    # past the log
     model, occ = raw.model, raw.model.occ
     hollow = [occ.getMass(*item) for item in selection if item[0] == 3
               and len(occ.getSurfaceLoops(item[1])[0]) > 1]
@@ -1633,7 +1753,7 @@ def _healing_refused(gmsh, healer, selection, repairs) -> str:
     loose surfaces (DP-9443). A shared wall, or a sheet in a body, that
     cannot be joined again after the healing is lost (DP-9442, DP-9444).
     """
-    raw = vars(gmsh).get('_t', gmsh)                    # past the log
+    raw = getattr(gmsh, '__dict__', {}).get('_t', gmsh)                    # past the log
     model, occ = raw.model, raw.model.occ
     wanted = [item for item in selection if item[0] == 3]
     if not wanted:
@@ -2003,7 +2123,7 @@ def _run_geo_text(gmsh, text: str) -> None:
     path = os.path.join(base, 'sweep_lines.geo')
     with open(path, 'w', encoding='utf-8', newline='\n') as handle:
         handle.write(text)
-    raw = vars(gmsh).get('_t', gmsh)          # past the log
+    raw = getattr(gmsh, '__dict__', {}).get('_t', gmsh)          # past the log
     import gmsh_startup_v1
     try:
         gmsh_startup_v1.read_file(raw, path)
@@ -2083,7 +2203,7 @@ def _common_normal(gmsh, selection):
     not find extruded node"), whatever the thickness or the set of normals.
     """
     gmsh.model.geo.synchronize()
-    raw = vars(gmsh).get('_t', gmsh)                    # past the log
+    raw = getattr(gmsh, '__dict__', {}).get('_t', gmsh)                    # past the log
     if any(dim != 2 or raw.model.getType(2, abs(tag)) != 'Plane'
            for dim, tag in selection):
         return None

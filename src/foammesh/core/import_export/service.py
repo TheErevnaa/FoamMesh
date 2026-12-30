@@ -161,11 +161,15 @@ class ExportEntry:
     source_path: str = ''
 
     def to_dict(self) -> dict:
+        from foammesh.core.export import what_is_kept
         return {'entry_id': self.entry_id, 'label': self.label,
                 'maturity': self.maturity, 'available': self.available,
                 'reason': self.reason, 'destination': self.destination,
                 'suffix': self.suffix, 'notes': self.notes,
-                'source': self.source, 'source_path': self.source_path}
+                'source': self.source, 'source_path': self.source_path,
+                # D09-S2. What the file keeps, said before it is written.
+                'keeps': what_is_kept.of_entry(
+                    self.entry_id, self.source, self.source_path)}
 
 
 @dataclass(frozen=True)
@@ -599,12 +603,20 @@ def _su2_identity_problems(census, document: dict) -> tuple[list, list]:
     return problems, warnings
 
 
+#: DP-9491. Of a tool that is still being looked for, as the menus say it.
+CHECKING_OPENFOAM = 'Checking the OpenFOAM environment…'
+
+
 class ImportExportService:
     """Single service boundary for menu and authored-workflow export callers."""
 
     def __init__(self, utilities: dict[str, str] | None = None, *,
-                 staging_id: str = ''):
+                 staging_id: str = '',
+                 reasons: dict[str, str] | None = None):
+        """*reasons*: why a utility is not among *utilities*, where that is
+        not that it was looked for and not found (DP-9491)."""
         self._utilities = dict(utilities or {})
+        self._reasons = dict(reasons or {})
         self._staging_id = staging_id
 
     def formats(self, *, case_path=None):
@@ -678,6 +690,24 @@ class ImportExportService:
             return artifact
         except Exception:                                    # noqa: BLE001
             return None
+
+    @classmethod
+    def su2_model_refusal(cls, case_path) -> str:
+        """Why what was meshed has no form in an SU2 file, such as a solid
+        body beside the fluid, or ``''``. DP-9529: the list of the formats
+        asks the same as the export, before it is pressed."""
+        from foammesh.core.gmsh.manifest import accepted_run_engine
+        from foammesh.core.import_export.handoff import (
+            su2_intent_refusal, su2_mesh_refusal, su2_missing_boundaries)
+
+        case = Path(case_path)
+        run = accepted_run_engine(case)
+        own = cls.native_su2_artifact(case) is not None
+        # DP-7272. The recorded interfaces are the polyMesh's. The run's own
+        # mesh.su2 is another mesh, and its job says what it was made with.
+        return (su2_intent_refusal(None if own else case, run)
+                or su2_mesh_refusal(run, own)
+                or su2_missing_boundaries(case)[0])
 
     @classmethod
     def su2_route_refusal(cls, case_path) -> str:
@@ -962,7 +992,7 @@ class ImportExportService:
         return ExportEntry(
             entry_id=entry_id, label=registry_spec.display_name or label,
             maturity=registry_spec.maturity.value or maturity, available=available,
-            reason='' if available else
+            reason='' if available else self._reasons.get(utility_name) or
             f'{utility_name} was not found in the configured OpenFOAM environment',
             destination=destination,
             suffix=registry_spec.extensions[0] if registry_spec.extensions else '',
@@ -1438,25 +1468,15 @@ class ImportExportService:
         )
         from foammesh.core.gmsh.manifest import accepted_run_engine
         from foammesh.core.import_export.handoff import (
-            mesh_frame, su2_intent_refusal, su2_mesh_refusal,
-            su2_missing_boundaries, su2_notes)
+            mesh_frame, su2_missing_boundaries, su2_notes)
 
         case = Path(case_path).resolve()
-        refusal = self.su2_route_refusal(case)
+        refusal = self.su2_route_refusal(case) or self.su2_model_refusal(case)
         if refusal:
             raise ValueError(refusal)
         run = accepted_run_engine(case)
         native = self.native_su2_artifact(case)
-        # DP-7272. The recorded interfaces are the polyMesh's. The run's own
-        # mesh.su2 is another mesh, and its job says what it was made with.
-        refusal = su2_intent_refusal(None if native is not None else case,
-                                     run) or su2_mesh_refusal(
-                                         run, native is not None)
-        if refusal:
-            raise ValueError(refusal)
-        refusal, without = su2_missing_boundaries(case)
-        if refusal:
-            raise ValueError(refusal)
+        without = su2_missing_boundaries(case)[1]
         # DP-7741. The run's own file is the mesh as it was made; the case's
         # may have been scaled, moved or turned since, its pairs with it.
         frame = None if native is not None else mesh_frame(case)

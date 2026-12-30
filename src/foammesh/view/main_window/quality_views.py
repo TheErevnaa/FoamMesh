@@ -159,11 +159,11 @@ class MeshQualityViews(QObject):
 
     def set_worst_values(self, on: bool) -> None:
         self._worst_on = bool(on)
-        if self._worst_on and self._hushed is not None:
+        if self._worst_on:
             self._hushed = None
-            self.refresh()
         self._push('labels.worst', self._worst_on)
         self.layer().set_enabled(self._worst_on, self._caption_on)
+        self.refresh()                      # the caption names the labels
         self._notify('worst', self._worst_on)
 
     def set_caption(self, on: bool) -> None:
@@ -235,6 +235,11 @@ class MeshQualityViews(QObject):
 
     #: DP-9097. The check whose worst cells Reset inspection unlabelled.
     _hushed = None
+
+    def hasMarks(self) -> bool:
+        """Whether a cell is named or a pick of one is waited for."""
+        return bool(self._tab._pick_element.isChecked()
+                    or self.layer().selected() is not None)
 
     def reset(self) -> None:
         """DP-9097. Reset inspection: no label and no mark stays."""
@@ -347,14 +352,16 @@ class MeshQualityViews(QObject):
 
     def _show_verdict(self, stamp) -> None:
         """A mesh shown plainly (no quality colouring): the three worst cells
-        the tab lists, and the caption of the metric the checkMesh report
-        judged hardest, so the labels show on every tab (section 3)."""
+        the tab lists, on every tab (section 3), and a caption of the view.
+
+        DP-9069. The caption names what is in the picture: a measure of the
+        check only while its values stand on the cells. The figures of the
+        check are in the Mesh quality tab."""
         tab = self._tab
         verdict = tab.verdict()
         if verdict.get('stale'):
             self.clear()                # DP-8140. Of another mesh than this.
             return
-        metric = wv.headline_metric(verdict.get('metrics'))
         targets = []
         hushed = self._hushed is not None and self._hushed == verdict
         for element in () if hushed else tab.listed_elements():
@@ -372,17 +379,18 @@ class MeshQualityViews(QObject):
             if len(targets) >= wv.LABEL_COUNT:
                 break
         self._set_beyond(None, None)
-        if not targets and metric is None:
+        if not targets and not verdict.get('metrics'):
             self.clear()
             return
         layer = self.layer()
         layer.set_targets(targets)
-        if metric is None:
-            layer.set_caption(())
-            return
-        layer.set_caption(wv.verdict_caption(
-            case=self._case_name(), metric=metric, shown=self._view_shown(),
-            source=verdict_source(verdict), scale_name=self._scale_name,
+        shown, source = [self._view_shown()], ''
+        if targets and self._worst_on:
+            shown.append(tab.listed_title())
+            source = verdict_source(verdict)
+        layer.set_caption(wv.plain_caption(
+            case=self._case_name() or 'mesh',
+            shown=' · '.join(filter(None, shown)), source=source,
             version=_version(), stamp=stamp))
 
     def _show_quality(self, manager, info, stamp) -> None:

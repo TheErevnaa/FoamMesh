@@ -64,7 +64,7 @@ def _read_one_solid(path) -> list | None:
             if name is None:
                 head, line, block = block.partition(b'\n')
                 words = head.decode('utf-8', 'replace').split()
-                if not line or not words or words[0] != 'solid':
+                if not line or not words or words[0].lower() != 'solid':
                     return None
                 name = ' '.join(words[1:]) or Path(path).stem
             at = block.rfind(b'endfacet') + 8
@@ -111,10 +111,12 @@ def read_stl_solids(path) -> list[tuple[str, np.ndarray]]:
         words = line.split()
         if not words:
             continue
-        if words[0] == 'solid':
+        # DP-9503. The words of the format may be written in capitals.
+        keyword = words[0].lower()
+        if keyword == 'solid':
             current = (' '.join(words[1:]) or Path(path).stem, [])
             solids.append(current)
-        elif words[0] == 'vertex' and current is not None:
+        elif keyword == 'vertex' and current is not None:
             vertices.append([float(item) for item in words[1:4]])
             if len(vertices) == 3:
                 current[1].append(vertices)
@@ -187,8 +189,11 @@ def forget(case_path) -> None:
 
 
 def write_stl(path, name: str, triangles: np.ndarray) -> None:
+    from foammesh.core.geometry.exact_points import digits
+    number = digits(triangles)                                  # DP-9467
     facet = ('facet normal %.9g %.9g %.9g\n outer loop\n'
-             + 3 * '  vertex %.9g %.9g %.9g\n' + ' endloop\nendfacet\n')
+             + 3 * f'  vertex {number} {number} {number}\n'
+             + ' endloop\nendfacet\n')
     with open(path, 'w', encoding='utf-8') as file:
         file.write(f'solid {name}\n')
         for start in range(0, len(triangles), _FACETS):

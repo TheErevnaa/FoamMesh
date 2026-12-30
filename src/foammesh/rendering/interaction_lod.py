@@ -564,13 +564,10 @@ def _followMapper(lod, source) -> None:
     # The part's depth bias (ActorInfo's polygon offset), so patches that
     # share faces do not fight on the copy either.
     try:
-        from vtkmodules.vtkCommonCore import reference
-        for name in ('Polygon', 'Line'):
-            factor, units = reference(0.0), reference(0.0)
-            getattr(source, f'GetRelativeCoincidentTopology{name}'
-                            'OffsetParameters')(factor, units)
+        from foammesh.rendering.depth_step import as_set
+        for name, (factor, units) in zip(('Polygon', 'Line'), as_set(source)):
             getattr(lod, f'SetRelativeCoincidentTopology{name}'
-                         'OffsetParameters')(factor.get(), units.get())
+                         'OffsetParameters')(factor, units)
     except Exception:                                      # noqa: BLE001
         logger.debug('interaction detail offset follow failed', exc_info=True)
 

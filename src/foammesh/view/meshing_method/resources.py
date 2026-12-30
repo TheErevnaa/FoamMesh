@@ -120,15 +120,42 @@ def store(resources: Resources, settings=None) -> bool:
     return bool(setter(resources.mode, resources.cores))
 
 
-def count(resources: Resources, engine_id: str = 'snappy') -> int:
+def _auto(engine_id: str, of_case: bool = True):
+    """Auto's count as a run of the open case gets it (DP-9604).
+
+    The size of the mesh was left out: a small snappyHexMesh case read
+    "15 cores" here and ran on two. *of_case* False: a case that is still to
+    be made, whose size nothing tells.
+    """
+    from foammesh.core.execution.resources import auto_cpu_count
+    engine = engine_id or 'snappy'
+    cells = _expected_cells(engine) if of_case else None
+    return (auto_cpu_count(engine, expected=cells) if cells
+            else auto_cpu_count(engine))
+
+
+def _expected_cells(engine_id: str) -> int | None:
+    from foammesh.view.engine_context import WHEN_SNAPPY, engine_holds
+    if not engine_holds(engine_id, *WHEN_SNAPPY):
+        return None
+    try:
+        from foammesh.app import app
+        from foammesh.core.facade.domain_operations import DomainOperations
+        return DomainOperations._expected_snappy_cells(
+            app.facadeClient.session())
+    except Exception:                                        # noqa: BLE001
+        return None                 # no case is open
+
+
+def count(resources: Resources, engine_id: str = 'snappy', *,
+          of_case: bool = True) -> int:
     """The ranks (snappyHexMesh) or threads (Gmsh) a run of these gets."""
     if resources.mode == 'serial':
         return 1
     if resources.cores > 0:
         return int(resources.cores)
     try:
-        from foammesh.core.execution.resources import auto_cpu_count
-        return int(auto_cpu_count(engine_id or 'snappy').count)
+        return int(_auto(engine_id, of_case).count)
     except Exception:                                        # noqa: BLE001
         return max(1, machine_cores() - 1)
 
@@ -144,16 +171,16 @@ def header_text(resources: Resources, engine_id: str = 'snappy', *,
     return text
 
 
-def tooltip(resources: Resources, engine_id: str = 'snappy') -> str:
+def tooltip(resources: Resources, engine_id: str = 'snappy', *,
+            of_case: bool = True) -> str:
     """The header control's tooltip: how the count was reached."""
-    number = count(resources, engine_id)
+    number = count(resources, engine_id, of_case=of_case)
     unit = 'threads' if str(engine_id).startswith('gmsh') else 'ranks'
     if resources.mode == 'serial':
         head = 'Serial: one process.'
     elif resources.mode == 'auto':
         try:
-            from foammesh.core.execution.resources import auto_cpu_count
-            reason = auto_cpu_count(engine_id or 'snappy').reason
+            reason = _auto(engine_id, of_case).reason
         except Exception:                                    # noqa: BLE001
             reason = ''
         head = f'Auto: {number} cores… {reason}'.rstrip()
@@ -169,10 +196,11 @@ KEPT_NOTE = ('Kept for this machine; a change applies to the next run and '
              'unlocks nothing.')
 
 
-def basis_line(resources: Resources, engine_id: str = 'snappy') -> str:
+def basis_line(resources: Resources, engine_id: str = 'snappy', *,
+               of_case: bool = True) -> str:
     """The line under the cores box: the count and how it was reached,
     without the note on what it is not (that is its tooltip)."""
-    text = tooltip(resources, engine_id)
+    text = tooltip(resources, engine_id, of_case=of_case)
     return text[:-len(KEPT_NOTE)].rstrip() if text.endswith(KEPT_NOTE) else text
 
 

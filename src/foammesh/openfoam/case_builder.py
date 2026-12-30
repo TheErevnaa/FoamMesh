@@ -28,6 +28,7 @@ from uuid import uuid4
 
 from . import background_mesh
 from .dict_format import format_dictionary_file
+from foammesh.core.geometry import exact_points
 from foammesh.core.layer_patterns import (
     CORRECT_THE_PATTERN, PatternError, matching_patches, quoted_key,
     unmatched_alternatives)
@@ -36,6 +37,7 @@ from foammesh.core.quantities import (
     agreeing, count_text, format_group, names_text, place_text)
 from foammesh.core.mesh import body_bore, fine_zone
 from foammesh.core.naming import humanise_option, split_words
+from foammesh.db import volume_bands
 from foammesh.support.error_words import error_words
 from foammesh.core.mesh.zone_names import (  # noqa: F401 - CHT2: one rule, re-exported
     cell_zone_names, cell_zone_word, cell_zone_words, shape_word)
@@ -864,7 +866,7 @@ class CaseBuilder:
         try:
             return snappy_farfield.resolve(spec, self.bbox)
         except ValueError as error:
-            raise ValueError(f'farfield: {error}') from None
+            raise ValueError(str(error)) from None
 
     def _cut_farfield(self):
         """The farfield snappy cuts the mesh to, or ``None``.
@@ -2937,6 +2939,7 @@ class CaseBuilder:
             else:
                 entry['level'] = self._surface_feature_level(item)
             entries.append(entry)
+        self._warn_of_bands_without_group('castellation/refinementSurfaces')
         if entries and not attached and self._elements('castellation/featureBands'):
             # Bands exist and none of them reached a file. Silence here would
             # be a ramp the user authored, saw in the table, and never got.
@@ -3573,7 +3576,10 @@ class CaseBuilder:
             return tuple(seeds)
         # DP-8991. A dry pass knows no point yet: the run puts a region into
         # the space it finds, not at the middle of the geometry, and is judged
-        # again then.
+        # again then. DP-9028: unless it was told where that is.
+        to_be = self.__dict__.get('_seed_to_be')
+        if to_be is not None:
+            return (tuple(float(value) for value in to_be),)
         if (self.prepared_geometry is not None
                 and not self.__dict__.get('_dry_pass')):
             seed = self.prepared_geometry.manifest.get('fluid_seed')
@@ -3637,10 +3643,14 @@ class CaseBuilder:
                 try:
                     from vtkmodules.vtkIOGeometry import vtkSTLReader
 
+                    from foammesh.core.geometry.exact_points import (
+                        with_exact_points)
+
                     reader = vtkSTLReader()
                     reader.SetFileName(str(path))
                     reader.Update()
-                    polydata = reader.GetOutput()
+                    polydata = with_exact_points(               # DP-9467
+                        reader.GetOutput(), path)
                 except Exception:  # noqa: BLE001 - an unreadable file is
                     continue       # no room measured, not a failed write
                 CaseBuilder._staged_surface_cache[key] = polydata
@@ -4123,11 +4133,14 @@ class CaseBuilder:
                 logger.info('no level was found for %s: %s', name, error)
         return wanted
 
-    def level_across(self, prepared_geometry, width, across=1, smallest=0.0):
+    def level_across(self, prepared_geometry, width, across=1, smallest=0.0,
+                     body=False):
         """The level that puts *across* cells, and never less than hold it
         (``thin_spaces.CELLS``), through a place *width* wide, with no cell
         asked for below *smallest*; ``None`` when the grid is not one box
-        (DP-8245)."""
+        (DP-8245). *body*: the place is a body the fluid goes round. It gets
+        no fewer than *across* cells, its edges too: where no line from cell
+        to cell meets a small body only its edges refine anything."""
         from foammesh.core.geometry import thin_spaces, zone_cells
 
         self._take_the_box_of(prepared_geometry)
@@ -4137,6 +4150,12 @@ class CaseBuilder:
         base = zone_cells._size(grid, 0)
         least = max(0, math.ceil(math.log2(
             base * thin_spaces.CELLS / width) - 1e-6))
+        if body:
+            level = max(0, math.ceil(math.log2(
+                base / max(width / max(across, 1), smallest)) - 1e-6))
+            return zone_cells.Place(
+                None, width, max(level - coarser, 0), base / 2 ** level,
+                least=max(min(least, level) - coarser, 0), edges=True)
         # The nearest level, as for a gap the size field measured.
         level = max(least, round(math.log2(
             base / max(width / max(across, 1), smallest))))
@@ -4774,7 +4793,8 @@ class CaseBuilder:
         source.Update()
         return triangles_of(source.GetOutput())
 
-    def surface_role_refusals(self, prepared_geometry=None) -> list:
+    def surface_role_refusals(self, prepared_geometry=None,
+                              seed=None) -> list:
         """Every :class:`SurfaceRoleRefusal` the dictionaries would meet.
 
         DP-6071. The surface roles are lowered here exactly as
@@ -4786,8 +4806,10 @@ class CaseBuilder:
         mapping) gives the surface files the dictionaries would stage; without
         it only the relations, which need no file, are judged. Anything other
         than a surface-role refusal is left to the run that meets it.
+        *seed* is where the run puts the region of a case with none.
         """
         self._dry_pass = True
+        self._seed_to_be = seed
         if prepared_geometry is not None:
             self.prepared_geometry = prepared_geometry
             self.surfaces = staged_surface_plan(prepared_geometry)
@@ -6835,10 +6857,9 @@ class CaseBuilder:
                         requested=asked[name], applied=0, severity='warning')
         return result
 
-    #: DP-6678. A sheet is held still while layers are added when its rim
-    #: stands at least this many of the largest background cells clear of
-    #: every other surface.
-    SHEET_HOLD_CLEARANCE_CELLS = 2.0
+    #: DP-6678. A sheet is held still while layers are added unless its rim
+    #: lies on another surface: comes within this many of its own cells.
+    SHEET_ON_A_WALL_CELLS = 0.5
 
     #: How many points at most are measured along one edge of a rim.
     _RIM_SAMPLES_PER_EDGE = 64
@@ -6885,16 +6906,43 @@ class CaseBuilder:
             try:
                 from vtkmodules.vtkIOGeometry import vtkSTLReader
 
+                from foammesh.core.geometry.exact_points import (
+                    with_exact_points)
+
                 reader = vtkSTLReader()
                 reader.SetFileName(str(path))
                 reader.Update()
-                polydata = reader.GetOutput()
+                polydata = with_exact_points(                   # DP-9467
+                    reader.GetOutput(), path)
             except Exception:  # noqa: BLE001 - not read: nothing is held
                 return None
             CaseBuilder._staged_surface_cache[key] = polydata
         if polydata is None or not polydata.GetNumberOfPoints():
             return None
         return polydata, key
+
+    def _drawn_polydata(self, names) -> dict | None:
+        """``{name: (polydata, key)}`` of the drawn shapes *names*, as
+        :meth:`_staged_polydata` gives a file; ``None`` if one of them is no
+        drawn shape, or has no end."""
+        from .shared_wall_names import _surface
+
+        found = {}
+        try:
+            for key, volume in self._elements('geometry').items():
+                name = shape_word(str(self._item_value(
+                    volume, 'name', f'volume_{key}')))
+                if (name not in names
+                        or self._item_value(volume, 'gType') != 'volume'):
+                    continue
+                shape = self._drawn_shape(volume)
+                triangles = self.drawn_shape_triangles(shape)
+                if triangles is not None:
+                    found[name] = (_surface(triangles),
+                                   (name, repr(sorted(shape.items()))))
+        except Exception:  # noqa: BLE001 - not read: nothing is held
+            return None
+        return found if len(found) == len(set(names)) else None
 
     @classmethod
     def _rim_samples(cls, polydata, spacing: float) -> list:
@@ -6932,7 +6980,7 @@ class CaseBuilder:
         return samples
 
     def free_sheet_patch_names(self, refinement_surfaces) -> tuple[str, ...]:
-        """The two patches of every sheet that stands clear of the rest.
+        """The two patches of every sheet whose rim lies on nothing else.
 
         DP-6678. A sheet inside a region (an internal face, a jump surface)
         is written ``faceZone`` + ``faceType internal``; while snappyHexMesh
@@ -6948,10 +6996,14 @@ class CaseBuilder:
 
         A sheet whose rim is on a wall is left to slide: held, the layers
         stop short of it (measured on the same duct with the square made to
-        span it: 2.69 layers against 2.78). So only a sheet whose whole rim
-        is at least `SHEET_HOLD_CLEARANCE_CELLS` background cells from every
-        other staged surface is named here, and none when that cannot be
-        measured (no case, a surface that is not a staged STL).
+        span it: 2.69 layers against 2.78). So a sheet with a rim on another
+        surface is not named here (`SHEET_ON_A_WALL_CELLS`), and none is when
+        that cannot be measured (no case, a surface with no end).
+
+        A rim only near a wall slid as well: held from two background cells
+        on, a fan of 0.04 m2 four of its cells from the walls ended at 0.032.
+        And one drawn shape in the case let every sheet slide, by a sixth of
+        its area: a shape is measured as it is drawn.
         """
         zoned = {}
         for key, entry in (refinement_surfaces or {}).items():
@@ -6963,20 +7015,27 @@ class CaseBuilder:
             return ()
         by_name = {str(surface.get('name')): surface
                    for surface in self.surfaces}
-        if any(str(key) not in by_name for key in refinement_surfaces):
-            return ()               # a surface that is not a staged file
+        drawn = [str(key) for key in refinement_surfaces
+                 if str(key) not in by_name]
         cell = self._largest_background_cell()
         if cell is None:
             return ()
-        needed = self.SHEET_HOLD_CLEARANCE_CELLS * cell
-        staged = {}
+        needed = {}
+        for name in zoned:
+            level = refinement_surfaces[name].get('level') or (0,)
+            needed[name] = (self.SHEET_ON_A_WALL_CELLS * cell
+                            / 2.0 ** int(level[-1]))
+        staged = self._drawn_polydata(drawn) if drawn else {}
+        if staged is None:
+            return ()
         for name, surface in by_name.items():
             read = self._staged_polydata(surface)
             if read is None:
                 return ()
             staged[name] = read
         cache_key = (tuple(sorted(key for _data, key in staged.values())),
-                     tuple(sorted(zoned.items())), needed)
+                     tuple(sorted(zoned.items())),
+                     tuple(sorted(needed.items())))
         cached = CaseBuilder._free_sheet_cache.get(cache_key)
         if cached is not None:
             return cached
@@ -6996,7 +7055,7 @@ class CaseBuilder:
                     if other not in distances:
                         distances[other] = distance_to(staged[other][0])
                     measure = distances[other].EvaluateFunction
-                    if any(abs(float(measure(point))) < needed
+                    if any(abs(float(measure(point))) < needed[name]
                            for point in samples):
                         clear = False
                         break
@@ -7054,12 +7113,22 @@ class CaseBuilder:
                 names.append(name)
         for patches in self.wall_patches().values():
             names += [name for name in patches if name not in names]
-        for label, _faces in BOUNDARY_FACES:
+        for label in self._outer_side_names() or [
+                label for label, _faces in BOUNDARY_FACES]:
             if label not in names:
                 names.append(label)
         if BACKGROUND_PATCH_GROUP not in names:
             names.append(BACKGROUND_PATCH_GROUP)
         return tuple(names)
+
+    def _outer_side_names(self) -> list[str]:
+        """DP-9565. The faces of the block, where they are the sides of the
+        outer domain and have the names of those."""
+        from foammesh.core.mesh import snappy_farfield
+
+        spec = snappy_farfield.active(self.db)
+        return (list(snappy_farfield.patch_names_of(spec))
+                if spec is not None and spec.sided else [])
 
     def _pattern_targets(self) -> tuple[str, ...]:
         """Every name a layer pattern can select: the patches, the faces of
@@ -7073,8 +7142,9 @@ class CaseBuilder:
             typed = background_mesh.typed_names(document)
         except Exception:  # noqa: BLE001 - a db without the base grid
             typed = []
-        names += (background_mesh.written_names(typed).values()
-                  if typed else block)
+        if not self._outer_side_names():
+            names += (background_mesh.written_names(typed).values()
+                      if typed else block)
         for row in self._elements('castellation/refinementSurfaces').values():
             names += str(self._item_value(row, 'patchGroups', '') or ''
                          ).replace(',', ' ').split()
@@ -7683,7 +7753,7 @@ class CaseBuilder:
                 self._item_value(row, 'castellationGroup'))
             level = 0 if group is None else int(self._item_value(
                 self._item_element(group, 'surfaceRefinement'),
-                'maximumLevel', 0) or 0)
+                'minimumLevel', 0) or 0)
             level = max(level, volumes.get(str(key), 0))
             every.append(level)
             if (not matched.isdisjoint(patches.get(str(key), ()))
@@ -7834,6 +7904,12 @@ class CaseBuilder:
     def _patch_wall_cells(self, d: dict, raised: int = 0) -> dict:
         """``{patch: the cell at its wall in metres}``, where it is known.
 
+        The cell of the lower surface level: snappyHexMesh refines a wall to
+        its higher one only where neighbouring cells see it bend by more than
+        the resolve feature angle, at an edge or a corner. MEASURED on a
+        sphere with levels 1 and 3: its cells were those of level 1, and the
+        thicknesses worked out from level 3 were four times wrong.
+
         *raised*: by how much the levels of *d* are above those set.
         """
         base = self._base_cell()
@@ -7844,7 +7920,7 @@ class CaseBuilder:
         def top(entry):
             level = entry.get('level') if isinstance(entry, dict) else None
             if isinstance(level, (list, tuple)) and len(level) == 2:
-                return int(level[1])
+                return int(level[0])
             return None
 
         surfaces = ((d.get('castellatedMeshControls') or {})
@@ -7897,7 +7973,13 @@ class CaseBuilder:
         Where some groups hold lengths and others shares, the lengths are
         written as they were typed and the shares as lengths, each from the
         cell at its own wall.
+
+        A first layer typed as a length is written as one. As a share of one
+        cell it was wrong on every wall that has more than one size of them:
+        2 mm came out as 8.4 mm on a sphere with levels 1 and 3.
         """
+        if any(self._RELATIVE_FINAL in values for values in entries.values()):
+            self._layer_relative_sizes = False
         lengths = not self._layer_relative_sizes
         shares = [key for key, share in self._layer_shares.items()
                   if lengths and share]
@@ -7944,8 +8026,6 @@ class CaseBuilder:
                     share * cell / first) ** (1.0 / (int(layers) - 1))
             if key in shares:
                 values['minThickness'] *= cell
-            elif not lengths:
-                values['firstLayerThickness'] = first / cell
         rest = [key for key in shares if key not in marked]
         if not rest:
             return
@@ -8706,12 +8786,17 @@ class CaseBuilder:
 
         DP-9383. They stand in the same editor as the bands, and were dropped
         without a word as soon as there was one. The pair a new group starts
-        with is nobody's request; one that cannot stand among the bands is
-        left out, and that is said.
+        with, in the form (`start_distance`) or without one, is nobody's
+        request; one that cannot stand among the bands is left out, and that
+        is said.
         """
         own = (float(self._item_value(refinement, 'distance', 1.0)),
                int(self._item_value(refinement, 'volumeRefinementLevel', 1)))
-        if not rows or own in rows or own == (1.0, 1):
+        start = volume_bands.start_distance(
+            None if self.bbox is None else self._bbox_tuple(self.bbox))
+        if not rows or own in rows or own[1] == 1 and any(
+                math.isclose(own[0], given, rel_tol=1e-6)
+                for given in (1.0, start)):
             return rows
         ramp = sorted([*rows, own])
         if all(near[0] < far[0] and near[1] >= far[1]
@@ -8820,8 +8905,31 @@ class CaseBuilder:
                 'mesh. Move it, or set its size and position again',
                 field_id='castellation/refinementVolumes', requested=name)
 
+    def _warn_of_bands_without_group(self, groups: str) -> None:
+        """Name the bands that name no group of *groups*: they refine nothing,
+        and a band of a group with another name was dropped without a word."""
+        path = volume_bands.BANDS_OF[groups]
+        names = {str(self._item_value(row, 'groupName', ''))
+                 for row in self._elements(groups).values()}
+        lost = list(dict.fromkeys(
+            str(self._item_value(band, 'groupName', ''))
+            for band in self._elements(path).values()))
+        lost = [name for name in lost if name not in names]
+        if not lost:
+            return
+        kind = ('distance' if path == volume_bands.PATH else 'feature')
+        named = ', '.join(f'"{name}"' for name in lost if name.strip())
+        self.warn(
+            'refinement.bands.no_group',
+            f'the {kind} bands of {named} refine nothing: there is no such '
+            'refinement group. Give them the name of a group, or remove them'
+            if named else f'{kind} bands without a group refine nothing. Give '
+            'them the name of a group, or remove them',
+            field_id=path, requested=lost, applied='(not written)')
+
     def _refinement_regions(self) -> dict:
         result: dict[str, dict] = {}
+        self._warn_of_bands_without_group('castellation/refinementVolumes')
         self._warn_of_volumes_outside()
         surface_names = {surface['name'] for surface in self.surfaces}
         surface_names.update(self._whole_files())
@@ -9098,7 +9206,10 @@ class CaseBuilder:
         # farfield cannot be cut by it: both are refused before writing.
         farfield = self._farfield()
         if farfield is not None:
-            self._farfield_checks(farfield, seeds, excludes)
+            names = self._seed_names()
+            self._farfield_checks(farfield, (
+                [(name, 'fluid', seed) for name, seed in zip(names, seeds)]
+                if len(names) == len(seeds) else seeds), excludes)
         self._add_optional(castellated, 'castellation', (
             'gapLevelIncrement', 'planarAngle'))
         self._add_toggles(castellated, 'castellation', (
@@ -9492,6 +9603,13 @@ class CaseBuilder:
             written[name] = p
         return written
 
+    def _exact_surfaces(self, text: str) -> str:
+        """*text* with the surfaces of a model far from the origin named by
+        a file OpenFOAM reads in double precision (DP-9467)."""
+        return exact_points.for_openfoam(
+            text, Path(self.case_dir) / 'constant' / 'triSurface',
+            None if self.bbox is None else self._bbox_tuple(self.bbox))
+
     def write_case_staged(self, case_dir, prepared_geometry=None) -> DictionaryManifest:
         """Generate dictionaries in staging and atomically promote each file.
 
@@ -9511,6 +9629,15 @@ class CaseBuilder:
             self.stage_feature_pieces(case_dir)
             self.stage_farfield_edges(case_dir)
             staged_system = staging / 'system'
+            for name in generated:
+                source = staged_system / name
+                text = source.read_text(encoding='utf-8')
+                exact = self._exact_surfaces(text)
+                if exact != text:
+                    source.write_text(exact, encoding='utf-8')
+            exact_points.drop_unused(
+                case_dir / 'constant' / 'triSurface',
+                None if self.bbox is None else self._bbox_tuple(self.bbox))
             entries = []
             for name in sorted(generated):
                 source = staged_system / name
@@ -9837,6 +9964,7 @@ class CaseBuilder:
             str(item['name']): dict(item)
             for item in previous.get('files', ())}
         for name, text in rendered.items():
+            text = self._exact_surfaces(text)
             destination = system / name
             temporary = destination.with_suffix(destination.suffix + '.tmp')
             temporary.write_text(text, encoding='utf-8')

@@ -36,9 +36,11 @@ from foammesh.core import display_unit
 from foammesh.app import app
 from foammesh.core.facade.errors import FacadeError
 from foammesh.core.geometry.features.manifest import DEFAULT_FEATURE_ANGLE_DEG
+from foammesh.core.geometry.surface_uses import MERGE, SPLIT, what_happens
 from foammesh.db.configurations_schema import GeometryType
 from foammesh.view import closed_case
 from foammesh.view.facade_client import FailedResult, query, submit
+from foammesh.view.geometry.rename_many_dialog import RenameManyDialog
 from foammesh.view.geometry.feature_angle_panel import (project_feature_angle,
                                                      seed_from_project)
 from foammesh.view.theming.metrics import CompactDoubleSpinBox, UnitLabel, unit_cell
@@ -68,6 +70,26 @@ SPLIT_ANGLE_RANGE = (1.0, 179.0)
 SPLIT_ANGLE_DIALOG_WIDTH = 360
 SPLIT_ANGLE_BOX_WIDTH = 110
 #: `_renameTarget`'s answer for a volume row, which this Rename refuses.
+
+
+def used_in(action, keys) -> str:
+    """Which settings use the geometry rows *keys*, and what *action* does to
+    each, for the box that asks for it; ``''`` where none does."""
+    rows = configuration_view(app.facadeClient).getElements('geometry')
+    wanted = {str(key) for key in keys}
+    names = {str(key): str(row.value('name'))
+             for key, row in rows.items() if str(key) in wanted}
+    if not names:
+        return ''
+    uses = query(app.facadeClient, 'geometry.patches.list',
+                 {'used_in': True}).payload.get('used_in')
+    if not isinstance(uses, dict):
+        return ''
+    return display_unit.in_text(what_happens(names, uses, action))
+
+
+def _below(text) -> str:
+    return f'\n\n{text}' if text else ''
 
 
 def built_model_reason(tr, built) -> str:
@@ -163,6 +185,24 @@ class BoundaryOperations:
     def refresh(self):
         raise NotImplementedError
 
+    def _usedIn(self, action, chosen, geometryId=None):
+        """What uses the boundaries *chosen* (or every one of the file
+        *geometryId*) and what *action* does to it: the lines of its box."""
+        wanted = {str(item.get('patch_uuid')) for item in chosen or ()}
+        keys = {str(item.get('tree_id')) for item in chosen or ()}
+        try:
+            rows = configuration_view(app.facadeClient).getElements('geometry')
+            return used_in(action, [
+                key for key, row in rows.items()
+                if row.value('gType') != GeometryType.VOLUME.value
+                and (str(key) in keys
+                     or str(row.value('patchUuid') or '-') in wanted
+                     or geometryId and str(row.value('geometryId'))
+                     == str(geometryId))])
+        except (AttributeError, FacadeError, KeyError, LookupError, TypeError,
+                ValueError):
+            return ''
+
     def _runPatchEdit(self, operation, parameters):
         # C31-12. Scheduled instead of run on the GUI thread: merging,
         # splitting and renaming boundaries all rewrite the geometry manifest
@@ -251,7 +291,9 @@ class BoundaryOperations:
                         'This writes a new geometry revision; the current one stays '
                         'recoverable from the Revisions strip.').format(
                             count, parameters['angle_deg'],
-                            label or self.tr('the surface')),
+                            label or self.tr('the surface'))
+                + _below(self._usedIn(SPLIT, (), preview.get('geometry_id')
+                                      or parameters.get('geometry_id'))),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes, then=answered)
 
@@ -326,9 +368,11 @@ class BoundaryOperations:
                 'patch_uuids': [item.get('patch_uuid') for item in chosen],
                 'name': name.strip()}))
 
+        used = self._usedIn(MERGE, chosen)
         dialogs.getText(
             self, self.tr('Merge boundaries'),
-            self.tr('Name for the merged boundary'),
+            self.tr('{0}Name for the merged boundary').format(
+                f'{used}\n\n' if used else ''),
             text=chosen[0].get('name') or '', then=answered)
         return result[0] if result else None
 
@@ -346,8 +390,27 @@ class BoundaryOperations:
         if why:
             self._say(why)
             return None
-        return self._runPatchEdit('geometry.patches.split',
-                                  {'patch_uuid': chosen[0].get('patch_uuid')})
+        result = []
+
+        def split():
+            result.append(self._runPatchEdit('geometry.patches.split', {
+                'patch_uuid': chosen[0].get('patch_uuid')}))
+
+        # Undo brings the merge back, so it is asked only where settings of
+        # the boundary go to the pieces.
+        used = self._usedIn(SPLIT, chosen)
+        if not used:
+            split()
+        else:
+            messages.askQuestion(
+                self, self.tr('Split merged'),
+                self.tr('Split {0} into the faces it was made from?').format(
+                    chosen[0].get('name')) + _below(used),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+                then=lambda answer: answer == QMessageBox.StandardButton.Yes
+                and split())
+        return result[0] if result else None
 
 
 class BoundaryActions(QWidget, BoundaryOperations):
@@ -378,7 +441,8 @@ class BoundaryActions(QWidget, BoundaryOperations):
 
         self._renameAction = QAction(self.tr('Rename…'), self)
         self._renameAction.setToolTip(self.tr(
-            'Give the selected boundary the name the solver will see'))
+            'Give the selected boundary the name the solver will see. With '
+            'several selected, name them all at once.'))
         self._renameAction.triggered.connect(self._renameSelected)
         self._mergeAction = QAction(self.tr('Merge selected…'), self)
         self._mergeAction.setToolTip(self.tr(
@@ -721,10 +785,6 @@ class BoundaryActions(QWidget, BoundaryOperations):
             return None, self.tr(
                 'No row is selected in the geometry list. Select the one '
                 'row to rename, then choose Rename again.')
-        if len(keys) > 1:
-            return None, self.tr(
-                '{0} rows are selected. Rename works on one row at a time: '
-                'select just the row to rename.').format(len(keys))
         key = keys[0]
         row = self._treeRows(keys).get(key)
         if row is None:
@@ -748,7 +808,35 @@ class BoundaryActions(QWidget, BoundaryOperations):
             return {**chosen[0], 'name': shown or chosen[0].get('name')}, None
         return {'name': str(row.get('name') or ''), 'tree_id': key}, None
 
+    def _renameSeveral(self, keys):
+        """New names for the rows *keys*, seen beside the old before OK."""
+        try:
+            rows = {str(key): str(row.value('name') or '') for key, row in
+                    configuration_view(app.facadeClient)
+                    .getElements('geometry').items()}
+            names = {key: rows[key] for key in keys}
+        except (FacadeError, KeyError, LookupError, TypeError) as error:
+            self._say(str(error))
+            return None
+        result = []
+        dialog = RenameManyDialog(self, names, [
+            name for key, name in rows.items() if key not in names])
+
+        def finished(code):
+            if code == QDialog.DialogCode.Accepted:
+                result.append(self._runPatchEdit(
+                    'geometry.rename_many', {'names': dialog.names()}))
+            dialog.deleteLater()
+
+        dialogs.openDialog(dialog, finished,
+                           modality=Qt.WindowModality.ApplicationModal)
+        return result[0] if result else None
+
     def _renameSelected(self):
+        keys = [str(key) for key in self._selectedIds()]
+        if (len(keys) > 1 and app.facadeClient is not None
+                and app.facadeClient.has_case()):
+            return self._renameSeveral(keys)
         patch, why = self._renameTarget()
         if patch is None:
             messages.information(self, self.tr('Rename'), why)

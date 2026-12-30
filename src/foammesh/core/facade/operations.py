@@ -260,6 +260,13 @@ def _lifecycle_operations() -> list[OperationDescriptor]:
                             artifact_contract=('archive',),
                             parameters_schema=_destination_schema(
                                 'the archive to write; ends with .zip')),
+        OperationDescriptor('case.take_over',
+                            'Take over a case held by another computer', 'case',
+                            ImpactClass.FILE_PRODUCING,
+                            parameters_schema={'type': 'object', 'properties': {}},
+                            summary='For a refusal whose holders name another '
+                                    'computer that no longer works on the '
+                                    'case. Holders on this computer stay.'),
         OperationDescriptor('case.clean.preview', 'Preview a clean', 'case', ImpactClass.READ),
         OperationDescriptor('case.clean', 'Clean the case', 'case', ImpactClass.DESTRUCTIVE,
                             recovery='none'),
@@ -446,6 +453,24 @@ def _geometry_operations() -> list[OperationDescriptor]:
         OperationDescriptor('geometry.rename',
                             'Rename a geometry and its boundary patch', 'case',
                             ImpactClass.REVERSIBLE_EDIT, reversible=True),
+        OperationDescriptor(
+            'geometry.rename_many', 'Rename several boundaries', 'case',
+            ImpactClass.REVERSIBLE_EDIT, reversible=True,
+            summary='New names for the rows geometry_ids, in one step: by '
+                    'prefix (prefix, start), replace (find, replace) or '
+                    'position (the side of its body each lies on); or names, '
+                    'a name for each row. preview answers with the names and '
+                    'changes nothing.',
+            parameters_schema={'type': 'object', 'properties': {
+                'geometry_ids': {'type': 'array'},
+                'by': {'type': 'string',
+                       'enum': ['prefix', 'replace', 'position']},
+                'prefix': {'type': 'string'},
+                'start': {'type': 'integer'},
+                'find': {'type': 'string'},
+                'replace': {'type': 'string'},
+                'names': {'type': 'object'},
+                'preview': {'type': 'boolean'}}}),
         OperationDescriptor('geometry.patches.list',
                             'List the boundary patches', 'case',
                             ImpactClass.READ),
@@ -1206,7 +1231,10 @@ def build_operation_registry(field_json_schema: dict, collection_ids,
         OperationDescriptor(
             'history.undo', 'Undo the latest change set', 'case',
             ImpactClass.REVERSIBLE_EDIT, reversible=True, recovery='undo',
-            summary='Local human GUI owner undoes the latest reversible change set.'),
+            summary='Undo of the Edit menu: takes back the last step of the case, '
+                    'whoever made it. expected_revision refuses it when the '
+                    'case has changed since. history.revert_change_set takes '
+                    'back only a change set that is named.'),
         OperationDescriptor(
             'history.redo', 'Redo the last undone change set', 'case',
             ImpactClass.REVERSIBLE_EDIT, reversible=True, recovery='undo'),
@@ -1260,4 +1288,8 @@ def build_operation_registry(field_json_schema: dict, collection_ids,
     from .plan48 import discover_descriptors
     for descriptor in discover_descriptors():
         registry.register(descriptor)
+    # DP-9555. What a handler does not show is written down.
+    from .operation_schemas import written
+    for descriptor in registry.descriptors():
+        registry.register(written(descriptor))
     return registry

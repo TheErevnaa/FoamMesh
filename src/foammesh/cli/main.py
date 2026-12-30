@@ -33,14 +33,19 @@ from pathlib import Path
 
 
 def _execute(case, operation: str, parameters: dict | None = None):
-    from foammesh.cli.facade_cli import execute_case_operation
-    from foammesh.core.facade import FacadeError
+    """The operation's result, or None when it was refused and said so.
+
+    A command that gets None leaves with exit code 2 (DP-9552).
+    """
+    from foammesh.cli.facade_cli import execute_case_operation, say_refusal
+    from foammesh.core.facade.refusals import refusal_of
     try:
         return execute_case_operation(case, operation, parameters)
-    except FacadeError as error:
-        print(f'error [{error.code}]: {error}', file=sys.stderr)
-        if error.details:
-            print(json.dumps(error.details, sort_keys=True), file=sys.stderr)
+    except Exception as error:                              # noqa: BLE001
+        refusal = refusal_of(error)
+        if refusal is None or not refusal.callers:
+            raise
+        say_refusal(refusal)
         return None
 
 
@@ -76,22 +81,26 @@ def _cmd_checkmesh(args) -> int:
 
 def _cmd_generate(args) -> int:
     """Import a surface, set the base domain, and generate an OpenFOAM case dir."""
+    if not Path(args.stl).is_file():
+        # DP-9558. Before the case is made, or the mesher of one is set.
+        print(f'error: there is no surface file {args.stl}', file=sys.stderr)
+        return 2
     selected = _execute(args.out, 'mesh.engine.select', {
         'engine_id': 'snappy',
         'confirmed': True,
         'reason': 'Snappy selected by the explicit generate command',
     })
     if selected is None:
-        return 1
+        return 2
     imported = _execute(args.out, 'geometry.import', {
         'source': str(args.stl),
         **({'unit': args.unit} if getattr(args, 'unit', None) else {})})
     if imported is None:
-        return 1
+        return 2
     bbox = imported.payload.get('bbox')
     if not bbox or len(bbox) != 6:
         print('error: imported geometry has no finite bounding box', file=sys.stderr)
-        return 1
+        return 2
     # DP-576. The margin round the geometry is the project's standoff, saved
     # in the case, not a pad only this command knows about: the same case
     # then writes the same blockMeshDict from the desktop, the facade and
@@ -101,16 +110,18 @@ def _cmd_generate(args) -> int:
     if max(spans) <= 0 or min(spans) < 0:
         print('error: imported geometry has no extent to build a domain round',
               file=sys.stderr)
-        return 1
+        return 2
     diagonal = sum(span ** 2 for span in spans) ** 0.5
     standoff = 0.5 * diagonal / max(spans)
     configured = _execute(args.out, 'configuration.patch', {
         'patch': {'meshing.base_grid.standoff': standoff}})
     if configured is None:
-        return 1
+        return 2
     generated = _execute(args.out, 'workflow.generate_dictionaries',
                          {'bbox': list(bbox)})
-    if generated is None or generated.status != 'accepted':
+    if generated is None:
+        return 2
+    if generated.status != 'accepted':
         return 1
     print(json.dumps({'import': imported.payload, 'dictionaries': generated.payload},
                      indent=2, sort_keys=True))
@@ -139,7 +150,7 @@ def _cmd_info(args) -> int:
     result = _execute(args.case, 'mesh.info', {
         'display_unit': args.unit, 'report': args.report})
     if result is None:
-        return 1
+        return 2
     payload = result.payload or {}
     if args.report:
         print(payload.get('report'))
@@ -172,7 +183,9 @@ def _cmd_check(args) -> int:
     if getattr(args, 'quiet', False):
         # One line: what the check concluded, not everything it said.
         payload = result.payload or {}
-        report = payload.get('report') or payload.get('readiness') or {}
+        # DP-9551: checkMesh's own is in the report the check filed.
+        report = (payload.get('report') or payload.get('readiness')
+                  or (payload.get('parsed') or {}).get('result') or {})
         level = f"level={report['level']} " if report.get('level') else ''
         print(f"{result.status}: check={operation} "
               f"severity={report.get('severity', 'unknown')} {level}"
@@ -200,7 +213,7 @@ def _cmd_transform(args) -> int:
             parameters = {'vector': vector(args.values)}
     except (TypeError, ValueError) as error:
         print(f'error: {error}', file=sys.stderr)
-        return 1
+        return 2
     result = _execute(args.case, f'mesh.transform.{args.operation}', parameters)
     if result is None:
         return 2
@@ -211,7 +224,7 @@ def _cmd_transform(args) -> int:
 def _cmd_restore(args) -> int:
     result = _execute(args.case, 'mesh.restore', {})
     if result is None:
-        return 1
+        return 2
     print(json.dumps(result.to_dict(), indent=2, sort_keys=True, default=str))
     return 0
 
@@ -221,6 +234,7 @@ def _cmd_import_mesh(args) -> int:
     parameters = {'source': str(args.source)}
     if not args.from_case:
         parameters['format'] = args.format
+        parameters['unit'] = getattr(args, 'unit', None) or 'm'
     result = _execute(args.case, operation, parameters)
     if result is None:
         return 2
@@ -243,9 +257,9 @@ def _cmd_export(args) -> int:
         if str(args.format).strip().lower() in ('mesh', 'medit', 'meshb'):
             # DP-1437: the Medit writer is retired, not unknown.
             print(f'error: {MEDIT_RETIRED}', file=sys.stderr)
-            return 1
+            return 2
         print(f'error: unknown export format {args.format!r}', file=sys.stderr)
-        return 1
+        return 2
     parameters = {'write_format': args.write_format, 'compression': args.compression,
                   'commit_settings': args.commit_settings}
     if operation in {'case.export.native', 'case.export.vtk',
@@ -253,13 +267,13 @@ def _cmd_export(args) -> int:
                      'case.export.med', 'case.export.unv'}:
         if not args.dest:
             print(f'error: {args.format} export needs a destination', file=sys.stderr)
-            return 1
+            return 2
         parameters = {'destination': str(args.dest)}
     from foammesh.core.facade.file_names import ending_sentence
     said = ending_sentence(args.dest) if args.dest else ''
     if said:                    # DP-8937: ``resolve`` below drops the ending
         print(f'error: {said}', file=sys.stderr)
-        return 1
+        return 2
     if operation == 'case.export.fluent':
         # DP-8188. A name typed in a shell is relative to where it stands.
         parameters = ({'destination': str(Path(args.dest).resolve())}
@@ -293,7 +307,7 @@ def _cmd_formats(args) -> int:
 def _cmd_history(args) -> int:
     result = _execute(args.case, 'history.query', {'limit': 200})
     if result is None:
-        return 1
+        return 2
     print(json.dumps(result.payload, indent=2, sort_keys=True, default=str))
     return 0
 
@@ -587,6 +601,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help='converter format id (ignored with --from-case)')
     p_imp.add_argument('--from-case', action='store_true',
                        help='treat source as an OpenFOAM case to copy polyMesh from')
+    p_imp.add_argument('--unit', default='m', choices=('m', 'mm', 'cm', 'in'),
+                       help='unit of the lengths in the mesh file (ignored '
+                            'with --from-case)')
     p_imp.set_defaults(func=_cmd_import_mesh)
 
     p_exp = sub.add_parser('export', help='export a case through the shared service')
@@ -750,15 +767,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.set_defaults(func=_cmd_serve)
 
     # AF5: thin facade-client subcommands (field-get/set, op, snapshot, ...).
-    from foammesh.cli.facade_cli import add_facade_commands
+    from foammesh.cli.facade_cli import (add_facade_commands,
+                                         add_opening_options)
     add_facade_commands(sub)
+    add_opening_options(parser)
 
     return parser
 
 
 def main(argv=None) -> int:
+    from foammesh.cli.facade_cli import refusing
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    return refusing(args.func)(args)
 
 
 def _run_as_script(module_name=__name__):

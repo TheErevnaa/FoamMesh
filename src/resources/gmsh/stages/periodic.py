@@ -330,8 +330,13 @@ class PeriodicStage:
                 # again from the finished mesh (`copied_periodic_nodes`).
                 self.periodic_node_maps[int(slave)] = (int(master),
                                                        list(affine))
-                if int(slave) in laterals:
-                    # DP-6066. Not yet: see `declare_periodic_strips`.
+                if int(slave) in laterals or self.periodic_strips_pending:
+                    # DP-6066. Not yet: see `declare_periodic_strips`. Nor the
+                    # face between the strips: Gmsh moves the nodes of its
+                    # edges, the tops of the stacks, onto their partners.
+                    # DP-9489, MEASURED (4.15.2, a turned pair of 30 degrees,
+                    # 4 mm cells): by more than it looks for them, and the
+                    # volume pass ended in "Could not find extruded vertex".
                     self.periodic_strips_pending.append(
                         (int(master), int(slave), list(affine)))
                     continue

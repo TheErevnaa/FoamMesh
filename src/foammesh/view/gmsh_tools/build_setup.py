@@ -139,6 +139,8 @@ def run_dialog(window):
     from PySide6.QtWidgets import (
         QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout)
 
+    from widgets.grow_to_fit import grow_to_fit
+
     box = QDialog(window)
     box.setObjectName('gmshBuildSetupDialog')
     box.setWindowTitle(box.tr("FoamMesh's Gmsh"))
@@ -176,6 +178,7 @@ def run_dialog(window):
         setup.setEnabled(can_set_up(found))
         stop.setEnabled(bool(found.get('in_use'))
                         and not found.get('looked_after_by'))
+        grow_to_fit(box)                                      # DP-9544
 
     bridge.said.connect(show)
 

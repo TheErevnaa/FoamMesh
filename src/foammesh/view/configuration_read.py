@@ -18,6 +18,17 @@ def configuration_view(client=None):
     return view() if callable(view) else client.checkout()
 
 
+def counting_the_pairs_of_now(client, manifest):
+    """DP-9608. *manifest* of the prepared geometry, with the periodic pairs
+    the open case holds now; as it is where the case cannot be read."""
+    from foammesh.db.surface_intent import with_periodic_pairs_of_now
+    try:
+        return with_periodic_pairs_of_now(
+            manifest, configuration_view(client).data())
+    except Exception:                            # noqa: BLE001 - advisory
+        return manifest
+
+
 def case_configuration(app):
     """``app.db`` for a reader: the open case's view, ``None`` with no case.
 

@@ -1,5 +1,6 @@
 """Shared non-colour visual metrics for custom widgets."""
 import math
+import re
 from contextlib import contextmanager
 
 from PySide6.QtCore import QEvent, QObject, Qt
@@ -11,7 +12,8 @@ from PySide6.QtWidgets import (
 
 from . import appearance
 from widgets.layout_widgets import Cell, form_rows, form_widgets
-from widgets.typed_number import NotTaken, TypedNumber
+from widgets.typed_number import (
+    BEGUN, REFUSED, NotTaken, TypedNumber, point_form)
 
 FOCUS_WIDTH = 2
 #: The 1 px painted frame a floating control (the segmented control, the
@@ -1092,6 +1094,11 @@ class CompactDoubleSpinBox(ExactNumber, QDoubleSpinBox):
             return _value_sized_hint(self, super().minimumSizeHint())
 
 
+#: A number and the word after it, either of them absent.
+_LENGTH_TYPED = re.compile(
+    r'(?s)(?:([0-9.,]*[0-9][.,]?(?:[eE][-+]?[0-9]+)?)\s*([a-zA-Zµ]+)|.*)')
+
+
 class CompactSpinBox(TypedNumber, QSpinBox):
     """A whole-number box that is not as wide as the int32 it could hold.
 
@@ -1104,6 +1111,46 @@ class CompactSpinBox(TypedNumber, QSpinBox):
         super().__init__(parent)
         self.setMaximumWidth(NUMBER_FIELD_MAX_WIDTH)        # DP-2873
         self.valueChanged.connect(self._reHint)
+
+    #: What turns a length in metres into the whole number of this box; with
+    #: it the box takes "2 mm" too. It answers ``None`` where it cannot.
+    fromLength = None
+
+    def _ofLength(self, text: str):                  # noqa: N802
+        """The number a length *text* stands for; ``None``: it is no length.
+        ``NotTaken``: why the length is not taken."""
+        if self.fromLength is None:
+            return None
+        from foammesh.core import quantity_expr
+
+        number, unit = _LENGTH_TYPED.fullmatch(text.strip()).groups()
+        known = {name.lower(): size for name, size
+                 in quantity_expr.UNITS.items()}
+        if not number or not unit:
+            return None
+        metres = known.get(unit.lower())
+        size = float(point_form(number)) * (metres or 1.0)
+        if metres is None or not size > 0:
+            raise NotTaken(
+                f'{text.strip()}: a length is a number above 0 and '
+                'm, mm, cm, in or ft',
+                begun=any(name.startswith(unit.lower()) for name in known))
+        value = self.fromLength(size)
+        if value is None:
+            raise NotTaken(f'{text.strip()}: a length needs the base grid '
+                           'to be set first')
+        return min(max(int(value), max(self.minimum(), 0)), self.maximum())
+
+    def _plain(self, text: str) -> str:
+        value = self._ofLength(text)
+        return super()._plain(text) if value is None else str(value)
+
+    def _judge(self, text: str):
+        try:
+            self._ofLength(text)
+        except NotTaken as error:
+            return BEGUN if error.begun else REFUSED, str(error)
+        return super()._judge(text)
 
     def _reHint(self, _value) -> None:
         self.updateGeometry()

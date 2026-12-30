@@ -85,7 +85,7 @@ class Region:
             from scipy.spatial import cKDTree
             self._near = cKDTree(np.concatenate(
                 [triangles.mean(axis=1), triangles[:, 0]]))
-        return self._near.query(points, workers=-1)[0]
+        return self._near.query(points)[0]
 
     def _held(self, points):
         solids = self.skin.solids()
@@ -130,7 +130,7 @@ class Region:
             if tree is None:
                 return out
             away, index = tree.query(
-                points, distance_upper_bound=self.bands[0][0], workers=-1)
+                points, distance_upper_bound=self.bands[0][0])
             # On both sides: snappyHexMesh asks the nearest wall alone.
             near = np.isfinite(away)
             out[near] = asked[index[near]] + raised > level
@@ -687,6 +687,9 @@ def cells(block, counts, surfaces, *, files, seeds=(), between: int = 3,
     ``regions`` are the :class:`Region` the cells are refined in as well.
     """
     from scipy.spatial import cKDTree
+    # DP-9603. The trees are asked with one thread. MEASURED for a car of
+    # 400 mm: 1.2 s of window, and 7.3 s with a thread for each processor,
+    # made anew at each of the hundred questions.
     rng = np.random.default_rng(7535)
     block = np.asarray(block, dtype=float).reshape(3, 2)
     counts = np.asarray(counts, dtype=int)
@@ -772,8 +775,7 @@ def cells(block, counts, surfaces, *, files, seeds=(), between: int = 3,
                 continue
             tree, mine = found[level + 1]
             reach = float(np.linalg.norm(across) + spacing[mine].max())
-            away, index = tree.query(centres[rest], distance_upper_bound=reach,
-                                      workers=-1)
+            away, index = tree.query(centres[rest], distance_upper_bound=reach)
             hit = np.isfinite(away)
             rest, at = rest[hit], mine[index[hit]]
             offset = centres[rest] - points[at]
@@ -804,7 +806,7 @@ def cells(block, counts, surfaces, *, files, seeds=(), between: int = 3,
                     continue
                 away, index = found[above][0].query(
                     centres[rest], p=2 if by_length else 1,
-                    distance_upper_bound=reach, workers=-1)
+                    distance_upper_bound=reach)
                 hit = np.isfinite(away)
                 if by_length and found is on_walls:
                     # On a side of the grid it is the cell that would follow
@@ -818,8 +820,7 @@ def cells(block, counts, surfaces, *, files, seeds=(), between: int = 3,
             rest = np.nonzero(~split)[0]
             if to <= level or not len(rest):
                 continue
-            away, _i = tree.query(centres[rest], distance_upper_bound=distance,
-                                  workers=-1)
+            away, _i = tree.query(centres[rest], distance_upper_bound=distance)
             split[rest] |= np.isfinite(away)
         for item in regions:
             rest = np.nonzero(~split)[0]

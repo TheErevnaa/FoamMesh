@@ -140,6 +140,9 @@ class CaptureCard(QFrame):
     def record(self):
         return self._record
 
+    def isStale(self) -> bool:
+        return self._badge is not None
+
     def setThumbnail(self, image: QImage) -> None:
         if image.isNull():
             kind = self._path.suffix.lstrip('.').upper()
@@ -272,6 +275,27 @@ class CapturesPage(QWidget):
 
     def cardCount(self) -> int:
         return self._grid.count()
+
+    def readCaptures(self) -> list:
+        """DP-9560. What the cards show, in their order."""
+        read = []
+        for path, (_of, card) in self._cards.items():
+            record = card.record()
+            read.append({
+                'image': path.name, 'path': str(path),
+                'label': record.label, 'created': record.created,
+                'taken': _taken(record.created), 'format': record.format,
+                'run_id': record.run_id, 'result': record.result,
+                'mesh_changed_since': card.isStale(),
+                'has_view': bool(record.camera)})
+        return read
+
+    def press(self, action: str, image: str) -> None:
+        """DP-9560. *Restore view* or *Delete* of the card of *image*."""
+        card = next(card for path, (_of, card) in self._cards.items()
+                    if path.name == image)
+        (self.restoreRequested if action == 'restore'
+         else self.deleteRequested).emit(card.record())
 
     def _reveal(self, path: Path):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))

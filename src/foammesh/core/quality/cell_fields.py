@@ -47,9 +47,16 @@ The definitions:
     the face's points, **not** by the centroid separation. Normalising by
     ``|d|`` looks reasonable, is what a first implementation here did, and
     gave 0.874 where checkMesh reported 2.784 on the same mesh. Again the
-    worst over the cell's faces.
+    worst over the cell's faces. A boundary face has ``0.4|d|``, with ``d`` the
+    distance to the face (DP-9614). A face of a ``cyclic`` patch is measured, as
+    checkMesh does, with the cell on the other side of the pair; so is its
+    angle.
 ``cellAspectRatio``
-    OpenFOAM's ``1/6 * sum|Sf| / V^(2/3)``, normalised so a cube reads 1.
+    ``primitiveMeshCheck``'s ratio. The face areas of the cell are summed per
+    component; the largest sum over the smallest, taken over the directions
+    that are solved (not those of ``empty`` and ``wedge`` patches), is the
+    figure of a flat cell. In three dimensions it is at least
+    ``1/6 * sum / V^(2/3)``. A cube reads 1.
 ``cellVolume``
     the signed volume, by the same pyramid decomposition OpenFOAM uses.
 """
@@ -62,11 +69,16 @@ import numpy as np
 #: selector entry that colours by nothing.
 FIELD_NAMES = ('cellAspectRatio', 'nonOrthoAngle', 'skewness', 'cellVolume')
 
-CALCULATION_VERSION = 'foammesh.cell_fields.v1'
+CALCULATION_VERSION = 'foammesh.cell_fields.v3'
 
 #: Below this a face or cell is treated as degenerate and excluded from the
 #: ratios rather than producing an infinity that ruins the whole colour scale.
-_TINY = 1.0e-30
+#: OpenFOAM's own ``rootVSmall``: a sound cell of a very small model is not one.
+_TINY = 1.0e-150
+
+#: Values that differ by less than this share of their size differ only by
+#: rounding.
+_ALIKE = 1.0e-9
 
 
 def _face_geometry(mesh):
@@ -165,6 +177,9 @@ def _skewness(mesh, face_ids, face_centre, face_area, owner_centre, separation,
 
         fd = max(0.2|d|, max_p |svHat . (p - Cf)|)
 
+    At a boundary face (``precomputed_vector``) ``d`` ends at the face, not at
+    a cell beyond it, and checkMesh takes 0.4 of it (DP-9614).
+
     Normalising by ``|d|`` instead gave 0.874 where checkMesh reported 2.784 on
     the same mesh -- plausible, wrong, and exactly the kind of picture that
     disagrees with the log while looking healthy.
@@ -192,9 +207,120 @@ def _skewness(mesh, face_ids, face_centre, face_area, owner_centre, separation,
         'ij,ij->i', unit[slot],
         mesh.points[mesh.face_vertices[entries]] - face_centre[face_ids][slot]))
 
-    extent = 0.2 * np.linalg.norm(separation, axis=1)
+    floor = 0.2 if precomputed_vector is None else 0.4
+    extent = floor * np.linalg.norm(separation, axis=1)
     np.maximum.at(extent, slot, spread)
     return length / np.maximum(extent, _TINY)
+
+
+def _solved_directions(mesh) -> np.ndarray:
+    """Which of x, y and z are solved (``polyMesh::geometricD``).
+
+    ``empty`` and ``wedge`` patches take the direction they face out of the
+    aspect ratio, so a flat model is not judged by its thickness.
+    """
+    solved = np.ones(3, dtype=bool)
+    unsolved = {'empty': np.zeros(3), 'wedge': np.zeros(3)}
+    for patch in getattr(mesh, 'patches', None) or ():
+        if patch.patch_type not in unsolved or patch.n_faces <= 0:
+            continue
+        faces = np.arange(patch.start_face, patch.end_face, dtype=np.int64)
+        _centre, area = _face_geometry(_FaceSubset(mesh, faces))
+        if patch.patch_type == 'empty':
+            unsolved['empty'] += np.abs(area).sum(axis=0)
+        else:
+            # A wedge side leans off the plane it stands for.
+            facing = np.zeros(3)
+            facing[int(np.argmax(np.abs(area.sum(axis=0))))] = 1.0
+            unsolved['wedge'] += facing
+    for direction in unsolved.values():
+        length = float(np.linalg.norm(direction))
+        if length > 0.0:
+            solved &= direction / length <= 1.0e-6
+    return solved
+
+
+def _aspect_ratio(components, volume, solved) -> np.ndarray:
+    """``primitiveMeshCheck``'s aspect ratio of every cell.
+
+    ``components`` is the sum of ``|Sf|`` per direction over the cell's faces.
+    """
+    if solved.any():
+        judged = components[:, solved]
+        aspect = judged.max(axis=1) / np.maximum(judged.min(axis=1), _TINY)
+    else:
+        aspect = np.zeros(components.shape[0], dtype=np.float64)
+    if solved.all():
+        aspect = np.maximum(aspect, (1.0 / 6.0) * components.sum(axis=1)
+                            / np.cbrt(np.maximum(np.abs(volume), _TINY)) ** 2)
+    aspect[np.abs(volume) <= _TINY] = 0.0
+    return aspect
+
+
+def _cyclic_pairs(mesh) -> tuple[np.ndarray, np.ndarray, list]:
+    """``(faces, the partner of each, [(patch, first, last)])`` of the
+    ``cyclic`` patches; a pair that cannot be read is left out."""
+    patches = {patch.name: patch
+               for patch in getattr(mesh, 'patches', None) or ()}
+    faces, partners, slices, at = [], [], [], 0
+    for patch in patches.values():
+        other = patches.get(patch.neighbour_patch)
+        if (patch.patch_type != 'cyclic' or other is None
+                or not patch.n_faces or other.n_faces != patch.n_faces):
+            continue
+        faces.append(np.arange(patch.start_face, patch.end_face,
+                               dtype=np.int64))
+        partners.append(np.arange(other.start_face, other.end_face,
+                                  dtype=np.int64))
+        slices.append((patch, at, at + patch.n_faces))
+        at += patch.n_faces
+    if not faces:
+        none = np.zeros(0, dtype=np.int64)
+        return none, none, []
+    return np.concatenate(faces), np.concatenate(partners), slices
+
+
+def _vector_entry(patch, *names):
+    for name in names:
+        found = str(patch.entries.get(name) or '').strip('() \t\n').split()
+        if len(found) == 3:
+            try:
+                return np.array([float(item) for item in found])
+            except ValueError:
+                pass
+    return None
+
+
+def _across_the_pair(patch, here, there, offset) -> np.ndarray:
+    """``offset`` (partner face centre to partner cell centre) turned into the
+    frame of ``patch``. A translation leaves it; a rotation is read from where
+    the face centres ``here`` and ``there`` stand about the axis."""
+    if str(patch.entries.get('transformType') or '') != 'rotational':
+        return offset
+    axis = _vector_entry(patch, 'rotationAxis')
+    if axis is None or not np.linalg.norm(axis):
+        return offset
+    axis = axis / np.linalg.norm(axis)
+    centre = _vector_entry(patch, 'rotationCentre', 'rotationOrigin')
+    centre = np.zeros(3) if centre is None else centre
+
+    def radial(points):
+        out = points - centre
+        return out - np.outer(out @ axis, axis)
+
+    a, b = radial(there), radial(here)
+    k = int(np.argmax(np.linalg.norm(a, axis=1)))
+    angle = np.arctan2(np.cross(a[k], b[k]) @ axis, a[k] @ b[k])
+    return (offset * np.cos(angle) + np.cross(axis, offset) * np.sin(angle)
+            + np.outer(offset @ axis, axis) * (1.0 - np.cos(angle)))
+
+
+def _angle(face_area, separation) -> np.ndarray:
+    """Degrees between the face normals and the lines between the centres."""
+    cosine = np.einsum('ij,ij->i', face_area, separation) / (
+        np.maximum(np.linalg.norm(face_area, axis=1), _TINY)
+        * np.maximum(np.linalg.norm(separation, axis=1), _TINY))
+    return np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0)))
 
 
 def compute_cell_fields(mesh) -> dict[str, np.ndarray]:
@@ -221,14 +347,12 @@ def compute_cell_fields_and_centres(mesh):
     internal = int(neighbour.size)
     face_count = mesh.face_count
 
-    # -- aspect ratio: OpenFOAM's 1/6 * sum|Sf| / V^(2/3), a cube reading 1 --
-    area_sum = np.zeros(cell_count, dtype=np.float64)
-    np.add.at(area_sum, owner, magnitude)
+    # -- aspect ratio ------------------------------------------------------
+    components = np.zeros((cell_count, 3), dtype=np.float64)
+    np.add.at(components, owner, np.abs(face_area))
     if internal:
-        np.add.at(area_sum, neighbour, magnitude[:internal])
-    safe_volume = np.maximum(np.abs(volume), _TINY)
-    aspect = (1.0 / 6.0) * area_sum / np.cbrt(safe_volume) ** 2
-    aspect[np.abs(volume) <= _TINY] = 0.0
+        np.add.at(components, neighbour, np.abs(face_area[:internal]))
+    aspect = _aspect_ratio(components, volume, _solved_directions(mesh))
 
     # -- non-orthogonality, per internal face -------------------------------
     non_ortho = np.zeros(cell_count, dtype=np.float64)
@@ -236,12 +360,7 @@ def compute_cell_fields_and_centres(mesh):
     if internal:
         own, nei = owner[:internal], neighbour[:internal]
         separation = cell_centre[nei] - cell_centre[own]
-        distance = np.linalg.norm(separation, axis=1)
-        area_magnitude = np.maximum(magnitude[:internal], _TINY)
-
-        cosine = np.einsum('ij,ij->i', face_area[:internal], separation) / (
-            area_magnitude * np.maximum(distance, _TINY))
-        angle = np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0)))
+        angle = _angle(face_area[:internal], separation)
         for cells in (own, nei):
             np.maximum.at(non_ortho, cells, angle)
 
@@ -252,9 +371,23 @@ def compute_cell_fields_and_centres(mesh):
             np.maximum.at(skewness, cells, skew)
 
     # Boundary faces are skewed too, and checkMesh reports the worst of both.
+    paired, partners, pairs = _cyclic_pairs(mesh)
+    for patch, first, last in pairs:
+        here, there = paired[first:last], partners[first:last]
+        own = owner[here]
+        separation = (face_centre[here] - cell_centre[own]
+                      + _across_the_pair(
+                          patch, face_centre[here], face_centre[there],
+                          cell_centre[owner[there]] - face_centre[there]))
+        np.maximum.at(non_ortho, own, _angle(face_area[here], separation))
+        np.maximum.at(skewness, own, _skewness(
+            mesh, here, face_centre, face_area, cell_centre[own], separation))
     if face_count > internal:
-        boundary = np.arange(internal, face_count, dtype=np.int64)
-        owner_centre = cell_centre[owner[internal:]]
+        is_wall = np.ones(face_count, dtype=bool)
+        is_wall[:internal] = False
+        is_wall[paired] = False
+        boundary = np.flatnonzero(is_wall)
+        owner_centre = cell_centre[owner[boundary]]
         offset = face_centre[boundary] - owner_centre
         unit = face_area[boundary] / np.maximum(
             magnitude[boundary], _TINY)[:, None]
@@ -263,7 +396,7 @@ def compute_cell_fields_and_centres(mesh):
         along = unit * np.einsum('ij,ij->i', unit, offset)[:, None]
         skew = _skewness(mesh, boundary, face_centre, face_area,
                          owner_centre, along, precomputed_vector=offset - along)
-        np.maximum.at(skewness, owner[internal:], skew)
+        np.maximum.at(skewness, owner[boundary], skew)
 
     return ({
         'cellAspectRatio': aspect,
@@ -290,7 +423,8 @@ class _FaceSubset:
 
 
 def subset_cells(mesh, cells) -> np.ndarray:
-    """``cells`` and every cell sharing a face with one of them (sorted):
+    """``cells`` and every cell sharing a face with one of them, directly or
+    across a ``cyclic`` pair (sorted):
     what :func:`compute_cell_fields` computes the geometry of for them."""
     owner, neighbour = mesh.owner, mesh.neighbour
     internal = int(neighbour.size)
@@ -300,6 +434,9 @@ def subset_cells(mesh, cells) -> np.ndarray:
     grown = kept.copy()
     grown[owner[:internal][touching]] = True
     grown[neighbour[touching]] = True
+    paired, partners, _pairs = _cyclic_pairs(mesh)
+    if paired.size:
+        grown[owner[partners[kept[owner[paired]]]]] = True
     return np.flatnonzero(grown)
 
 
@@ -365,12 +502,10 @@ def compute_cell_fields_for(mesh, cells) -> dict[str, np.ndarray]:
                                         volume, 1.0)[:, None],
                       estimate)
 
-    area_sum = np.zeros(count, dtype=np.float64)
+    components = np.zeros((count, 3), dtype=np.float64)
     for owners, which, _sign in sides:
-        np.add.at(area_sum, owners, magnitude[which])
-    aspect = (1.0 / 6.0) * area_sum / np.cbrt(
-        np.maximum(np.abs(volume), _TINY)) ** 2
-    aspect[np.abs(volume) <= _TINY] = 0.0
+        np.add.at(components, owners, np.abs(face_area[which]))
+    aspect = _aspect_ratio(components, volume, _solved_directions(mesh))
 
     # only the kept cells' faces are judged
     is_kept = np.zeros(count, dtype=bool)
@@ -383,18 +518,31 @@ def compute_cell_fields_for(mesh, cells) -> dict[str, np.ndarray]:
     if inner.size:
         own, nei = owner_local[inner], neighbour_local[inner]
         separation = centre[nei] - centre[own]
-        distance = np.linalg.norm(separation, axis=1)
-        cosine = np.einsum('ij,ij->i', face_area[inner], separation) / (
-            np.maximum(magnitude[inner], _TINY)
-            * np.maximum(distance, _TINY))
-        angle = np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0)))
+        angle = _angle(face_area[inner], separation)
         skew = _skewness(sub, inner, face_centre, face_area, centre[own],
                          separation)
         for side in (own, nei):
             np.maximum.at(non_ortho, side, angle)
             np.maximum.at(skewness, side, skew)
-    boundary = np.flatnonzero((faces >= internal) & (owner_local >= 0)
-                              & is_kept[np.maximum(owner_local, 0)])
+    is_wall = ((faces >= internal) & (owner_local >= 0)
+               & is_kept[np.maximum(owner_local, 0)])
+    paired, partners, pairs = _cyclic_pairs(mesh)
+    for patch, first, last in pairs:
+        asked = np.isin(owner[paired[first:last]], cells)
+        here = np.searchsorted(faces, paired[first:last][asked])
+        there = np.searchsorted(faces, partners[first:last][asked])
+        if not here.size:
+            continue
+        is_wall[here] = False
+        own = owner_local[here]
+        separation = (face_centre[here] - centre[own]
+                      + _across_the_pair(
+                          patch, face_centre[here], face_centre[there],
+                          centre[owner_local[there]] - face_centre[there]))
+        np.maximum.at(non_ortho, own, _angle(face_area[here], separation))
+        np.maximum.at(skewness, own, _skewness(
+            sub, here, face_centre, face_area, centre[own], separation))
+    boundary = np.flatnonzero(is_wall)
     if boundary.size:
         owners = owner_local[boundary]
         offset = face_centre[boundary] - centre[owners]
@@ -432,13 +580,18 @@ def summarise(fields: dict[str, np.ndarray]) -> dict:
     return summary
 
 
-def histogram(values, bins: int = 40) -> dict:
+def histogram(values, bins: int = 40, *, floor: float = 0.0) -> dict:
     """WP6.4's distribution.
 
     ``checkMesh`` reports a maximum, and a maximum of 66 degrees does not
     distinguish one bad cell from eight thousand -- the difference between
     "ignore" and "remesh". The counts sum to the cell count by construction,
     which is the acceptance criterion.
+
+    Values that differ only by rounding are one bar: equal cells of a regular
+    grid differ in the last digit, a range no bars can be drawn in. ``floor``
+    is the least size the values are held against (an angle of 1e-6 degree
+    among zeros is rounding too).
     """
     values = np.asarray(values, dtype=np.float64)
     if values.size == 0:
@@ -446,7 +599,7 @@ def histogram(values, bins: int = 40) -> dict:
     low, high = float(np.min(values)), float(np.max(values))
     if not np.isfinite(low) or not np.isfinite(high):
         return {'edges': [], 'counts': [], 'total': int(values.size)}
-    if high - low <= _TINY:
+    if high - low <= _ALIKE * max(abs(low), abs(high), float(floor)):
         # A constant field is one bar, not a degenerate range.
         return {'edges': [low, low], 'counts': [int(values.size)],
                 'total': int(values.size)}
@@ -464,6 +617,12 @@ def histogram(values, bins: int = 40) -> dict:
 GMSH_FIELD_NAMES = ('gmshSICN', 'gmshSIGE', 'gmshGamma', 'gmshMinIsotropy',
                     'gmshMinDetJac', 'gmshVolume')
 WORST_IS_LOW = frozenset({'cellVolume', *GMSH_FIELD_NAMES})
+
+
+def rounding_floor(name: str) -> float:
+    """The least size :func:`histogram` holds the values of a metric against:
+    1 for a ratio or an angle, nothing for a volume, which may be of any size."""
+    return 0.0 if name in ('cellVolume', 'gmshVolume') else 1.0
 
 #: How many cells a ranked list holds unless the caller asks otherwise (Plan 39
 #: Q5, decided 2026-10-09).
@@ -523,14 +682,20 @@ def _zone_names(mesh, cells: np.ndarray) -> list[str]:
 
 def ranked_worst_cells(fields: dict[str, np.ndarray], centres,
                        count: int = DEFAULT_RANK_COUNT, *, mesh=None,
+                       at=None, patch: str = '',
                        ) -> dict[str, list[dict]]:
     """The worst ``count`` cells of every metric, as rows a table can show.
 
     Each row carries what the viewport needs to go there: the cell id, its
     value, its centroid (model units, the frame the mesh is in) and a length
     for the cell, ``|V|^(1/3)``, to frame it by. ``mesh`` is only for the zone
-    names.
+    names. ``at`` is what ``cell_patches.patches_of_mesh`` says: each row then
+    names its patch, and with ``patch`` only the cells at that one are ranked.
     """
+    from .cell_patches import cells_at, name_of
+
+    names, ids = at or ([], None)
+    wanted = cells_at(names, ids, patch) if patch else None
     centres = np.asarray(centres, dtype=np.float64)
     volume = np.abs(np.asarray(fields.get('cellVolume', ()), dtype=np.float64))
     out: dict[str, list[dict]] = {}
@@ -538,8 +703,10 @@ def ranked_worst_cells(fields: dict[str, np.ndarray], centres,
         values = fields.get(name)
         if values is None:
             continue
-        cells = rank_cells(values, count,
-                           worst_is_high=name not in WORST_IS_LOW)
+        cells = rank_cells(values if wanted is None else values[wanted],
+                           count, worst_is_high=name not in WORST_IS_LOW)
+        if wanted is not None:
+            cells = wanted[cells]
         zones = (_zone_names(mesh, cells) if mesh is not None
                  else [''] * int(cells.size))
         out[name] = [
@@ -547,6 +714,7 @@ def ranked_worst_cells(fields: dict[str, np.ndarray], centres,
              'value': float(values[cell]),
              'centroid': [float(x) for x in centres[cell]],
              'size': float(np.cbrt(volume[cell])) if volume.size else 0.0,
-             'zone': zones[position]}
+             'zone': zones[position],
+             'patch': name_of(names, ids, cell) if at else ''}
             for position, cell in enumerate(cells)]
     return out

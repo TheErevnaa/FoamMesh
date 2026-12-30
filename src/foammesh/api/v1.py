@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import errno
 import logging
 import secrets
 import sys
@@ -25,6 +24,7 @@ from uuid import uuid4
 from foammesh.core.facade import (
     Actor, ActorKind, CaseNotFoundError, Command, CommandSource, FacadeError, FoamMeshFacade,
     SecurityPolicyError, ValidationFailedError)
+from foammesh.core.facade.refusals import refusal_of
 from foammesh.support.client_trust import same_secret
 
 from .brief import DETAIL_HELP, brief
@@ -38,10 +38,17 @@ _AUTH_CODES = {'authorization_required'}
 #: DP-7447. The parameters that name what an operation writes, and the ones of
 #: the operations whose ``path`` is not it.
 _WRITTEN = ('destination', 'copy_destination', 'subset_destination')
-_WRITTEN_BY = {'gmsh.provenance.record': ('root',)}
-#: DP-7444. What an ``OSError`` says when the name itself cannot be used.
-_BAD_NAME_ERRNO = (errno.EINVAL, errno.ENAMETOOLONG)
-_BAD_NAME_WINERROR = (123, 161, 206)
+_WRITTEN_BY = {
+    'gmsh.provenance.record': ('root',),
+    # DP-9550. Reads by their impact that write a file, or say where later
+    # ones go.
+    'mesh.info': ('report',),
+    'window.save_as': ('path',),
+    'window.save_case': ('project', 'location'),
+    'window.export': ('project',),
+    'application.window.get_started': ('project_folder', 'path'),
+    'application.project_folder': ('path',),
+}
 
 
 #: DP-9458. Whether the request being answered asked for the whole answer.
@@ -206,12 +213,16 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
     def _written_inside_the_roots(operation, parameters):
         """DP-7447. What an operation writes stays in the allowed folders, as
         the cases do. A file that is only read may be anywhere."""
-        descriptor = facade.operations.get(operation) if allowed_roots else None
-        impact = getattr(getattr(descriptor, 'impact', None), 'value', 'read')
-        if impact == 'read':
+        if not allowed_roots:
             return
-        names = _WRITTEN_BY.get(operation, _WRITTEN + (
-            ('path',) if impact == 'file_producing' else ()))
+        names = _WRITTEN_BY.get(operation)
+        if names is None:
+            impact = getattr(getattr(facade.operations.get(operation),
+                                     'impact', None), 'value', 'read')
+            if impact == 'read':
+                return
+            names = _WRITTEN + (('path',) if impact == 'file_producing'
+                                else ())
         for name in names:
             path = parameters.get(name)
             if not isinstance(path, str) or not path:
@@ -283,43 +294,19 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
     # value of the wrong type) answered a bare 500 with no code. It is the
     # caller's input, so it is a coded 400 that names what was wrong; the
     # traceback stays in the log for the cases that are a defect after all.
-    def _bad_parameters(_request, error: Exception):
-        logger.warning('operation refused its parameters', exc_info=error)
-        what = (f'missing parameter {error.args[0]!r}' if isinstance(error, KeyError) and error.args
-                else (str(error) or type(error).__name__))
-        return JSONResponse(status_code=400, content={'error': {
-            'code': 'validation_failed', 'message': what,
-            'details': {'exception': type(error).__name__}}})
-
-    for _kind in (KeyError, TypeError, ValueError):
-        app.add_exception_handler(_kind, _bad_parameters)
-
     # DP-7289. A path that is not there, or may not be read, is the caller's
     # input too, and so is one that is taken or whose name cannot be used
     # (DP-7444). Any other OSError (a full disk) stays a 500, with its text.
-    def _bad_path(code, status=400):
-        def answer(_request, error: OSError):
-            logger.warning('operation could not use a path', exc_info=error)
-            path = error.filename
-            what = error.strerror or str(error) or type(error).__name__
-            return JSONResponse(status_code=status, content={'error': {
-                'code': code, 'message': f'{what}: {path}' if path else what,
-                'details': {'path': None if path is None else str(path),
-                            'exception': type(error).__name__}}})
-        return answer
+    # DP-9552: the command line answers the same (``refusals``).
+    def _refused(_request, error: Exception):
+        logger.warning('operation refused its parameters or a path',
+                       exc_info=error)
+        refusal = refusal_of(error)
+        return JSONResponse(status_code=400 if refusal.callers else 500,
+                            content={'error': refusal.to_dict()})
 
-    app.add_exception_handler(FileNotFoundError, _bad_path('path_not_found'))
-    for _kind in (PermissionError, NotADirectoryError, IsADirectoryError):
-        app.add_exception_handler(_kind, _bad_path('path_not_accessible'))
-    app.add_exception_handler(FileExistsError, _bad_path('already_exists'))
-    _bad_name = _bad_path('path_not_accessible')
-    _other_io = _bad_path('io_error', 500)
-
-    @app.exception_handler(OSError)
-    def _any_os_error(request, error: OSError):
-        named = (error.errno in _BAD_NAME_ERRNO
-                 or getattr(error, 'winerror', None) in _BAD_NAME_WINERROR)
-        return (_bad_name if named else _other_io)(request, error)
+    for _kind in (KeyError, TypeError, ValueError, OSError):
+        app.add_exception_handler(_kind, _refused)
 
     # DP-7444. What nothing above knows is a defect: a 500, but one that says
     # what went wrong. The server still logs its traceback.

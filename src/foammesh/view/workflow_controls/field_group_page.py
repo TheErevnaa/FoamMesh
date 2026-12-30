@@ -1215,7 +1215,9 @@ class ExecutionPreferencesPage(FieldGroupPage):
                 # ``stage='snap'``: the count Snap and Layers will run on,
                 # which is Castellation's own when it ran on Auto (DP-1232).
                 cpu, host = DomainOperations._snappy_cpu(
-                    case_path, policy, stage='snap', host=host)
+                    case_path, policy, stage='snap', host=host,
+                    expected=DomainOperations._expected_snappy_cells(
+                        self._client.session()))
             else:
                 cpu = meshing_cpu_count(policy, engine='snappy', host=host)
         except (TypeError, ValueError, OSError):
@@ -1260,6 +1262,9 @@ class ExecutionPreferencesPage(FieldGroupPage):
         if cpu.limited_by == 'memory':
             text += self.tr(', which holds {0} {1}').format(
                 cpu.memory_limit, unit)
+        elif cpu.limited_by == 'cells':
+            text += self.tr('; {0} {1} are enough for a mesh of this '
+                            'size').format(cpu.count, unit)
         return text + '.' + self._coreLimitText()
 
     @staticmethod
@@ -1475,7 +1480,8 @@ _FARFIELD_FIELDS = tuple(
         'axis.z', 'each_side', *(
             f'sides.{axis}_{end}.{leaf}' for axis in 'xyz'
             for end in ('min', 'max')
-            for leaf in ('distance', 'name', 'type')), 'sealed_cavities'))
+            for leaf in ('distance', 'name', 'type')),
+        'one_patch', 'sealed_cavities'))
 
 
 

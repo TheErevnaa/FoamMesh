@@ -22,9 +22,11 @@ from foammesh.core.case import (
 from foammesh.core.case.mesh_guard import first_case, replaces_case_mesh
 from foammesh.core.jobs import JobManager, JobRequest, JobResult, JobStatus
 from foammesh.core.quality import CheckMeshResult, MeshCheckService
+from foammesh.core.quality.layer_report import keep_layers_of
 
 from .info import MeshInfo, MeshInfoService
 from .mesh_preview import cut_mesh_sentence
+from .moved_pairs import patch_faces
 from .recovery import MeshRecoveryPoint, MeshRecoveryService
 
 
@@ -52,10 +54,12 @@ class RepairOperation(str, Enum):
             RepairOperation.COLLAPSE_EDGES: 'Collapse configured edges',
             RepairOperation.SUBSET_CELLS: 'Extract selected cell set to a new case',
             RepairOperation.REBUILD_PATCHES: 'Rebuild configured patch definitions',
-            RepairOperation.COMBINE_PATCH_FACES: 'Combine configured patch faces',
+            RepairOperation.COMBINE_PATCH_FACES: 'Combine flat patch faces',
         }[self]
 
 
+#: The angles combinePatchFaces is given unless others are asked for.
+FEATURE_ANGLE, CONCAVE_ANGLE = 10.0, 30.0
 _SET_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_.-]*$')
 
 
@@ -63,6 +67,19 @@ _SET_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_.-]*$')
 class RepairRequest:
     operation: RepairOperation
     cell_set: str | None = None
+    #: Faces of one patch and one cell are joined where they meet at less than
+    #: this angle, unless the joined face bends inward by more than the other.
+    feature_angle: float | None = None
+    concave_angle: float | None = None
+
+    def _angle(self, value, usual: float, name: str) -> str:
+        try:
+            angle = float(usual if value is None else value)
+        except (TypeError, ValueError):
+            angle = float('nan')
+        if not 0 <= angle <= 180:
+            raise ValueError(f'the {name} angle has to be from 0 to 180 degrees')
+        return f'{angle:.10g}'
 
     def argv(self, utility: str) -> tuple[str, ...]:
         if not utility:
@@ -75,6 +92,10 @@ class RepairRequest:
             # arguments"). -overwrite is deprecated-but-accepted on v13 and
             # required by older targets.
             return utility, '-cellSet', self.cell_set, '-overwrite'
+        if self.operation is RepairOperation.COMBINE_PATCH_FACES:
+            return (utility, '-concaveAngle',
+                    self._angle(self.concave_angle, CONCAVE_ANGLE, 'concave'),
+                    self._angle(self.feature_angle, FEATURE_ANGLE, 'feature'))
         return utility, '-overwrite'
 
     def validate_prerequisites(self, case_path: str | Path):
@@ -88,10 +109,7 @@ class RepairRequest:
             if not required.is_file():
                 raise ValueError('patch rebuild requires system/createPatchDict; review its patch mapping first')
         elif self.operation is RepairOperation.COMBINE_PATCH_FACES:
-            required = case / 'system' / 'combinePatchFacesDict'
-            if not required.is_file():
-                raise ValueError(
-                    'combine patch faces requires system/combinePatchFacesDict; review it first')
+            self.argv(self.operation.utility_name)
         elif self.operation is RepairOperation.SUBSET_CELLS:
             if not self.cell_set or not _SET_NAME.fullmatch(self.cell_set):
                 raise ValueError('subset repair needs a safe, non-empty cell-set name')
@@ -173,13 +191,22 @@ class MeshRepairService:
 
     def __init__(self, utilities: dict[str, str] | None = None,
                  jobs: JobManager | None = None, recovery: MeshRecoveryService | None = None,
-                 *, check_utility: str | None = None, launcher=None):
+                 *, check_utility: str | None = None, launcher=None,
+                 check_request=None, check_profile=None, judge=None):
+        """*check_request* gives the request the check of a case is made with,
+        *check_profile* the options this checkMesh has, and *judge* adds to its
+        result what this program finds itself: the check after a repair is the
+        one Check mesh makes, not a milder one.
+        """
         self._utilities = dict(utilities or {})
         self._jobs = jobs or JobManager()
         self._recovery = recovery or MeshRecoveryService()
         self._info = MeshInfoService()
         self._check_utility = check_utility
         self._launcher = launcher
+        self._check_request = check_request
+        self._check_profile = check_profile
+        self._judge = judge
 
     def available_operations(self, case_path: str | Path | None = None) -> tuple[RepairOperation, ...]:
         """Return utilities present in the configured environment and, if supplied,
@@ -197,8 +224,6 @@ class MeshRepairService:
                         RepairRequest(operation).validate_prerequisites(case_path)
                     elif operation is RepairOperation.REBUILD_PATCHES:
                         RepairRequest(operation).validate_prerequisites(case_path)
-                    elif operation is RepairOperation.COMBINE_PATCH_FACES:
-                        RepairRequest(operation).validate_prerequisites(case_path)
                 except ValueError:
                     continue
             operations.append(operation)
@@ -211,7 +236,6 @@ class MeshRepairService:
         config_name = {
             RepairOperation.COLLAPSE_EDGES: 'collapseDict',
             RepairOperation.REBUILD_PATCHES: 'createPatchDict',
-            RepairOperation.COMBINE_PATCH_FACES: 'combinePatchFacesDict',
         }.get(request.operation)
         config_path = case / 'system' / config_name if config_name else None
         config_text = (config_path.read_text(encoding='utf-8', errors='replace')
@@ -266,6 +290,9 @@ class MeshRepairService:
                 raise ValueError(cut)
             after = self._info.inspect(target)
             self._record_mutation(target, request)
+            if copied_from is not None:                        # DP-9537
+                keep_layers_of(target, patch_faces(
+                    Path(copied_from) / 'constant' / 'polyMesh'))
         except (OSError, ValueError, RuntimeError, CaseMetadataError) as error:
             self._recovery.restore(target, recovery)
             record_artifact_event(
@@ -279,7 +306,10 @@ class MeshRepairService:
         if self._check_utility:
             checked = await MeshCheckService(
                 self._jobs, utility=self._check_utility,
-                launcher=self._launcher).run(target)
+                launcher=self._launcher, profile=self._check_profile).run(
+                    target, judge=self._judge,
+                    request=(self._check_request(target)
+                             if self._check_request else None))
             quality = checked.result
         self._recovery.mark_available(recovery)
         record_artifact_event(

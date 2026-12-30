@@ -112,8 +112,13 @@ def other_check_refusal(target_solver, check) -> str:
             'SU2. Run the SU2 check instead.')
 
 
-def quality_checks_for(target_solver, engine_id=None) -> tuple[str, ...]:
+def quality_checks_for(target_solver, engine_id=None, *,
+                       case_path=None) -> tuple[str, ...]:
     """The ordered checks this saved selection requires before progression.
+
+    DP-9534. A mesh loaded from a file into the case at *case_path* was made
+    by no Gmsh run, so no run can ever file the element report about it:
+    checkMesh alone judges it, as on the snappyHexMesh route.
 
     An engine that has no native gate contributes no row, so a project that
     never chose one -- every project written before Plan 28 reads that way --
@@ -122,9 +127,15 @@ def quality_checks_for(target_solver, engine_id=None) -> tuple[str, ...]:
     target = _token(target_solver)
     engine = _token(engine_id)
     known = ROUTE_CHECKS.get((target, engine))
+    terminal = terminal_check(target)
+    if (case_path is not None and terminal == NATIVE_CHECK
+            and NATIVE_GATE_CHECKS.get(engine) is not None):
+        from foammesh.core.import_export.handoff import imported_mesh
+
+        if imported_mesh(case_path):
+            return (terminal,)
     if known is not None:
         return known
-    terminal = terminal_check(target)
     native = NATIVE_GATE_CHECKS.get(engine)
     if native is not None:
         return (native, terminal)
@@ -210,7 +221,8 @@ def route_verdict(case_path, target_solver, engine_id=None) -> str:
         return INCOMPLETE
     if str(record.get('route') or '') != route_key(target_solver, engine_id):
         return INCOMPLETE
-    required = quality_checks_for(target_solver, engine_id)
+    required = quality_checks_for(
+        target_solver, engine_id, case_path=case_path)
     if tuple(record.get('required') or ()) != required:
         return INCOMPLETE
     verdict = str(record.get('verdict') or '')

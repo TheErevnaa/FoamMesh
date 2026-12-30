@@ -1283,10 +1283,14 @@ class SettingsSheet(QObject):
 
     def _fill_popup(self, menu: QMenu) -> None:
         menu.addAction('Pin (dock the settings)',
-                       lambda: self.set_mode('pinned'))
+                       lambda: self.set_mode('pinned')
+                       ).setObjectName('settingsSheetPin')
         menu.addAction('Move to the other side',
                        lambda: self.set_side(
-                           'right' if self.state.side == 'left' else 'left'))
+                           'right' if self.state.side == 'left' else 'left')
+                       ).setObjectName('settingsSheetOtherSide')
         for value in PRESETS:
-            menu.addAction(f'{value} px', lambda v=value: self.set_width(v))
-        menu.addAction('Minimise', lambda: self.set_minimised(True))
+            menu.addAction(f'{value} px', lambda v=value: self.set_width(v)
+                           ).setObjectName(f'settingsSheetWidth_{value}')
+        menu.addAction('Minimise', lambda: self.set_minimised(True)
+                       ).setObjectName('settingsSheetMinimise')

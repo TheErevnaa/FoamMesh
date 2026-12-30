@@ -9,9 +9,9 @@ tests read the same numbers the viewport writes on the model.
   bad spot do not take two labels.
 * :func:`layout_labels` places the label boxes on the screen so that none
   overlaps another and each keeps a leader to its anchor.
-* :func:`quality_caption` and :func:`verdict_caption` word the two-line
-  statistics card. Deviation has none (Plan 45 P2): its figures are the
-  legend's, and a centred copy repeated them a third time.
+* :func:`quality_caption` words the two-line statistics card. Deviation has
+  none (Plan 45 P2): its figures are the legend's, and a centred copy repeated
+  them a third time.
 """
 from __future__ import annotations
 
@@ -172,13 +172,6 @@ def label_size(text: str, font_pixels: float) -> tuple:
 
 # -- the statistics caption ---------------------------------------------------- #
 
-def _shown_row(metric: dict) -> tuple:
-    """``(factor, unit text)`` of a report row (DP-7718)."""
-    factor, unit = shown_as('cellVolume' if metric.get('units') == 'm3'
-                            else '')
-    return factor, f' {unit}' if unit else ''
-
-
 def _count(value) -> str:
     return f'{int(value):,}'
 
@@ -223,39 +216,6 @@ def _number(value):
     return number if math.isfinite(number) else None
 
 
-def _worst_is_high(row: dict) -> bool:
-    """Whether the high end of a metric row is its bad one. A Gmsh element
-    limit is a least value, and its row names no kind (DP-7604)."""
-    return str(row.get('criticalKind') or 'min') == 'max'
-
-
-def headline_metric(metrics):
-    """The metric row a plainly shown mesh is captioned with (DP-1948).
-
-    The first row that is not a pass; else the row whose worst value is
-    nearest its limit; else the first row. ``None`` for no rows.
-    """
-    rows = [m for m in (metrics or ()) if isinstance(m, dict)]
-    if not rows:
-        return None
-    for row in rows:
-        if str(row.get('verdict') or '') not in ('', 'pass', 'unrated'):
-            return row
-    best, best_ratio = None, None
-    for row in rows:
-        worst, limit = (_number(row.get('achievedMinimum')),
-                        _number(row.get('requestedMinimum')))
-        if worst is None or not limit:
-            continue
-        if _worst_is_high(row):
-            ratio = worst / limit
-        else:
-            ratio = limit / worst if worst > 0 else math.inf
-        if best_ratio is None or ratio > best_ratio:
-            best, best_ratio = row, ratio
-    return best or rows[0]
-
-
 def view_caption(views, *, case: str, scale_name: str = '', version: str = '',
                  stamp: str = '') -> tuple:
     """DP-8742. Two lines for the Gmsh views that colour the model, naming
@@ -277,48 +237,12 @@ def view_caption(views, *, case: str, scale_name: str = '', version: str = '',
 
 
 def plain_caption(*, case: str, shown: str, scale_name: str = '',
-                  version: str = '', stamp: str = '') -> tuple:
-    """DP-8782. Two lines for a model without a mesh, coloured by *shown*."""
+                  version: str = '', stamp: str = '',
+                  source: str = '') -> tuple:
+    """DP-8782. Two lines for a picture named by what is *shown* in it;
+    *source* is who measured the values that stand on it, if any."""
     return (' · '.join(filter(None, (case, shown))),
-            _second_line('', scale_name, version, stamp))
-
-
-def verdict_caption(*, case: str, metric: dict, source: str = 'checkMesh',
-                    scale_name: str = '', version: str = '',
-                    stamp: str = '', kind: str = 'cells',
-                    shown: str = '') -> tuple:
-    """Two lines for a mesh shown plainly: what the checkMesh report filed
-    for one metric (its worst value, its mean, how many cells are beyond the
-    limit), worded like :func:`quality_caption`.
-
-    DP-8690. The picture is not coloured by it, so the caption names what is
-    *shown* first and calls the figures the check's."""
-    first = [case or 'mesh', *([shown] if shown else []),
-             f"Mesh check: {metric.get('measure') or 'metric'}"]
-    worst = _number(metric.get('achievedMinimum'))
-    limit = _number(metric.get('requestedMinimum'))
-    below = _number(metric.get('belowThreshold'))
-    total = _number(metric.get('total'))
-    mean = _number(metric.get('achievedMean'))
-    if metric.get('layerCells'):                             # DP-8153
-        kind += ' outside the boundary layers'
-    factor, unit = _shown_row(metric)
-    worst, limit, mean = (None if value is None else value * factor
-                          for value in (worst, limit, mean))
-    if worst is not None:
-        first.append(f'worst {format_value(worst)}{unit}')
-    if below is not None and total and limit is not None:
-        word = 'over' if _worst_is_high(metric) else 'under'
-        first.append(f'{_count(below)} of {_count(total)} {kind} {word} '
-                     f'{format_value(limit)}{unit}')
-    elif limit is not None:
-        first.append(f'limit {format_value(limit)}{unit}')
-    if mean is not None:
-        first.append(f'mean {format_value(mean)}{unit}')
-    if worst is None and mean is None:
-        first.append('not reported')
-    return (' · '.join(first), _second_line(source, scale_name, version,
-                                                  stamp))
+            _second_line(source, scale_name, version, stamp))
 
 
 def _second_line(source, scale_name, version, stamp) -> str:

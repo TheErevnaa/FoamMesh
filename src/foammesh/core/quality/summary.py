@@ -239,9 +239,13 @@ def mesh_quality_block(check_mesh: Mapping | None,
     authoritative = str((check_mesh or {}).get('verdict') or '').lower()
     other = str((canonical or {}).get('verdict') or '').lower()
 
-    if not authoritative:
+    if not authoritative or (check_mesh or {}).get('stale'):
+        from foammesh.core.quality.level import CHANGED_SINCE
+
         return Block('mesh_quality', 'incomplete',
-                     detail={'reason': 'checkMesh has not run on this mesh',
+                     detail={'reason': (                        # DP-9493
+                         CHANGED_SINCE if authoritative
+                         else 'checkMesh has not run on this mesh'),
                              'canonical_quality': other or 'not evaluated'})
 
     detail = {'check_mesh': authoritative,

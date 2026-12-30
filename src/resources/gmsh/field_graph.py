@@ -46,6 +46,18 @@ class FieldGraphError(ValueError):
     """The requested fields cannot be wired into a mesh size."""
 
 
+def over_the_target(names, largest, domain=False) -> str:
+    """DP-9485. What is said of sizes above the largest size of the mesh."""
+    names = [repr(str(name)) for name in names]
+    what = ('the largest size of the outer domain' if domain
+            else 'the target size')
+    return (f'{names_text(names)} {"asks" if len(names) == 1 else "ask"} for '
+            f'a size larger than {what}, {float(largest):g} m, so '
+            f'{float(largest):g} m is used there. To have larger cells, '
+            'raise the target size and give the other parts a smaller size '
+            'of their own')
+
+
 @dataclass(frozen=True)
 class FieldNode:
     """One Gmsh field, and what it needs before it can be created.

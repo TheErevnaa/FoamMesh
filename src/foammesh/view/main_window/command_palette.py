@@ -465,7 +465,10 @@ def field_entries(registry, *, go_to=None, tokens=(), shown=None) -> list:
             where = location_label('workflow.gmsh.volume_controls')
         if (reachable and reachable[0] == 'token'
                 and descriptor.id in _SIZING_FIELDS):
-            where = 'Sizing'
+            # DP-9023: the name of the step it opens on this mesher.
+            where = location_label('workflow.base_grid' if reachable[1]
+                                   == _SIZING_TOKENS[0]
+                                   else 'workflow.gmsh.global_sizing')
         detail = where if reachable or not tokens else (
             f'{where} (other mesher)')
         entries.append(PaletteEntry(

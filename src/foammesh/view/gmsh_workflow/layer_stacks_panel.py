@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 
 from foammesh.core import display_unit
 from foammesh.core.gmsh import layers as stack_layers
+from foammesh.core.layer_patterns import renamed_rows
 from foammesh.core.quantities import count_text, names_text
 from foammesh.view.widgets.row_buttons import offer_with_row
 from foammesh.view.workflow_controls.length_box import (
@@ -213,10 +214,10 @@ class LayerStacksPanel(StoredListEdit, QWidget):
         surfaces. The stored rows took them too, so what was read does."""
         if not self._dirty:
             return
-        for rows in (self._rows, self._edit_shown, self._edit_base):
-            for row in rows:
-                if row.get('patch') in names:
-                    row['patch'] = names[row['patch']]
+        for rows in {id(rows): rows for rows in (
+                self._rows, self._edit_shown, self._edit_base)}.values():
+            if rows:
+                rows[:] = renamed_rows(rows, names)
         self._fill()
 
     # -- editing ------------------------------------------------------------ #

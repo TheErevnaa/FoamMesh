@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 from foammesh.core import display_unit
 from foammesh.core.facade.field_help import SettingHelp
 from foammesh.core.facade.plan48.pa4_routes import replacement_set
+from foammesh.core.gmsh import next_run_options
 from foammesh.core.gmsh import option_catalogue as catalogue
 from foammesh.core.gmsh.export_writers import SCALING_HELD_NOTE
 from foammesh.view.main_window.flow_layout import FlowLayout
@@ -68,9 +69,28 @@ NAME_PADDING = 14
 #: The columns. "Also on a page" and "Unit" stay in the model (hidden), and
 #: what they say is shown where it reads: the unit after each length number
 #: and "· page" after the name of an option a page control also sets.
-COLUMN_NAME, COLUMN_VALUE, COLUMN_DEFAULT, COLUMN_PAGE, COLUMN_UNIT = range(5)
+(COLUMN_NAME, COLUMN_VALUE, COLUMN_DEFAULT, COLUMN_PAGE, COLUMN_UNIT,
+ COLUMN_SET_BY) = range(6)
+#: D07-S1. The narrowest table that has room for the Set by column; under it
+#: the word is read after the option name.
+SET_BY_COLUMN_FROM = 520
 #: The item role that marks an option a page control also sets.
 PAGE_ROLE = Qt.ItemDataRole.UserRole + 7
+#: D07-S1. The word after the option name: who sets the value.
+SET_BY_ROLE = Qt.ItemDataRole.UserRole + 8
+
+
+def set_by_words(source: str) -> str:
+    """D07-S1. Who sets the value of an option, in the fewest words."""
+    return {
+        next_run_options.LIST: QCoreApplication.translate(
+            'GmshOptionsPanel', 'this list'),
+        next_run_options.DEFAULTS: QCoreApplication.translate(
+            'GmshOptionsPanel', 'my defaults'),
+        next_run_options.PAGE: QCoreApplication.translate(
+            'GmshOptionsPanel', 'page'),
+        next_run_options.GMSH: 'Gmsh'}[source]
+
 
 #: DP-7167. Options FoamMesh holds whatever is typed: shown, not editable,
 #: with the reason. The manual round (lane N4) set Geometry.OCCScaling to 0.5
@@ -97,8 +117,8 @@ def _help_of(option) -> SettingHelp:
 
 class _NameDelegate(QStyledItemDelegate):
     """DP-6618. The option name, cut in the middle when it must be cut (the
-    group and the last word stay), with "· page" after an option a page
-    control also sets. The item's text stays the option name."""
+    group and the last word stay), with who sets it ("· page") when
+    the table has no room for the Set by column. The item's text stays the option name."""
 
     def initStyleOption(self, option, index) -> None:    # noqa: N802
         super().initStyleOption(option, index)
@@ -106,9 +126,9 @@ class _NameDelegate(QStyledItemDelegate):
         # goes first when the name does not fit, then its start.
         option.textElideMode = Qt.TextElideMode.ElideLeft
         suffix = ''
-        if index.data(PAGE_ROLE):
-            suffix = '  · ' + QCoreApplication.translate(
-                'GmshOptionsPanel', 'page')
+        if index.data(SET_BY_ROLE) and index.model() is not None and (
+                self.parent().isColumnHidden(COLUMN_SET_BY)):
+            suffix = '  · ' + index.data(SET_BY_ROLE)
         name = option.text
         width = option.rect.width() - NAME_PADDING
         if width > 0 and option.fontMetrics.horizontalAdvance(
@@ -205,6 +225,12 @@ class GmshOptionsPanel(QWidget):
         #: Whether the table has been filled once (IP10: a same-value reload
         #: leaves it as it is).
         self._filled = False
+        #: DP-9478. What sets an option this list does not: the start-up
+        #: defaults and the page controls (read when the list is seen).
+        self._startup: dict = {}
+        self._page: dict = {}
+        self._pageWhy = ''
+        self._pageKey = None
         self._pending: dict = {}
         #: DP-7776. What each pending option was stored as when it was
         #: changed here, and the stored ones the person has been told of.
@@ -250,19 +276,39 @@ class GmshOptionsPanel(QWidget):
         self._changed.setToolTip(self.tr('Show only the options you have set'))
         self._changed.setObjectName('gmshOptionsChangedOnly')
         self._changed.toggled.connect(self._fill)
-        layout.addWidget(self._changed)
+        second = QHBoxLayout()
+        second.addWidget(self._changed)
+        second.addStretch(1)
+        # D07-S1. The same words as in the list.
+        self._setBy = QComboBox(self)
+        self._setBy.setObjectName('gmshOptionsSetBy')
+        self._setBy.setAccessibleName('Set by')
+        self._setBy.setToolTip(self.tr(
+            'Show only the options whose value comes from here. This list '
+            'wins over your defaults, those win over the pages, and Gmsh '
+            'uses its own value for the rest.'))
+        self._setBy.addItem(self.tr('Set by: any'), '')
+        for source in next_run_options.SET_BY:
+            self._setBy.addItem(
+                self.tr('Set by: %1').replace('%1', set_by_words(source)),
+                source)
+        self._setBy.currentIndexChanged.connect(self._fill)
+        second.addWidget(self._setBy)
+        layout.addLayout(second)
         if page_id is not None:
             self._group.setVisible(False)
         # DP-8007. They choose which rows are listed, never a value, so a
         # locked step keeps them.
-        for control in (self._search, self._group, self._changed):
+        for control in (self._search, self._group, self._changed,
+                        self._setBy):
             control.setProperty('foammeshLiveWhenLocked', True)
 
-        self._table = _OptionsTable(0, 5, self)
+        self._table = _OptionsTable(0, 6, self)
         self._table.setObjectName('gmshOptionsTable')
         self._table.setHorizontalHeaderLabels(
             [self.tr('Option'), self.tr('Value'), self.tr('Default'),
-             self.tr('Also on a page'), self.tr('Unit')])
+             self.tr('Also on a page'), self.tr('Unit'),
+             self.tr('Set by')])
         # UXB3c. A length option holds model units and shows the display unit.
         self._lengths = _UnitLengthDelegate(self._table)
         self._table.setItemDelegateForColumn(1, self._lengths)
@@ -290,6 +336,8 @@ class GmshOptionsPanel(QWidget):
         # whatever reads them), so three columns share the width.
         header.setSectionResizeMode(
             COLUMN_DEFAULT, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(
+            COLUMN_SET_BY, QHeaderView.ResizeMode.Fixed)
         header.setMinimumSectionSize(36)
         header.setStretchLastSection(False)
         self._table.setColumnHidden(COLUMN_PAGE, True)
@@ -312,6 +360,11 @@ class GmshOptionsPanel(QWidget):
         self._errorLabel.setProperty('foammeshStatus', 'error')
         self._errorLabel.setVisible(False)
         layout.addWidget(self._errorLabel)
+        self._fileNote = QLabel(self)                         # DP-9526
+        self._fileNote.setObjectName('gmshOptionsFileNote')
+        self._fileNote.setWordWrap(True)
+        self._fileNote.setVisible(False)
+        layout.addWidget(self._fileNote)
 
         # DP-6618 (live): six buttons are wider than the panel on the Compute
         # page; they wrap onto a second line instead of running off it.
@@ -329,6 +382,21 @@ class GmshOptionsPanel(QWidget):
             button.clicked.connect(lambda _checked=False, slot=slot: slot())
             setattr(self, attribute, button)
             buttons.addWidget(button)
+        # DP-9478. What the four that touch the defaults do, and to whom.
+        self._saveDefault.setToolTip(self.tr(
+            'Every project starts with your defaults, also the ones you '
+            'already have: an option a project does not set takes them. This '
+            'adds the options set here to them. To take one out, set it to '
+            "Gmsh's own value and save again."))
+        self._useDefault.setToolTip(self.tr(
+            'Store your defaults in this project, in place of the options '
+            'set here, so that a later change of them does not reach it'))
+        self._resetOne.setToolTip(self.tr(
+            'Take the option out of this list. Your default then applies, or '
+            "the page's value, or Gmsh's own."))
+        self._resetAll.setToolTip(self.tr(
+            'Take every option out of this list. Your defaults, the pages '
+            'and Gmsh then set them.'))
         if page_id is not None:
             for attribute in ('_openOpt', '_saveOpt', '_saveDefault',
                               '_useDefault'):
@@ -446,11 +514,39 @@ class GmshOptionsPanel(QWidget):
         # dropped, the table stays as it is: rebuilding it made and destroyed
         # some 2,000 widgets (a combo box per bool and enum option) on every
         # refresh of the Generate page.
-        if self._filled and not dropped and stored == self._stored:
+        # DP-9478: what the pages and the saved defaults set is shown too.
+        below = self._readBelow()
+        if self._filled and not dropped and not below and (
+                stored == self._stored):
             return
         self._stored = stored
         self._fill()
         self.dirtyChanged.emit(self.is_dirty)
+
+    def _readBelow(self, force: bool = False) -> bool:
+        """DP-9478. Read what applies where this list says nothing; whether
+        it changed. The pages are read when the list is on screen, or when an
+        edit needs them (*force*), and once per state of the project."""
+        before = self._startup, self._page, self._pageWhy
+        self._startup = catalogue.live_startup_defaults()
+        reader = getattr(self._client, 'gmsh_page_options', None)
+        if reader is not None and (force or self.isVisible()):
+            try:
+                key = self._client.revisions()
+            except Exception:                            # noqa: BLE001
+                key = None
+            if key is None or key != self._pageKey:
+                self._pageKey = key
+                try:
+                    self._page, self._pageWhy = reader()
+                except Exception as error:               # noqa: BLE001
+                    self._page, self._pageWhy = {}, str(error)
+        return before != (self._startup, self._page, self._pageWhy)
+
+    def showEvent(self, event):                          # noqa: N802
+        super().showEvent(event)
+        if self._readBelow():
+            self._fill()
 
     def revert(self) -> None:
         self.reload(discard_pending=True)
@@ -483,6 +579,10 @@ class GmshOptionsPanel(QWidget):
         options = self._scope()
         if self._changed.isChecked():
             options = [o for o in options if o.name in mapping]
+        wanted = self._setBy.currentData() or ''
+        if wanted:
+            options = [o for o in options
+                       if self._next(o, mapping)[1] == wanted]
         shown = options
         makers = {}
         self._filling = True
@@ -499,7 +599,8 @@ class GmshOptionsPanel(QWidget):
                     option.name + chr(10) * 2 + option.help if option.help
                     else option.name)
                 name_item.setData(Qt.ItemDataRole.UserRole, option.name)
-                value = mapping.get(option.name, option.default)
+                # DP-9478: what the next run uses, not Gmsh's default.
+                value, source = self._next(option, mapping)
                 value_item = QTableWidgetItem(_text(value))
                 flags = (Qt.ItemFlag.ItemIsEnabled
                          | Qt.ItemFlag.ItemIsSelectable)
@@ -516,6 +617,9 @@ class GmshOptionsPanel(QWidget):
                 default_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 default_item.setToolTip(
                     self.tr('Default: %s') % _text(option.default))
+                set_by_item = QTableWidgetItem()
+                set_by_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                self._sayWho(name_item, set_by_item, option, source)
                 unit_item = QTableWidgetItem(
                     display_unit.current() if option.is_length else '')
                 unit_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
@@ -544,6 +648,7 @@ class GmshOptionsPanel(QWidget):
                 page_item.setToolTip(note)
                 self._table.setItem(index, 3, page_item)
                 self._table.setItem(index, 4, unit_item)
+                self._table.setItem(index, COLUMN_SET_BY, set_by_item)
                 if not option.read_only and option.kind in ('bool', 'enum'):
                     makers[index] = (
                         lambda option=option, value=value:
@@ -554,9 +659,41 @@ class GmshOptionsPanel(QWidget):
             self._filling = False
         self._offerReset()
         self._fitDefaultColumn()
-        self._summary.setText(
-            f'{len(shown)} options shown. '
-            f'{len(mapping)} set from this list.')
+        self._sayCounts(len(shown), mapping)
+
+    def _next(self, option, mapping) -> tuple:
+        """``(value, set by)`` of *option* in the next run."""
+        return next_run_options.value_of(
+            option, mapping, self._startup, self._page)
+
+    def _sayWho(self, name_item, item, option, source) -> None:
+        """D07-S1. Who sets *option*: in its column, and after its name on a
+        table too narrow for the column."""
+        words = set_by_words(source)
+        name_item.setData(SET_BY_ROLE, '' if source == next_run_options.GMSH
+                          else words)
+        item.setText(words)
+        item.setToolTip({
+            next_run_options.LIST: self.tr('Set in this list.'),
+            next_run_options.DEFAULTS: self.tr(
+                'Set by your defaults, which every project starts with. A '
+                'value set here wins.'),
+            next_run_options.PAGE: self.tr(
+                'Set by a control on a page. A value set here wins.'),
+            next_run_options.GMSH: self.tr(
+                "Gmsh's own default; nothing sets it.")}[source])
+
+    def _sayCounts(self, shown: int, mapping) -> None:
+        text = f'{shown} options shown. {len(mapping)} set from this list'
+        # DP-9478. "0 set from this list" was said of a project that my
+        # defaults changed.
+        mine = sum(1 for name in self._startup if name not in mapping)
+        text += f', {mine} from my defaults.' if mine else '.'
+        if self._pageWhy:
+            text += ' ' + self.tr(
+                'The values the pages set are not shown: %1').replace(
+                    '%1', self._pageWhy)
+        self._summary.setText(display_unit.in_text(text))
 
     def _fitDefaultColumn(self) -> None:
         """DP-6618. Default is as wide as what it shows, up to
@@ -569,17 +706,22 @@ class GmshOptionsPanel(QWidget):
         self._defaultWanted = max(header.minimumSectionSize(),
                                   min(wanted, DEFAULT_COLUMN_MAX))
         metrics = table.fontMetrics()
-        suffix = metrics.horizontalAdvance('  · ' + self.tr('page'))
         widest = 0
+        self._setByWanted = 0
         for row in range(table.rowCount()):
             item = table.item(row, COLUMN_NAME)
             if item is None:
                 continue
             width = metrics.horizontalAdvance(item.text())
-            if item.data(PAGE_ROLE):
-                width += suffix
+            if self._table.viewport().width() < SET_BY_COLUMN_FROM and (
+                    item.data(SET_BY_ROLE)):
+                width += metrics.horizontalAdvance(
+                    '  · ' + item.data(SET_BY_ROLE))
             widest = max(widest, width)
         self._nameWidth = widest + NAME_PADDING if widest else 0
+        self._setByWanted = NAME_PADDING + max(
+            metrics.horizontalAdvance(set_by_words(source))
+            for source in next_run_options.SET_BY)
         self._shareColumns()
 
     def _shareColumns(self) -> None:
@@ -598,6 +740,14 @@ class GmshOptionsPanel(QWidget):
         default = getattr(self, '_defaultWanted', DEFAULT_COLUMN_MAX)
         value = VALUE_COLUMN_WIDTH
         need = self._nameWidth
+        # D07-S1. A narrow sheet reads who sets a value after its name.
+        wide = available >= SET_BY_COLUMN_FROM
+        if table.isColumnHidden(COLUMN_SET_BY) is wide:
+            table.setColumnHidden(COLUMN_SET_BY, not wide)
+        if wide:
+            words = getattr(self, '_setByWanted', 80)
+            table.setColumnWidth(COLUMN_SET_BY, words)
+            available -= words
         if need and available > 0:
             short = need + value + default - available
             if short > 0:
@@ -719,7 +869,11 @@ class GmshOptionsPanel(QWidget):
         self._show_error('')
         option = catalogue.get(name)
         value = list(value) if isinstance(value, tuple) else value
-        if catalogue.same_value(option, value, option.default):
+        # DP-9478. Gmsh's own value is a choice where my defaults or a page
+        # set another one: only a value the run uses anyway needs no row.
+        self._readBelow(force=True)
+        if not self._pageWhy and next_run_options.needs_no_row(
+                option, value, self._startup, self._page):
             self._stage(name, _REMOVE)
         else:
             self._stage(name, value)
@@ -765,8 +919,16 @@ class GmshOptionsPanel(QWidget):
                     font = value_item.font()
                     font.setBold(name in mapping)
                     value_item.setFont(font)
+                    # DP-9478: who sets it, and the value that then applies.
+                    option = catalogue.get(name)
+                    value, source = self._next(option, mapping)
+                    if name not in mapping:
+                        value_item.setText(_text(value))
+                    self._sayWho(item, self._table.item(row, COLUMN_SET_BY),
+                                 option, source)
                 finally:
                     self._filling = False
+        self._sayCounts(self._table.rowCount(), mapping)
 
     def reset_current(self) -> None:
         row = self._table.currentRow()
@@ -791,7 +953,8 @@ class GmshOptionsPanel(QWidget):
             self._show_error(str(error))
             return False
         self._show_error('')
-        wanted = replacement_set(mapping)
+        self._readBelow(force=True)
+        wanted = replacement_set(mapping, self._page)
         for name in list(self.effective()):
             if name not in wanted:
                 self._stage(name, _REMOVE)
@@ -803,12 +966,19 @@ class GmshOptionsPanel(QWidget):
     # -- files ---------------------------------------------------------------- #
 
     def load_opt_file(self, path) -> bool:
+        left_out = []
         try:
-            mapping = catalogue.read_opt_file(path)
+            mapping = catalogue.read_opt_file(path, left_out)
         except (OSError, catalogue.OptionRefusal) as error:
             self._show_error(str(error))
             return False
-        return self.replace_with(mapping)
+        done = self.replace_with(mapping)
+        if done and left_out:
+            self._fileNote.setText(self.tr(
+                'Left out, because Gmsh only reports them: {0}.').format(
+                    ', '.join(left_out)))
+            self._fileNote.setVisible(True)
+        return done
 
     def save_opt_file(self, path) -> bool:
         try:
@@ -833,11 +1003,13 @@ class GmshOptionsPanel(QWidget):
 
     def save_as_defaults(self) -> bool:
         try:
-            catalogue.save_defaults(self.effective())
-        except OSError as error:
+            catalogue.save_defaults(catalogue.defaults_with(self.effective()))
+        except (OSError, catalogue.OptionRefusal) as error:
             self._show_error(str(error))
             return False
         self._show_error('')
+        self._readBelow()
+        self._fill()
         return True
 
     def use_defaults(self) -> bool:
@@ -852,6 +1024,7 @@ class GmshOptionsPanel(QWidget):
         self._error = text
         self._errorLabel.setText(display_unit.in_text(text))
         self._errorLabel.setVisible(bool(text))
+        self._fileNote.setVisible(False)
 
     def last_error(self) -> str:
         return self._error

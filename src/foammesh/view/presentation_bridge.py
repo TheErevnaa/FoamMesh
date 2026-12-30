@@ -373,7 +373,13 @@ class DesktopPresentationRenderer:
 
     def _visibility(self, changed):
         self._known([changed['entity_id']])
-        self._display.setVisibilities({changed['entity_id']: changed['visible']})
+        if 'cut' in changed and not self._display.setPartsCut(
+                [changed['entity_id']], changed['cut']):
+            # DP-9559. No cut of the part's menu, which does nothing then.
+            self._refused('no section is on, so nothing cuts the part')
+        if 'visible' in changed:
+            self._display.setVisibilities(
+                {changed['entity_id']: changed['visible']})
 
     def _color(self, changed):
         from PySide6.QtGui import QColor
@@ -640,6 +646,7 @@ class DesktopPresentationRenderer:
         index = choice['metric']
         state.worst_cells = {
             'metric': index.value, 'mode': choice['mode'],
+            'patch': info.patch(),
             'count': choice['count'], 'limit': info.limitFor(index),
             'limit_set': bool(info.limitIsSet(index)),
             'highlighting': bool(info.isHighlighting()),
@@ -734,7 +741,7 @@ class DesktopPresentationRenderer:
 
         if not any(key in changed for key in (
                 'metric', 'mode', 'count', 'limit', 'limit_from', 'beyond',
-                'read')):
+                'patch', 'read')):
             answer = self._press('worst_cells', changed['visible'])
             reader = getattr(self._display, 'meshQualityInfo', None)
             if callable(reader):
@@ -753,6 +760,8 @@ class DesktopPresentationRenderer:
                 self._invalid('the mesh on screen cannot be judged by '
                               'this metric', metric=changed['metric'],
                               allowed=[m.value for m in order])
+        if 'patch' in changed:
+            self._askPatch(info, changed['patch'])
         mode = changed.get('mode')
         count = changed.get('count')
         if count is not None:
@@ -805,6 +814,12 @@ class DesktopPresentationRenderer:
         answer['worst_cells'] = self._worstCellsRead(info)
         return answer
 
+    def _askPatch(self, info, name) -> None:
+        """The Mesh quality tab's list of patches."""
+        if not info.setPatch(name):
+            self._invalid('the mesh on screen has no such patch', patch=name,
+                          allowed=info.patchNames())
+
     def _showInspector(self, info) -> None:
         """The Mesh quality tab's limit, its two sources, the histogram and
         the count beyond the limit, as the window refreshes them after a
@@ -828,6 +843,7 @@ class DesktopPresentationRenderer:
         histogram = info.distribution(index)
         return {
             'metric': index.value, 'mode': choice['mode'],
+            'patch': info.patch(),
             'count': choice['count'], 'limit': info.limitFor(index),
             'limit_set': bool(info.limitIsSet(index)),
             'highlighting': bool(info.isHighlighting()),
@@ -866,6 +882,8 @@ class DesktopPresentationRenderer:
             if metric not in order:
                 self._invalid('the mesh on screen cannot be ranked by this '
                               'metric', metric=metric, allowed=order)
+        if 'patch' in asked:
+            self._askPatch(info, asked['patch'])
         if 'count' in asked:
             tab._rank_count.setValue(asked['count'])
         count = tab.rank_count()
@@ -873,7 +891,8 @@ class DesktopPresentationRenderer:
             tab.set_rank_metric(metric)
         use = tab.rank_metric() or info.activeIndex().value
         task = info.requestRanking(tab, MeshQualityIndex(use), count)
-        answer = {'metric': use, 'count': count, 'outcome': 'running'}
+        answer = {'metric': use, 'count': count, 'patch': info.patch(),
+                  'outcome': 'running'}
         self._pendingRanking = (task, answer, tab)
         return self._answer(ranking=answer)
 
@@ -1075,6 +1094,11 @@ class DesktopPresentationRenderer:
         asked = changed['section']
         cut = self._display.cutTool()
         panel = cut.panel()
+        if 'enabled' not in asked:
+            answer = {}
+            self._sectionBeside(cut, panel, asked, answer)
+            return self._answer(section=self._sectionAnswer(
+                cut, panel, answer))
         if not asked['enabled']:
             if cut.isSectionActive():
                 panel._clearClicked()          # the panel's Clear
@@ -1097,6 +1121,8 @@ class DesktopPresentationRenderer:
                 self._tool._sectionButton.click()
             if not cut.isSectionActive():
                 self._refused(self._statusLine() or 'Nothing is loaded to cut yet.')
+        answer = {}
+        self._sectionBeside(cut, panel, asked, answer, last=False)
         if 'plane' in asked:
             if not 0 <= asked['plane'] < len(panel.planes()):
                 self._invalid('the section has no such plane',
@@ -1113,12 +1139,104 @@ class DesktopPresentationRenderer:
             sync = getattr(cut, '_syncGizmos', None)
             if callable(sync):
                 sync()
-        answer = {}
         waiters = self._sectionExtras(cut, panel, asked, answer)
+        self._sectionBeside(cut, panel, asked, answer, first=False)
         self._sectionAnswer(cut, panel, answer)
         if waiters:
             self._pendingSection = (waiters, answer, cut, panel)
         return self._answer(section=answer)
+
+    def _sectionBeside(self, cut, panel, asked, answer, first=True,
+                       last=True) -> None:
+        """DP-9559. The planes list and the saved sections, Freeze cells, the
+        curves, Live and the load buttons. *first*: what the other controls
+        then work on. *last*: what takes the section as they left it."""
+        saved, planes = asked.get('saved'), asked.get('planes')
+        if first and saved and saved['action'] == 'show':
+            self._savedSection(panel, saved, answer)
+        if first and planes:
+            index = planes.get('plane', panel.activeIndex())
+            done, reason = (
+                panel.addPlane(planes.get('name'))
+                if planes['action'] == 'add'
+                else panel.deletePlane(index) if planes['action'] == 'delete'
+                else panel.renamePlane(index, planes['name']))
+            if not done:
+                self._refused(reason, planes=panel.planeNames())
+            sync = getattr(cut, '_syncGizmos', None)
+            if callable(sync):
+                sync()
+        if not last:
+            return
+        if 'live' in asked:
+            panel._live.setChecked(asked['live'])
+        if 'clip_curves' in asked:
+            if not panel.curvesOffered():
+                self._refused('the mesh on screen has no curve or point '
+                              'elements to clip')
+            panel._curvesBox.setChecked(asked['clip_curves'])
+        if 'load' in asked:
+            button = {'volume': panel._loadVolumeButton,
+                      'cells': panel._loadCellsButton,
+                      'cancel': panel._cancelButton}[asked['load']]
+            if button.isHidden() or not button.isEnabled():
+                self._refused(
+                    button.toolTip() if not button.isHidden()
+                    and button.toolTip() else
+                    'no cut is being worked out' if asked['load'] == 'cancel'
+                    else 'the section panel does not offer that now',
+                    load=asked['load'], status=panel.sectionStatus())
+            button.click()
+            answer['load'] = asked['load']
+        if 'freeze' in asked:
+            button = (panel._freezeButton if asked['freeze']
+                      else panel._unfreezeButton)
+            if asked['freeze'] or button.isEnabled():
+                button.click()
+            if panel._unfreezeButton.isEnabled() != asked['freeze']:
+                self._refused(panel.frozenNote() or 'no cells were frozen')
+        if saved and saved['action'] != 'show':
+            self._savedSection(panel, saved, answer)
+
+    def _savedSection(self, panel, asked, answer) -> None:
+        """DP-9559. The section panel's Saved list, Save and Delete."""
+        action, name = asked['action'], asked.get('name')
+        answer['saved'] = dict(asked)
+        if action == 'list':
+            return
+        if action == 'save':
+            if not panel._saveButton.isEnabled():
+                self._refused(panel._saveButton.toolTip())
+            panel._savedName.setText(name)
+            panel._saveButton.click()
+            if (panel.currentSavedId() is None
+                    or panel._savedBox.currentText() != name):
+                self._refused(panel.savedNote() or 'the section was not saved',
+                              name=name)
+            return
+        named = {text: (sectionId, index) for index, (sectionId, text)
+                 in enumerate(panel.savedSections(), 1)}
+        if name not in named:
+            self._invalid('no saved section has that name', name=name,
+                          saved=list(named))
+        box, before = panel._savedBox, panel.currentSavedId()
+        held = box.blockSignals(True)
+        box.setCurrentIndex(named[name][1])
+        box.blockSignals(held)
+        if action == 'show':
+            panel._savedPicked(box.currentIndex())
+            return
+        panel._syncSavedActions()
+        if panel._deleteSavedButton.isEnabled():
+            panel._deleteSavedButton.click()
+        gone = name not in [text for _id, text in panel.savedSections()]
+        held = box.blockSignals(True)
+        box.setCurrentIndex(max(box.findData(before), 0) if before else 0)
+        box.blockSignals(held)
+        panel._syncSavedActions()
+        if not gone:
+            self._refused(panel.savedNote() or 'the section was not deleted',
+                          name=name)
 
     def _sectionAnswer(self, cut, panel, answer) -> dict:
         """What the section panel shows, into ``answer`` (Plan 48 AG: also
@@ -1331,7 +1449,9 @@ class DesktopPresentationRenderer:
         includes.update(asked['includes'])
         options = snapshot_core.SnapshotOptions(
             name=asked['name'], directory=None, format=asked['format'],
-            scale=asked['scale'], includes=includes)
+            scale=asked['scale'], includes=includes,
+            **{key: asked[key] for key in ('font', 'text_size')
+               if key in asked})
         from foammesh.rendering import label_pass
 
         # DP-2741: the picture is made and written on a worker thread, as the
@@ -1351,6 +1471,31 @@ class DesktopPresentationRenderer:
         saving = f'Saving {Path(path).name}'
         self._sayInWindow(saving)
         return self._answer(path=str(path), message=saving)
+
+    def _captures(self, changed):
+        """DP-9560. The Captures page: its cards, Restore view and Delete."""
+        asked = changed['captures']
+        window = self.window()
+        show = getattr(window, 'showCaptures', None)
+        page = show() if callable(show) else None
+        if page is None:
+            self._refused('the window has no Captures page')
+        action = asked['action']
+        if action != 'list':
+            cards = {card['image']: card for card in page.readCaptures()}
+            image = asked['image']
+            if image not in cards:
+                self._invalid('no picture has that name', image=image,
+                              captures=list(cards))
+            if action == 'restore' and not cards[image]['has_view']:
+                self._refused('This picture has no saved view to restore',
+                              image=image)
+            page.press(action, image)
+            if action == 'delete' and image in [
+                    card['image'] for card in page.readCaptures()]:
+                self._refused('the picture was not deleted', image=image)
+        return self._answer(captures=page.readCaptures(), **(
+            {'image': asked['image']} if 'image' in asked else {}))
 
     # -- how the model is drawn ------------------------------------------------- #
 
@@ -1657,7 +1802,10 @@ WINDOW_CONTROLS = {
     'foammesh.view.main_window.main_window:MainWindow': (
         '_closeProject', 'statusBar', 'failedCellSetNames', '_quickSection',
         'consoleView', 'renderingView', '_deviationPanel', '_captureManager',
-        '_viewportOverlay', '_runStatusStrip', 'saveNamedView'),
+        '_viewportOverlay', '_runStatusStrip', 'saveNamedView',
+        'showCaptures'),
+    'foammesh.view.main_window.captures_page:CapturesPage': (
+        'readCaptures', 'press'),
     'foammesh.view.main_window.capture_manager:CaptureManager': (
         'snapshot', 'snapshotMessage'),
     'foammesh.view.main_window.console_view:Console': ('flush', '_view'),
@@ -1670,7 +1818,7 @@ WINDOW_CONTROLS = {
         'cutTool', 'elementDisplay', 'meshQualityInfo', 'partIds',
         'selectParts',
         'selectedActorIds', 'setVisibilities', 'setPartColour',
-        'setPartOpacity', 'setPartsDisplayMode', '_selectedItemsInfo',
+        'setPartOpacity', 'setPartsDisplayMode', 'setPartsCut', '_selectedItemsInfo',
         '_displayWireframe',
         '_displaySurface', '_displayWireSurfaceWithEdges'),
     'foammesh.view.display_control.cut_tool:CutTool': (
@@ -1689,7 +1837,15 @@ WINDOW_CONTROLS = {
         '_enableBoxes', '_sheetButtons', '_scaleBox', '_rescaleButton',
         '_largerButton', '_smallerButton', '_compareBoxes',
         '_compareButton', '_compareClearButton', 'setCompareStages',
-        'compareStages', 'compareResults', 'compareLegend'),
+        'compareStages', 'compareResults', 'compareLegend',
+        # DP-9559.
+        'addPlane', 'deletePlane', 'renamePlane', 'planeNames', '_live',
+        '_curvesBox', 'curvesOffered', '_loadVolumeButton',
+        '_loadCellsButton', '_cancelButton', '_freezeButton',
+        '_unfreezeButton', 'frozenNote', '_savedBox', '_savedName',
+        '_saveButton', '_deleteSavedButton', '_savedPicked',
+        '_syncSavedActions', 'savedSections', 'savedNote',
+        'currentSavedId'),
     'foammesh.view.display_control.element_display_panel:ElementDisplayPanel': (
         'isShown', 'notice', '_show', '_flag', '_nodeSize', '_lineWidth',
         '_shrink', '_sampling', '_normals', '_tangents', '_subEdges',
@@ -1702,6 +1858,7 @@ WINDOW_CONTROLS = {
         'limitIsSet', 'highlightWorst', 'isHighlighting', 'isShowingWorst',
         'repaint', 'band',
         'bandLabel', 'legendTitle', 'metricOrder', 'activeIndex',
+        'setPatch', 'patch', 'patchNames',
         'beyondCount', 'distribution', 'requestRanking', 'flyToFailedCells',
         'focusedElement', 'inspectElementTag', 'inspected',
         'setPickingElements', 'isPickingElements'),

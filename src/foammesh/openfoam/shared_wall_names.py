@@ -40,7 +40,7 @@ ALONG = 0.8
 DEPTH = 0.3
 
 _ENTRY = re.compile(rf'({WORD})(\s*\{{)([^{{}}]*)(\}})')
-_ZONE = re.compile(rb'(faceLabels\s+List<label>\s*\d+\s*\()([^()]*)(\))')
+_ZONE = re.compile(rb'(faceLabels\s+(?:List<label>\s*)?\d+\s*\()([^()]*)(\))')
 
 
 @dataclass

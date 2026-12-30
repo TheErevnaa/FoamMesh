@@ -34,6 +34,7 @@ from foammesh.view.combo_items import set_item_enabled
 from foammesh.app import app
 from foammesh.core.case.project_files import case_name
 from foammesh.core.case.scratch import is_scratch_case, suggested_name
+from foammesh.core.export import what_is_kept
 from foammesh.core.facade.field_help import SettingHelp
 from foammesh.core.import_export.offered_place import fitting, folders_of
 from foammesh.core.mesh.extrusion_options import (
@@ -372,6 +373,11 @@ class ExportForm(QWidget):
         # it. That is a claim about the history, not a setting, and it is on
         # the Details route of the step. What stays on the form is the one
         # thing a reader can act on: the reason a format cannot be written.
+        self._kept = QLabel('', self)
+        self._kept.setObjectName('exportKept')
+        self._kept.setWordWrap(True)
+        self._kept.setVisible(False)
+        layout.addWidget(self._kept)
         self._refusal = QLabel('', self)
         self._refusal.setObjectName('exportRefusal')
         self._refusal.setWordWrap(True)
@@ -443,9 +449,8 @@ class ExportForm(QWidget):
         convertForm.addRow(writeLabel, self._writeFormat)
         self._compression = QCheckBox(self.tr('Compress'), self._convert)
         self._compression.setObjectName('exportCompression')
-        self._compression.setToolTip(
-            self.tr('Write the converted files gzip-compressed'))
         convertForm.addRow(self._compression)
+        self._syncCompression()
         self._commitSettings = QCheckBox(
             self.tr('Keep these settings in controlDict'), self._convert)
         self._commitSettings.setObjectName('exportCommitSettings')
@@ -621,8 +626,19 @@ class ExportForm(QWidget):
                 field.textChanged.connect(self._destinationWasTyped)
                 field.help_descriptor = SettingHelp(name, title, words)
         self._format.currentIndexChanged.connect(self._formatWasChanged)
+        self._writeFormat.currentIndexChanged.connect(self._syncCompression)
         self._dimension.currentIndexChanged.connect(self._dimensionChanged)
         self._overwrite.toggled.connect(self._pathWidget.setOverwriteAllowed)
+
+    def _syncCompression(self, *_args) -> None:
+        """DP-9528. OpenFOAM does not compress binary files. The tick is
+        kept for when ASCII is chosen again."""
+        binary = self._writeFormat.currentData() == 'binary'
+        self._compression.setEnabled(not binary)
+        self._compression.setToolTip(
+            self.tr('OpenFOAM does not compress binary files. Choose ASCII '
+                    'to compress them.') if binary else
+            self.tr('Write the converted files gzip-compressed'))
 
     # -- formats ----------------------------------------------------------- #
 
@@ -653,8 +669,9 @@ class ExportForm(QWidget):
             label = self.tr('{0}  (not available)').format(label)
         self._format.setItemText(index, label)
         self._format.setItemData(
-            index, self._reasonNow(entry)
-            or display_unit.in_text(entry.get('notes') or ''),
+            index, self._reasonNow(entry) or '\n'.join(filter(None, (
+                display_unit.in_text(entry.get('notes') or ''),
+                what_is_kept.sentence(entry.get('keeps'), self.tr)))),
             Qt.ItemDataRole.ToolTipRole)
 
     def _reasonNow(self, entry) -> str:
@@ -682,6 +699,11 @@ class ExportForm(QWidget):
         if not reason and self._tooLong:
             reason = self.tr('The project folder path is too long for the '
                              'export files, so your home folder is offered.')
+        kept = what_is_kept.sentence(
+            entry.get('keeps') if entry and not self._reasonNow(entry)
+            else None, self.tr)
+        self._kept.setText(kept)
+        self._kept.setVisible(bool(kept))
         self._refusal.setText(reason)
         self._refusal.setVisible(bool(reason))
 
@@ -697,8 +719,17 @@ class ExportForm(QWidget):
         self._recommended = recommended or self._recommended
         if entries == self._entries and not followed:
             return
+        # DP-9491. The list is read again while the page is on screen: what
+        # was chosen in it stays, unless the recommended one can be had now.
+        def offered(some, name):
+            return any(entry['entry_id'] == name and entry.get('available')
+                       for entry in some)
+        chosen = self.selectedFormat()
+        stays = (not followed and offered(entries, chosen)
+                 and offered(entries, recommended)
+                 == offered(self._entries, recommended))
         self._entries = entries
-        self._fillFormats(recommended or self.selectedFormat())
+        self._fillFormats(chosen if stays else recommended or chosen)
 
     def entries(self) -> tuple:
         return self._entries
@@ -741,7 +772,9 @@ class ExportForm(QWidget):
             return {'destination': str(self.projectPath())}
         if self.selectedFormat() == 'openfoam_format':
             return {'write_format': str(self._writeFormat.currentData()),
-                    'compression': self._compression.isChecked(),
+                    'compression': (self._compression.isChecked() and
+                                    self._writeFormat.currentData()
+                                    != 'binary'),
                     'commit_settings': self._commitSettings.isChecked()}
         return {}
 

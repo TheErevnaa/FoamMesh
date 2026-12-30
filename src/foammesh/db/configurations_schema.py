@@ -1856,6 +1856,8 @@ schema = {
         'gradation': FloatType().setLowLimit(1).setDefault(1.1),
         'nodesPerTwoPi': IntType().setLowLimit(3).setDefault(20),
         'nodesPerGap': IntType().setLowLimit(0).setDefault(4),
+        # Across a closed body the fluid goes round; 0 asks for none.
+        'cellsAcrossBody': IntType().setLowLimit(0).setDefault(4),
         'smoothing': BoolType(True),
         'anisotropic': BoolType(False),
         # Plan 41 GN25f. Gmsh only: the saved field is the run's background
@@ -2155,6 +2157,10 @@ schema = {
             # A distance left out is the padding; a name left out is
             # `far_field_xMin` and so on. 0 puts the side on the model.
             'eachSide': BoolType(False),
+            # snappy only. Off, a padded box is the base grid itself and its
+            # six faces are patches; on, it is cut out as the one patch
+            # `far_field`.
+            'onePatch': BoolType(False),
             'sides': {
                 label: {
                     'distance': FloatType().setLowLimit(0).setOptional()

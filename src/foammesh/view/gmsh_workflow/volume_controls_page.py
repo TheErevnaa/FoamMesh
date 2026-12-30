@@ -5,7 +5,8 @@ import dataclasses
 import math
 
 from PySide6.QtCore import QTimer, Signal
-from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QHeaderView, QLabel, QWidget
+from PySide6.QtWidgets import (
+    QCheckBox, QHBoxLayout, QHeaderView, QLabel, QVBoxLayout, QWidget)
 
 from foammesh.core import display_unit
 from foammesh.support.weak_slot import weak_slot
@@ -31,8 +32,11 @@ class AutoSizeControl(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName('volumeTargetSize')
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
+        # DP-9637. The tick under the box: beside it, it was cut to "Aut…".
+        column = QVBoxLayout(self)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(GAP)
+        row = QHBoxLayout()
         row.setSpacing(GAP)
         self.box = LimitedNumber(self, minimum=0.0, maximum=1e9, value=1.0,
                                  decimals=9, positive=True,
@@ -49,7 +53,9 @@ class AutoSizeControl(QWidget):
         self.unitLabel = UnitLabel(display_unit.current(), self)
         row.addWidget(self.box, 1)
         row.addWidget(self.unitLabel)
-        row.addWidget(self.auto)
+        row.addStretch()
+        column.addLayout(row)
+        column.addWidget(self.auto)
         self._metres = None
         self.auto.toggled.connect(self._autoToggled)
         self.box.valueChanged.connect(self._boxChanged)

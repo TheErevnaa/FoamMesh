@@ -48,7 +48,8 @@ from foammesh.rendering.axis_ticks import (
     depthsOnScreen,
     titlesThatFit)
 from foammesh.rendering import (
-    gl_health, gpu_profile, interaction_lod, joined_parts, render_style)
+    depth_step, gl_health, gpu_profile, interaction_lod, joined_parts,
+    render_style)
 from foammesh.view.theming.metrics import apply_prose_measure
 from foammesh.view.theming.vtk_theme import (
     WATERMARK_OPACITY_DARK, apply_scalar_bar_theme, apply_triad_theme,
@@ -1397,6 +1398,8 @@ class RenderingWidget(QWidget):
     #: Plan 44 F1 (MF15, Q9). The watermark was shown (True) or hidden
     #: (False), by View > Overlays and rendering > Watermark or by code.
     watermarkShownChanged = Signal(bool)
+    #: DP-9571. Measure went on or off, whoever switched it.
+    measuringChanged = Signal(bool)
     viewClosed = Signal()
     #: The name of the part under the cursor, or '' when the cursor is over
     #: nothing. The picture is expected to answer "what is this" on its own.
@@ -1500,6 +1503,7 @@ class RenderingWidget(QWidget):
             0 if self._safeMode else MULTI_SAMPLES)
         self._widget.SetInteractorStyle(self._style)
         self._widget.renderGuard = self._guardedRender
+        self._depthStep = depth_step.DepthStep()
         self._watchRenderWindow(self._widget.GetRenderWindow())
         _holdRenderRate(self._widget)
         self._holdCover = None
@@ -1554,6 +1558,7 @@ class RenderingWidget(QWidget):
         self._readoutEnabled = True
         self._hoverInfo = None
         self._hoverVolume = None
+        self._hoverNames = None
         self._readoutText = ''
         self._readoutScene = ()
         self._hoverTimer = QTimer(self)
@@ -1849,12 +1854,13 @@ class RenderingWidget(QWidget):
                     ys.append((rh - dy) * self.height() / rh)
         return min(xs), min(ys), max(xs), max(ys)
 
-    def _fitToClearArea(self):
+    def _fitToClearArea(self, bounds=None):
         """Plan 44 MF7. Size the model to 80 % of the clear area's height
         (and width, whichever binds), centred on it. The window centre is
         already on the clear centre, so only the scale is left to set."""
         from foammesh.view.main_window.clear_area import fit_factor
-        bounds = self._visibleBounds()
+        if bounds is None:
+            bounds = self._visibleBounds()
         camera = self._renderer.GetActiveCamera()
         if bounds is None or camera is None:
             return
@@ -1995,6 +2001,7 @@ class RenderingWidget(QWidget):
         _joinSmallParts(self)
         # DP-8632. Of what is drawn: a few joined parts, not all of them.
         _reachTheParts(self._renderer)
+        self._depthStep.follow(self._renderer)                  # DP-8844
         self._startGpuTimer()
 
     # -- closing round 2026-10-12 (VI14): a frame is timed, not waited for --- #
@@ -3736,6 +3743,7 @@ class RenderingWidget(QWidget):
             return False
         self.rememberView()
         self._renderer.ResetCamera(bounds)
+        self._fitToClearArea(bounds)        # DP-9607: not under the panel
         self._widget.Render()
         return True
 
@@ -4651,6 +4659,7 @@ class RenderingWidget(QWidget):
             button.setChecked(bool(on))
             button.blockSignals(False)
         self._showMeasure()
+        self.measuringChanged.emit(bool(on))
 
     def _stopMeasuring(self) -> None:
         if self._measureState.active:
@@ -4936,8 +4945,13 @@ class RenderingWidget(QWidget):
         return self._readoutEnabled
 
     def setHoverInfoProvider(self, provider) -> None:
-        """``provider(name)`` -> ``{'type', 'deviation', 'unit'}`` for a patch."""
+        """``provider(name)`` -> ``{'type', 'deviation', 'unit'}`` for a patch,
+        ``{'mesh'}``, the whole mesh, for a zone."""
         self._hoverInfo = provider
+
+    def setHoverNameProvider(self, provider) -> None:
+        """``provider(name)`` -> what the lists call the part *name*."""
+        self._hoverNames = provider
 
     def setHoverVolumeProvider(self, provider) -> None:
         """``provider(name)`` -> the whole volume dataset a picked actor was
@@ -5041,11 +5055,14 @@ class RenderingWidget(QWidget):
                 volume = self._hoverVolume(name)
             except Exception:                               # noqa: BLE001
                 volume = None
+        if self._hoverNames is not None and name:
+            name = self._hoverNames(name) or name               # DP-9564
         return hover_readout.describe(
             picker.GetDataSet(), int(picker.GetCellId()), name, volume=volume,
             patch_type=str(info.get('type', '') or ''),
             deviation_array=info.get('deviation'),
-            deviation_unit=str(info.get('unit', '') or ''))
+            deviation_unit=str(info.get('unit', '') or ''),
+            mesh=info.get('mesh'))
 
     def _hoverReadoutAt(self, x, y, name: str, picker=False) -> None:
         """Show the cell or face under the cursor; off with the pick itself."""

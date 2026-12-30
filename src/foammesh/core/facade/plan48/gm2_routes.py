@@ -21,7 +21,9 @@ OPERATIONS = (
         'gmsh.options.describe', 'Describe Gmsh options', 'case',
         ImpactClass.READ,
         summary='Kind, native range, choices, bits, evidence and the page '
-                'control of Gmsh options, by name, group or search text.',
+                'control of Gmsh options, by name, group or search text, '
+                'with the value the next run uses and what sets it: list '
+                '(the Options list), defaults, page or gmsh.',
         parameters_schema={'type': 'object', 'properties': {
             'name': {'type': 'string'}, 'group': {'type': 'string'},
             'search': {'type': 'string'}}}),
@@ -102,9 +104,21 @@ def _describe_options(session, command):
         found = list(catalogue.search(parameters.get('search', ''),
                                       parameters.get('group', '')))
         alias_of = ''
+    # DP-9478. The Value and Set by columns of the Options list.
+    from foammesh.core.facade.plan48.gm4_routes import _stored_options
+    from foammesh.core.gmsh import next_run_options
+
+    page, why = next_run_options.read(session)
+    rows = {catalogue.canonical_name(key): value
+            for key, value in _stored_options(session).items()}
+    startup = catalogue.live_startup_defaults()
+    answer = []
+    for option in found:
+        value, source = next_run_options.value_of(option, rows, startup, page)
+        answer.append({**_describe(option), 'value': value, 'set_by': source})
     return _read(session, command, {
-        'count': len(found), 'alias_of': alias_of,
-        'options': [_describe(option) for option in found]})
+        'count': len(found), 'alias_of': alias_of, 'options': answer,
+        'pages_not_read': why})
 
 
 def _validate_options(session, command):
@@ -130,11 +144,13 @@ def _read_opt(session, command):
     if not isinstance(text, str):
         raise ValidationFailedError('text must be the contents of a .opt file')
     try:
-        mapping = catalogue.from_opt_text(text)
+        left_out = []
+        mapping = catalogue.from_opt_text(text, left_out)
         catalogue.resolve_overrides(mapping)
     except catalogue.OptionRefusal as error:
         raise ValidationFailedError(str(error)) from None
-    return _read(session, command, {'options': mapping})
+    return _read(session, command, {'options': mapping,
+                                    'left_out': left_out})
 
 
 def _startup_defaults(session, command):

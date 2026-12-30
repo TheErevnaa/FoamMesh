@@ -722,10 +722,26 @@ def undo_available(case_path) -> dict | None:
 # Preview (what the confirmation names)
 # --------------------------------------------------------------------------- #
 
-def keeps_results(store, task_id: str) -> bool:
+def keeps_results(store, task_id: str, case_path=None) -> bool:
     """DP-7597. Whether unlocking *task_id* discards nothing: only Export
-    reopens, and the mesh does not depend on it."""
-    return store.unlock_scope(task_id) == [EXPORT_TASK]
+    reopens, and the mesh does not depend on it.
+
+    DP-9026. Nor does the mesh of *case_path* where it was made before any of
+    the steps that reopen: the base grid, once Refinement is opened."""
+    scope = store.unlock_scope(task_id)
+    return scope == [EXPORT_TASK] or (
+        case_path is not None and _made_before(case_path, scope))
+
+
+def _made_before(case_path, scope) -> bool:
+    from . import stage_snapshots
+    kept = stage_snapshots.live_kept_stage(case_path)
+    stages = set(stage_snapshots.STAGE_TASKS.values())
+    return bool(
+        kept and stages.intersection(scope)
+        and stage_snapshots.STAGE_TASKS.get(kept[1]) not in scope
+        # A parallel run may have left a later mesh in its parts.
+        and not any(Path(case_path).glob('processor[0-9]*')))
 
 
 def _nothing_to_unlock(store, task_id: str) -> str:
@@ -753,12 +769,13 @@ def preview_unlock(case_path, store, task_id: str) -> dict:
     task_id = store.page_step(task_id, locked)                  # DP-8640
     scope = store.unlock_scope(task_id)
     lock_state = store.lock_state()
-    if keeps_results(store, task_id):
+    if keeps_results(store, task_id, case_path):
         return {
             'task_id': task_id, 'title': store.tab_title(task_id),
             'locked': task_id in locked, 'scope': scope,
             'titles': [store.tab_title(item) for item in scope],
             'deletes_mesh': False, 'deletes_quality': False,
+            'keeps_mesh': scope != [EXPORT_TASK],               # DP-9026
             'deletes_decomposition': [], 'resets_values': False,
             'completion_locked': [item for item in scope
                                   if item in store.completion_locked_steps()],
@@ -987,7 +1004,7 @@ def unlock(case_path, store, task_id: str, *, settings_text: str,
                 'the published results changed since this was confirmed',
                 code='revision_conflict',
                 details={'expected': int(expected_revision), 'actual': revision})
-        if keeps_results(store, task_id):
+        if keeps_results(store, task_id, case_path):
             # Nothing is taken away, so there is nothing to keep an undo of,
             # and the undo of an earlier unlock stays.
             result = store.unlock(task_id, operation_id=uuid4().hex)

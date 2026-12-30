@@ -13,13 +13,17 @@ happening is the surface a user looks at to stop it.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton
 
 from foammesh.core import display_unit
 from foammesh.view.theming.metrics import GAP, apply_bar_metrics
 
 from .run_narration import log_label
+
+
+#: D06-S3. WSL normally answers within a second or two.
+WAIT_SAID_AFTER = 5.0
 
 
 class RunStatusStrip(QFrame):
@@ -49,6 +53,13 @@ class RunStatusStrip(QFrame):
         #: DP-9245. A Cancel is wanted / the footer's Cancel is on screen.
         self._cancelWanted = False
         self._cancelElsewhere = False
+        #: D06-S3. What a run waits for: ``() -> (name, seconds) | None``;
+        #: and the run's own sentence while the wait is said in its place.
+        self._waitSource = None
+        self._saidBeforeWait = None
+        self._waitClock = QTimer(self)
+        self._waitClock.setInterval(1000)
+        self._waitClock.timeout.connect(self._sayWait)
 
         layout = QHBoxLayout(self)
         # DP-191. The shell's bars share one inset, measured from the
@@ -163,6 +174,30 @@ class RunStatusStrip(QFrame):
     def logPath(self) -> str:
         return self._logPath
 
+    def setWaitSource(self, source) -> None:
+        """D06-S3. ``source()`` answers ``(distribution, seconds)`` while no
+        program of the run has answered, ``None`` once one has."""
+        self._waitSource = source
+
+    def _sayWait(self) -> None:
+        if self._state != 'running' or self._waitSource is None:
+            self._waitClock.stop()
+            return
+        waiting = self._waitSource()
+        if waiting is None or waiting[1] < WAIT_SAID_AFTER:
+            if self._saidBeforeWait is not None:
+                said, self._saidBeforeWait = self._saidBeforeWait, None
+                self._say(said)
+            return
+        if self._saidBeforeWait is None:
+            self._saidBeforeWait = self.text()
+        self._say(self.tr('Waiting for WSL ({0}), {1} s').format(
+            waiting[0], int(waiting[1])))
+
+    def _say(self, text: str) -> None:
+        self._render(text, '')
+        self._forward('_say', text)
+
     def clear(self) -> None:
         self._state = 'idle'
         self._render('', '')
@@ -186,6 +221,10 @@ class RunStatusStrip(QFrame):
         if not self._docked:
             self.show()
         self._forward('showRunning', message, cancelable=cancelable, log=log)
+        self._saidBeforeWait = None
+        if self._waitSource is not None:
+            self._waitClock.start()
+            self._sayWait()
 
     def showResult(self, message: str, *, failed: bool = False,
                    log: str = '') -> None:

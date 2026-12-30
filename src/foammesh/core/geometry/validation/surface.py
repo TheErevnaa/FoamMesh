@@ -98,9 +98,9 @@ def read_polydata(path: str | Path):
         # cell array and is what makes a per-boundary reference possible.
         reader.SetScalarTags(True)
     elif suffix == '.obj':
-        from vtkmodules.vtkIOGeometry import vtkOBJReader
+        from ..importers.obj_importer import obj_polydata
 
-        reader = vtkOBJReader()
+        return obj_polydata(path)                                   # DP-9581
     elif suffix == '.vtk':
         from vtkmodules.vtkIOLegacy import vtkPolyDataReader
 
@@ -111,7 +111,8 @@ def read_polydata(path: str | Path):
         reader = vtkXMLPolyDataReader()
     reader.SetFileName(str(path))
     reader.Update()
-    return reader.GetOutput()
+    from ..exact_points import with_exact_points
+    return with_exact_points(reader.GetOutput(), path)          # DP-9467
 
 
 #: Cell-data array `vtkSTLReader` writes when asked to keep solid tags.

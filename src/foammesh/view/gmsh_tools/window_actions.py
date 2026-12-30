@@ -331,7 +331,7 @@ class WindowGmshActions:
         """What is still to do once the files are there goes in *after*:
         ``step(good)``."""
         if item.id in ('PNG', 'JPEG', 'SVG', 'PDF', 'EPS', 'PS'):
-            written = view.saveImage(target.with_suffix(item.suffix), item.id,
+            written = view.saveImage(images.file_named(target, item.id), item.id,
                                      scale=scale, includes=includes)
             notes.append(getattr(view, 'savedNote', ''))
             return written
@@ -351,7 +351,7 @@ class WindowGmshActions:
             after.append(turned)
             svg = view.saveImage(Path(folder.name) / 'view.svg', 'SVG',
                                  scale=scale, includes=includes)
-            return target.with_suffix(item.suffix) if svg else None
+            return images.file_named(target, item.id) if svg else None
         if item.id == 'TEX':
             tex, _picture = images.write_tex(view.renderWindow(), target,
                                              notes=notes)

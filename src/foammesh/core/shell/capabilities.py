@@ -42,7 +42,7 @@ OPENFOAM_UTILITIES = frozenset({
     'refineMesh',
     'extrudeMesh', 'collapseEdges', 'transformPoints', 'foamMeshToFluent',
     'foamFormatConvert', 'renumberMesh', 'subsetMesh', 'combinePatchFaces',
-    'fluentMeshToFoam', 'gmshToFoam', 'gambitToFoam', 'ideasUnvToFoam',
+    'fluentMeshToFoam', 'fluent3DMeshToFoam', 'gmshToFoam', 'gambitToFoam', 'ideasUnvToFoam',
     'ansysToFoam', 'cfx4ToFoam', 'star3ToFoam', 'star4ToFoam',
     'plot3dToFoam',
     'mpirun',
@@ -156,6 +156,23 @@ def _run_cleanup(command) -> None:
                        **_quiet())
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+def _not_installed(profile) -> str:
+    """DP-9523. The sentence for a WSL distribution that is not there, or
+    ``''``. ``wsl.exe`` says it in the language of Windows, on the wrong
+    stream; the exit code of the probe was all that was left of it."""
+    name = str(getattr(profile, 'distribution', '') or '')
+    if not name:
+        return ''
+    from foammesh.core.openfoam_runtime.detect import list_distributions
+    installed = list_distributions(
+        wsl=str(getattr(profile, 'wsl_executable', '') or 'wsl.exe'))
+    if not installed or name.casefold() in map(str.casefold, installed):
+        return ''
+    return (f'there is no WSL distribution named {name}. Installed: '
+            f'{", ".join(installed)}. Choose one in Settings > Preferences > '
+            'OpenFOAM runtime')
 
 
 def _profile_place(profile) -> str:
@@ -427,7 +444,9 @@ class CapabilityRegistry:
                 failures.append(
                     f'{name} was not found in {_profile_place(profile)}')
                 continue
-            failures.append(f'{_profile_place(profile)}: {health.reason}')
+            failures.append(
+                health.reason if health.reason.startswith('there is no WSL')
+                else f'{_profile_place(profile)}: {health.reason}')
         reason = ('; '.join(failures) or
                   f'{name} was not found in any configured OpenFOAM runtime')
         if not transient:
@@ -494,7 +513,9 @@ class CapabilityRegistry:
                 str(profile.distribution or ''), values.get('MARKER'))
         reason = ''
         if completed.returncode != 0:
-            reason = (values.get('ERROR') or completed.stderr.strip()
+            reason = (values.get('ERROR')
+                      or ('' if values else _not_installed(profile))
+                      or completed.stderr.strip()
                       or f'runtime probe exited {completed.returncode}')
         elif values.get('PROJECT') != profile.expected_project:
             reason = (

@@ -9,6 +9,7 @@ section. Such a side does not count. No Qt.
 from __future__ import annotations
 
 import logging
+import re
 from functools import lru_cache
 
 import numpy as np
@@ -52,6 +53,46 @@ def _with_layers(layers, categories) -> set:
         mode = 'all_eligible_walls'     # as `layers._patch_mode` reads it
     return set(resolve_layer_patches(
         getattr(mode, 'value', mode), patches, categories.items()))
+
+
+def names_nothing_has(layers, case_path, names) -> str:
+    """DP-9470. The sentence on the walls chosen by a name no boundary has,
+    or ``''``; *names* is ``{id: (name shown, name written)}`` of the
+    boundaries. A wall a geometry build replaced has a sentence of its own.
+    """
+    from foammesh.core.quantities import names_text
+    from .geometry_build import load_replaced, model_surfaces
+    from .layer_targets import MODE_ALL_WALLS, normalise_mode, patch_names
+    from .layers import _plain, stacks_from_text
+
+    chosen = [str(row.get('patch') or '').strip()
+              for row in stacks_from_text(layers.get('stacks'))]
+    ticked = patch_names(layers.get('patches'))
+    mode = layers.get('patchMode')
+    if normalise_mode(getattr(mode, 'value', mode)) != MODE_ALL_WALLS:
+        chosen = [*ticked, *chosen]
+    if not any(chosen) or not names:
+        return ''
+    written = list(dict.fromkeys(pair[1] for pair in names.values()))
+    now, known, made = model_surfaces(case_path)
+    there = {*written, *(pair[0] for pair in names.values()), *now.values(),
+             *known, *made, *load_replaced(case_path)}
+    there |= {f'{name}_slave' for name in there}
+    there = {_plain(name) for name in there}
+    # `face_3` is what a run calls a surface without a name of its own.
+    missing = list(dict.fromkeys(
+        name for name in chosen if name and _plain(name) not in there
+        and not re.fullmatch(r'face\d+', _plain(name))))
+    if not missing:
+        return ''
+    own = list(dict.fromkeys((*map(lambda name: now.get(name, name), written),
+                              *made)))
+    shown = ', '.join(own[:8]) + (
+        f' and {len(own) - 8} more' if len(own) > 8 else '')
+    return (f'Layers are asked for on {names_text(missing)}, and no boundary '
+            f'of the case has {"that name" if len(missing) == 1 else "those names"}'
+            ', so no layers are grown there. The boundaries of the geometry '
+            f'are {shown}. Choose the walls again on the Layers page.')
 
 
 def _prepared_categories(case_path) -> dict:

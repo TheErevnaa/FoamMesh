@@ -25,6 +25,10 @@ FIELD_HELP: dict[str, str] = {
     'sizing.field.bulk_size': (
         'Cell size far from every surface. 0 takes one twentieth of the '
         'model length.'),
+    'sizing.field.cells_across_body': (
+        'Cells to place across the smallest side of a body the flow goes '
+        'round, so a thin plate or a post keeps its shape. 0 leaves its size '
+        'to the other inputs.'),
     'sizing.field.gradation': (
         'The largest growth of the size from one cell to the next, away '
         'from a surface. 1.1 grows 10 % per cell.'),
@@ -711,13 +715,16 @@ ROW_HELP: dict[str, dict[str, str]] = {
                           'edge, a low one only sharp creases.',
         'surface_refinement.minimum_level':
             'How many times the cells at these surfaces are halved. Each '
-            'level halves the cell size of the base grid.',
+            'level halves the cell size of the base grid. Typed with its '
+            'unit, a cell size such as 2 mm gives the nearest level.',
         'surface_refinement.maximum_level':
             'The level used where the surface bends more than the resolve '
-            'feature angle. At least the minimum level.',
+            'feature angle. At least the minimum level. A cell size typed '
+            'with its unit, such as 2 mm, gives the nearest level.',
         'feature_edge_refinement_level':
             'The level of the cells along the sharp edges of these '
-            'surfaces.',
+            'surfaces. A cell size typed with its unit, such as 2 mm, gives '
+            'the nearest level.',
         'gap_level_increment': 'How many levels more the cells in a narrow '
                                'gap may get. 0 adds none.',
         'zone_inside_point_set': 'Whether the inside point of the zone was '
@@ -732,7 +739,9 @@ ROW_HELP: dict[str, dict[str, str]] = {
                     'reaches.',
         'volume_refinement_level': 'How many times the cells of this zone '
                                    'are halved. Each level halves the cell '
-                                   'size of the base grid.',
+                                   'size of the base grid. A cell size '
+                                   'typed with its unit, such as 2 mm, '
+                                   'gives the nearest level.',
         'cells_across_span': 'How many cells to place across a gap.',
     },
     'meshing.layers.groups': {
@@ -811,6 +820,7 @@ DIAGRAMS: dict[str, str] = {
     'meshing.castellation.cells_between_levels': 'levels',
     'gmsh.describe_geometry.padding': 'box',
     'gmsh.describe_geometry.each_side': 'box',
+    'gmsh.describe_geometry.one_patch': 'box',
     'meshing.base_grid.standoff': 'box',
 }
 

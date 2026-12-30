@@ -12,6 +12,7 @@ import sys
 
 def main(argv):
     import gmsh
+    import mesh_extent_v1
 
     path = argv[0]
     options = json.loads(argv[1]) if len(argv) > 1 else {}
@@ -26,11 +27,12 @@ def main(argv):
         gmsh.model.add('readback')
         gmsh.merge(path)
         nodes = len(gmsh.model.mesh.getNodes()[0])
-        by_type, surface = {}, 0
+        by_type, surface, blocks = {}, 0, []
         for dim, tag in gmsh.model.getEntities():
             if gmsh.model.getType(dim, tag).startswith('Ghost'):
                 continue            # DP-7817: copies of cells counted already
-            types, tags, _n = gmsh.model.mesh.getElements(dim, tag)
+            types, tags, ends = gmsh.model.mesh.getElements(dim, tag)
+            blocks.append((dim, tag, list(zip(types, tags, ends))))
             for element_type, element_tags in zip(types, tags):
                 by_type[int(element_type)] = (
                     by_type.get(int(element_type), 0) + len(element_tags))
@@ -40,6 +42,7 @@ def main(argv):
                          for d, t in gmsh.model.getPhysicalGroups()
                          if gmsh.model.getPhysicalName(d, t)})
         print(json.dumps({'nodes': nodes, 'by_type': by_type,
+                          'measured': mesh_extent_v1.measured(gmsh, blocks),
                           'elements': sum(by_type.values()),
                           'surface_elements': surface, 'groups': groups}))
     except Exception as error:

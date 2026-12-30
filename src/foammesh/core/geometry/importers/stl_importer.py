@@ -227,6 +227,21 @@ def facet_count(path) -> int | None:
         return None
 
 
+def refuse_misread(polydata, names: list, name: str) -> None:
+    """DP-9582. Refuse a text STL whose triangles are in a solid it does not
+    have: VTK took the damaged text for a binary file, and none of the
+    triangles is in it."""
+    tags = polydata.GetCellData().GetArray(_SOLID_TAG_ARRAY)
+    if not names or tags is None or not tags.GetNumberOfTuples():
+        return
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+    held = vtk_to_numpy(tags)
+    if not ((held >= 0) & (held < len(names))).all():       # nan is neither
+        raise ValueError(
+            f'{name} cannot be read, because its text is damaged. Export it '
+            'again, or get a correct copy of it.')
+
+
 def face_ids_for(names: list[str]) -> list[int]:
     """The ``cadFaceId`` each solid gets: its own number when every name is
     ``face<N>`` with distinct ``N``, else its position in the file."""
@@ -241,9 +256,11 @@ def face_ids_for(names: list[str]) -> list[int]:
 #: More shells than this and the file is a mesh of loose facets, not an
 #: assembly: naming each one would bury the geometry list under noise.
 _MAX_DERIVED_GROUPS = 64
+TOO_MANY_PIECES = ('The file names none of its {0:,} separate pieces, and they '
+                   'are too many to be told apart, so it is one surface.')
 
 
-def component_groups(polydata, stem: str):
+def component_groups(polydata, stem: str, notes: list | None = None):
     """Tag each connected shell of *polydata* as its own face, or None.
 
     The binary STL format carries no names at all, so the only sub-surface
@@ -251,7 +268,8 @@ def component_groups(polydata, stem: str):
     more shells are two or more boundaries -- the same answer the ASCII
     reader gets from ``solid`` blocks -- and returning them here is what
     makes them patches. Returns ``(polydata, names)``; ``None`` when there
-    is one shell, or so many that they cannot be meant as boundaries.
+    is one shell, or so many that they cannot be meant as boundaries, which
+    is added to *notes* (DP-9468).
     """
     from vtkmodules.vtkCommonCore import vtkIntArray
     from vtkmodules.vtkFiltersCore import vtkPolyDataConnectivityFilter
@@ -266,6 +284,8 @@ def component_groups(polydata, stem: str):
     connectivity.ColorRegionsOn()
     connectivity.Update()
     count = int(connectivity.GetNumberOfExtractedRegions())
+    if count > _MAX_DERIVED_GROUPS and notes is not None:
+        notes.append(TOO_MANY_PIECES.format(count))
     if count < 2 or count > _MAX_DERIVED_GROUPS:
         return None
     output = connectivity.GetOutput()
@@ -292,6 +312,11 @@ def component_groups(polydata, stem: str):
     output.GetPointData().RemoveArray('RegionId')
     output.GetCellData().RemoveArray(FACE_ID_ARRAY)
     output.GetCellData().AddArray(face_ids)
+    # DP-9466. These names do not say that somebody meant each piece.
+    from ..diagnostics.checks import UNNAMED_PIECES
+    mark = vtkIntArray()
+    mark.SetName(UNNAMED_PIECES)
+    output.GetFieldData().AddArray(mark)
     return output, [f'{stem}_{index + 1}' for index in range(count)]
 
 
@@ -302,11 +327,15 @@ def read_stl(path) -> ImportResult:
     with readable_stl(path) as readable:
         reader.SetFileName(str(readable))
         reader.Update()
+    from ..exact_points import rounding_note, with_exact_points
     polydata = reader.GetOutput()
     refuse_unreadable(polydata, path.name)
+    polydata = with_exact_points(polydata, path)                # DP-9467
     written = written_names(path)
+    refuse_misread(polydata, written, path.name)
     names = unique_names(written)
     derived = False
+    notes: list[str] = []
     cell_data = polydata.GetCellData()
     tags = cell_data.GetArray(_SOLID_TAG_ARRAY)
     if len(names) >= 2 and tags is not None:
@@ -327,7 +356,7 @@ def read_stl(path) -> ImportResult:
         # Binary: the file said nothing, so its shells are the only structure
         # it has. Until now every binary STL imported as a single boundary,
         # whatever it held.
-        grouped = component_groups(polydata, path.stem)
+        grouped = component_groups(polydata, path.stem, notes)
         if grouped is not None:
             polydata, names = grouped
             written = list(names)
@@ -343,8 +372,11 @@ def read_stl(path) -> ImportResult:
         note = _missing_note(path)
     else:
         note = NO_END if _ending(path) == 'unclosed' else ''
+    rounded = rounding_note(polydata)
+    if rounded:
+        notes.append(rounded)
     surface = ImportedSurface(name=path.stem, polydata=polydata,
                               source_file=str(path), solid_names=names,
                               derived_names=derived, written_names=written,
-                              notes=[note] if note else [])
+                              notes=[*([note] if note else []), *notes])
     return ImportResult(surfaces=[surface], source_format='stl')

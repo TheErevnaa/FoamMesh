@@ -58,6 +58,7 @@ def opened(session) -> None:
     holds: the change was not saved, or the program ended during it."""
     if session.read_only:
         return
+    steps_of_the_mesh(session)
     from foammesh.core.engine.mesh_of_mesher import ROOT
     if not (Path(session.case_path) / ROOT).is_dir():
         return
@@ -66,6 +67,46 @@ def opened(session) -> None:
     except Exception:  # noqa: BLE001 - never keep a case from opening
         logger.warning('the results of the mesher were not brought back',
                        exc_info=True)
+
+
+def steps_of_the_mesh(session) -> None:
+    """DP-9525. A case closed without saving has the settings of its last
+    save again and still the mesh made since: the steps set otherwise than for
+    that mesh are out of date. Asked as the case opens, and once more when the
+    work of a stopped session is refused; until then it may come back."""
+    records = getattr(session.state.db, 'savedRecords', None)
+    autosave = getattr(session, 'autosave', None)
+    if records is None or not records.other_mesh or (
+            autosave is not None and autosave.pending_recovery() is not None):
+        return
+    records.other_mesh = False
+    try:
+        documents = _made_with(session)
+        if documents:
+            _stale_steps(session, {
+                'settings': documents.get('settings'),
+                'geometry': documents.get('geometry') or ''})
+    except Exception:  # noqa: BLE001 - never keep a case from opening
+        logger.warning('the steps were not compared with the mesh',
+                       exc_info=True)
+
+
+def _made_with(session) -> dict | None:
+    """The settings and the geometry kept with the mesh of the case."""
+    from foammesh.core.engine.registry import ENGINE_REGISTRY
+    from foammesh.core.gmsh.manifest import run_of_case_mesh
+    from foammesh.core.jobs import stage_snapshots
+
+    from .domain_operations import DomainOperations
+    from .stage_history import read_documents
+    case = session.case_path
+    engine_id = _engine(session)
+    if _is_engine(engine_id) and getattr(
+            ENGINE_REGISTRY.get(engine_id), 'keeps_whole_runs', False):
+        run = run_of_case_mesh(case)
+        return run and DomainOperations._steps_of_gmsh_run(run[0])
+    kept = stage_snapshots.live_kept_stage(case)
+    return kept and read_documents(case, *kept)
 
 
 def _engine(session) -> str:

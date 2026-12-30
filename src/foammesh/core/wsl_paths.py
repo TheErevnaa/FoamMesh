@@ -53,6 +53,16 @@ class WslPathError(ValueError):
     """A host path cannot be given a name WSL can use."""
 
 
+def share_refusal(path) -> str:
+    """DP-9519. Why no mesh can be made in a folder with a network name
+    (``\\\\computer\\folder``), or ``''`` for any other folder."""
+    if not PureWindowsPath(str(path)).drive.startswith(BACKSLASH * 2):
+        return ''
+    return (f'WSL cannot reach the network folder {path}, so no mesh can be '
+            'made in it. Set a working folder on a disk of this computer in '
+            'Settings > Preferences > OpenFOAM runtime.')
+
+
 def is_unsafe(component: str) -> bool:
     return any(char in UNSAFE_CHARACTERS for char in component)
 

@@ -261,6 +261,26 @@ def verdict_from_report(report: Any, *, offending=()) -> dict:
     return with_level(out)
 
 
+def verdict_of_changed_mesh() -> dict:
+    """DP-9493. The verdict to write down for a mesh that was changed after
+    its check: that check says nothing of it."""
+    from foammesh.core.quality.level import CHANGED_SINCE
+
+    return with_level({**verdict_from_report(None), 'verdict': 'incomplete',
+                       'changedSince': CHANGED_SINCE})
+
+
+def not_acceptable(findings) -> list[str]:
+    """DP-9024. Those of the blocking *findings* no one may accept: why Accept
+    anyway is not offered."""
+    from foammesh.core.mesh.mesh_stage import is_finding as is_unfinished
+
+    from .asked_for import may_be_accepted
+    from .thin_regions import is_finding as is_thin
+    return [str(item) for item in findings or () if not (
+        is_thin(item) or is_unfinished(item) or may_be_accepted(item))]
+
+
 def _facts(result: Any) -> dict:
     """The parts of a result the level is judged from (DP-7375)."""
     layers = getattr(result, 'layers', None) or {}
@@ -296,6 +316,9 @@ def _facts(result: Any) -> dict:
             facts['notChecked'] = missed
     if layers.get('grown'):
         facts['layersGrown'] = True
+        if layers.get('flatOutside') is not None:               # DP-9463
+            facts['meshCounts']['flatOutsideLayers'] = \
+                layers['flatOutside']
     if layers.get('line'):
         facts['layerLine'] = str(layers['line'])
         if layers.get('advice'):
@@ -370,6 +393,8 @@ def verdict_with_gate(report: Any, gate: dict | None) -> dict:
     gate = {key: value for key, value in (gate or {}).items()
             if key != 'asked_for'}
     verdict = verdict_from_report(report, offending=gate_rows)
+    if gate.get('askedSizes'):
+        verdict = dict(verdict, askedSizes=gate['askedSizes'])
     judged = gate_verdict_dict(gate)
     if (verdict.get('source') == SU2_READINESS_SOURCE
             and judged.get('verdict') in ('pass', 'blemish')):
@@ -414,8 +439,8 @@ def stored_case_verdict(case_path) -> dict:
 
     from foammesh.core.gmsh.quality import REPORT_PATH
 
-    from . import waiver
     from .checkmesh_service import MeshCheckService
+    from .of_this_mesh import acceptances, gate_of_mesh
 
     def document(relative) -> dict:
         try:
@@ -427,13 +452,9 @@ def stored_case_verdict(case_path) -> dict:
 
     report = MeshCheckService.load_report(case_path)
     gate = document(REPORT_PATH)
-    current = {str(gate.get('report_fingerprint') or '').strip(),
-               str(getattr(report, 'mesh_fingerprint', '') or '').strip()}
-    current.discard('')
     return case_verdict(
-        report, gate, [item for item in waiver.load_all(case_path)
-                       if str(item.report_fingerprint or '').strip()
-                       in current],
+        report, gate_of_mesh(case_path, gate),
+        acceptances(case_path, gate, report),               # DP-9496
         document('foammesh/quality/layer-coverage.json'))
 
 
@@ -494,7 +515,7 @@ def layer_shortfall_line(coverage) -> str:
         parts.append('boundary layers partial on ' + ', '.join(
             f"{row['patch']} ({row['achieved_text']} of "
             f"{row['requested_text']}"
-            + (f', {_thickness_share(row)}' if row['thinned'] else '') + ')'
+            + (f', {thickness_share(row)}' if row['thinned'] else '') + ')'
             for row in partial))
     if never:
         parts.append('no boundary layers can grow on ' + (_many(never) or ', '.join(
@@ -536,7 +557,7 @@ def _some_grown(row) -> bool:
     return achieved > 0 and row.get('thickness_text') != f'0 {row["thickness_unit"]}'
 
 
-def _thickness_share(row) -> str:
+def thickness_share(row) -> str:
     """``49.3% of requested thickness``: one decimal (DP-9318)."""
     share, _, rest = row['coverage_text'].partition(' ')
     try:

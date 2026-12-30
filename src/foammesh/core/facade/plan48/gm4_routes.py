@@ -288,7 +288,8 @@ def _unit_pins(session, command) -> OperationResult:
         catalogue.OVERRIDES_FIELD: catalogue.overrides_to_text(unlocked)}
     payload['lock_patch'] = {
         catalogue.OVERRIDES_FIELD: catalogue.overrides_to_text(
-            writers.with_unit_pins(stored, unlock=False))}
+            writers.with_unit_pins(
+                stored, unlock=False, startup=startup))}
     return _result(session, command, payload)
 
 

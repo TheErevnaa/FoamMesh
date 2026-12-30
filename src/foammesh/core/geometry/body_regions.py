@@ -181,12 +181,14 @@ def _triangles(paths) -> tuple[list, list]:
     from vtkmodules.vtkCommonCore import vtkIdList
     from vtkmodules.vtkIOGeometry import vtkSTLReader
 
+    from .exact_points import with_exact_points
+
     triangles, coordinates = [], []
     for path in paths:
         reader = vtkSTLReader()
         reader.SetFileName(str(path))
         reader.Update()
-        surface = reader.GetOutput()
+        surface = with_exact_points(reader.GetOutput(), path)   # DP-9467
         points = surface.GetPoints()
         if points is None:
             continue

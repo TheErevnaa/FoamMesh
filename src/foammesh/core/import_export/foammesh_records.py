@@ -416,6 +416,8 @@ def layer_records(source_case, patches, *, expansion=None) -> tuple:
         first = first_layer_thickness(thickness, achieved, expansion)
         if first is None and gmsh and _number(achieved)                 and _number(achieved) > 0.0:
             first = gmsh.get(str(row.get('patch')), gmsh.get('*'))
+            scaled = document.get('scaled', 1.0)               # DP-9537
+            first = first * scaled if first and scaled else None
         by_region.setdefault(patch['region'], {})[patch['name']] = {
             'requested': (int(requested) if isinstance(requested, (int, float))
                           and not isinstance(requested, bool) else None),

@@ -76,6 +76,8 @@ NO_POLYMESH = 'OpenFOAM cannot use this mesh.'
 PART_WITHOUT_CELLS = 'Fair. Part of the model has no cells.'
 NOT_CHECKED = ('Not checked. Run Mesh → Mesh check to see how good this '
                'mesh is.')
+#: DP-9493. What stands for a check of a mesh that was changed since.
+CHANGED_SINCE = 'The mesh was changed after its check. Run the check again.'
 NOT_FINISHED = 'Not checked. The mesh check did not finish; run it again.'
 
 #: DP-781. The one move that lowers each metric, said where the level is read.
@@ -214,6 +216,11 @@ def _metric_point(row: dict, counts: dict, findings: list) -> dict | None:
     if name == 'aspect ratio' and counts.get('layers'):
         # Boundary layers are thin by design, so they never make a mesh Poor.
         level, action = FAIR, _LAYERS_NOTE
+    if (name == 'cell determinant' and level == POOR and counts.get('layers')
+            and not counts.get('flatOutsideLayers')):
+        # DP-9463. So are their first cells flat, 0.0003 for one of 0.1 mm
+        # below cells of 6 mm. Other flat cells are counted by the check.
+        level, action = FAIR, _LAYERS_NOTE
     if (name == 'cell determinant' and counts.get('directions') == 2
             and worst is not None and abs(worst) < 1e-9
             and _by_share(count, total) == FAIR):
@@ -296,7 +303,7 @@ def _finding_point(finding: str, blocking: bool, counts: dict,
     """What a finding says that no metric row said already."""
     from foammesh.core.mesh.mesh_stage import is_finding as is_unfinished
     from foammesh.core.quality.asked_for import (
-        NARROW_PREFIX, NONE_PREFIX, STRAY_PREFIX,
+        BODY_PREFIX, NARROW_PREFIX, NONE_PREFIX, STRAY_PREFIX,
         is_finding as is_not_asked)
     from foammesh.core.mesh.region_room import TOO_FEW
     from foammesh.core.quality.check_stopped import is_cannot_open
@@ -333,6 +340,10 @@ def _finding_point(finding: str, blocking: bool, counts: dict,
         return _point(POOR, text, 'Refine it and mesh again, or use Accept '
                       'anyway if the mesh can do without that part.', order=1,
                       key='asked')
+    if text.startswith(BODY_PREFIX):
+        return _point(POOR, text, 'Refine its surfaces and edges and mesh '
+                      'again, or use Accept anyway if the mesh can do without '
+                      'its shape.', order=0, key='asked')
     if text.startswith(STRAY_PREFIX):
         # DP-8948. A solver would treat them as that boundary.
         return _point(POOR, text, 'Refine the surfaces where the two regions '
@@ -375,7 +386,9 @@ def _finding_point(finding: str, blocking: bool, counts: dict,
                 return None
             total = counts.get('faces' if what == 'face' else 'cells')
             level = _by_share(count, total)
-            if name == 'aspect ratio' and counts.get('layers'):
+            if counts.get('layers') and (name == 'aspect ratio' or (
+                    name == 'cell determinant'
+                    and not counts.get('flatOutsideLayers'))):
                 level = FAIR
             return _point(level, text, action, key=name)
     if blocking:
@@ -427,6 +440,8 @@ def judge(verdict: dict | None) -> dict:
             return _answer(
                 UNCHECKED, f'Not checked. {why}. '
                 'Put it right and check the mesh again.', why, [])
+        if verdict.get('changedSince'):
+            return _answer(UNCHECKED, f'Not checked. {CHANGED_SINCE}', '', [])
         unfinished = source and verdict.get('checkedAt')
         return _answer(UNCHECKED, NOT_FINISHED if unfinished else NOT_CHECKED,
                        '', [])

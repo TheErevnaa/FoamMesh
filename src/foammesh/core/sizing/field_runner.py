@@ -66,6 +66,8 @@ def reuse_key(geometry: str, inputs) -> str:
     """The Reuse key: staged geometry digest + the inputs that change the field."""
     document = inputs.to_dict() if hasattr(inputs, 'to_dict') else dict(inputs)
     document.pop('threads', None)       # threads change the time, not the field
+    if not document.get('cells_across_body'):
+        document.pop('cells_across_body', None)
     text = json.dumps({'geometry': geometry, 'inputs': document,
                        'handed': HANDED},
                       sort_keys=True, separators=(',', ':'))
@@ -165,10 +167,17 @@ def saved_run(case_path) -> dict | None:
         return None
 
 
+def _as_well(record: dict) -> list:
+    """DP-9624. The ``[key, stored key]`` of the other meshers this field is
+    the one of: where no thin body had to be held, both get the same."""
+    return record.get('as_well') or []
+
+
 def reusable(case_path, key: str) -> bool:
     record = saved_run(case_path)
     folder = field_dir(case_path)
-    return bool(record and record.get('key') == key and all(
+    return bool(record and key in (
+        record.get('key'), *(pair[0] for pair in _as_well(record))) and all(
         (folder / f'{name}.npy').is_file() for name in REQUIRED_ARRAYS)
         and (folder / 'field.json').is_file())
 
@@ -183,7 +192,8 @@ def status(case_path, key: str | None = None) -> dict:
     if record is None:
         return {'state': 'none'}
     made_beside = record.get('stored_key') or record.get('key')
-    state = 'ready' if key is None or made_beside == key else 'stale'
+    state = 'ready' if key is None or key in (
+        made_beside, *(pair[1] for pair in _as_well(record))) else 'stale'
     return {'state': state, 'key': record.get('key'),
             'inputs': record.get('inputs'), 'leaves': record.get('leaves'),
             'message': '' if state == 'ready' else
@@ -191,12 +201,14 @@ def status(case_path, key: str | None = None) -> dict:
 
 
 def write_record(case_path, key, geometry, inputs, staged, field,
-                 stored_key: str | None = None) -> None:
+                 stored_key: str | None = None, as_well=()) -> None:
     document = {'key': key, 'stored_key': stored_key or key,
                 'geometry_digest': geometry,
                 'inputs': inputs.to_dict(), 'leaves': field.leaf_count,
                 'surfaces': [item.to_dict() for item in staged],
                 'tool_version': field.meta.get('version')}
+    if as_well:
+        document['as_well'] = [list(pair) for pair in as_well]
     (field_dir(case_path) / RUN_RECORD).write_text(
         json.dumps(document, indent=1), 'utf-8')
 
@@ -209,11 +221,16 @@ def forget_run(case_path) -> None:
         pass
 
 
-def record_stored_key(case_path, stored_key: str) -> None:
+def record_stored_key(case_path, stored_key: str, as_well=()) -> None:
     """DP-7335. A reused field is the current one for the inputs stored now."""
     record = saved_run(case_path)
-    if record is not None and record.get('stored_key') != stored_key:
-        record['stored_key'] = stored_key
+    if record is None:
+        return
+    now = dict(record, stored_key=stored_key)
+    if _as_well(record):
+        now['as_well'] = [list(pair) for pair in as_well]
+    if now != record:
+        record = now
         (field_dir(case_path) / RUN_RECORD).write_text(
             json.dumps(record, indent=1), 'utf-8')
 

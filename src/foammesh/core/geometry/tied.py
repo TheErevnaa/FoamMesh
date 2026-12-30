@@ -281,10 +281,14 @@ def items(document) -> dict[str, Tied]:
         out[FINE_ZONE] = Tied('the fine zone of the base grid', SHAPE,
                               *(_reach(low, high) if whole else ()))
     far = _dig(document, FARFIELD) or {}
-    typed = _text(far.get('centreMode')) == 'explicit'
+    # A box set side by side reads no centre.
+    typed = _text(far.get('centreMode')) == 'explicit' and not _sided(far)
     if typed or (far.get('enabled') and _text(far.get('shape')) in (
             'sphere', 'cylinder')):
         out[FARFIELD] = Tied('the farfield', DOMAIN if typed else SHAPE)
+    elif _sides_differ(far):
+        # Each side is a distance from the model, so they go with it.
+        out[FARFIELD] = Tied('the sides of the outer domain')
     features = document.get('surfaceFeatures') or {}
     if _text(features.get('subsetBox')) not in ('', 'none'):
         out[SUBSET_BOX] = Tied('the box that picks feature edges', SHAPE, *_reach(
@@ -306,6 +310,31 @@ def items(document) -> dict[str, Tied]:
                 f'the point size {name!r}', SHAPE,
                 tuple(_number(row[axis]) for axis in AXES))
     return out
+
+
+def _sided(far) -> bool:
+    """Whether the outer domain is a box set side by side (DP-9111)."""
+    return bool(far.get('eachSide')) and _text(
+        far.get('shape')) in ('', 'box')
+
+
+def _side_rows(far) -> dict:
+    """``{(axis, end): what is stored of that side}``, end 0 for the min."""
+    rows = far.get('sides') or {}
+    return {(axis, end): dict(rows.get(f'{name}{label}') or {})
+            for axis, name in enumerate(AXES)
+            for end, label in enumerate(('Min', 'Max'))}
+
+
+def _sides_differ(far) -> bool:
+    """Whether it matters which side of the outer domain is which."""
+    if not _sided(far):
+        return False
+    padding = _number(far.get('padding'), 2.0)
+    return len({(padding if row.get('distance') is None
+                 else _number(row['distance']), _text(row.get('name')),
+                 _text(row.get('type')) or 'far_field')
+                for row in _side_rows(far).values()}) > 1
 
 
 def _ends(row) -> list:
@@ -534,6 +563,8 @@ def _carry_blocks(document, matrix) -> tuple[dict, str]:
 
 def _carry_farfield(document, matrix) -> tuple[dict, str]:
     row = document['gmsh']['farfield']
+    if _sided(row):
+        return _carry_sides(row, matrix), ''
     changed, why = {}, ''
     if _text(row.get('centreMode')) == 'explicit':
         changed = _triple(f'{FARFIELD}/centre',
@@ -547,6 +578,35 @@ def _carry_farfield(document, matrix) -> tuple[dict, str]:
         changed |= _triple(f'{FARFIELD}/axis', _along(
             matrix, _vector(row, 'axis', (1.0, 0.0, 0.0))))
     return changed, why
+
+
+def _carry_sides(far, matrix) -> dict:
+    """DP-9471. Each side goes round with the side of the model it stands at.
+
+    The distances are in model diagonals, which a mirror and a turn by a right
+    angle keep. Under any other turn they stay, and :func:`left` says so.
+    """
+    axes = _axes(matrix)
+    if axes is None:
+        return {}
+    rows, changed = _side_rows(far), {}
+    for axis, (source, factor) in enumerate(axes):
+        for end, label in enumerate(('Min', 'Max')):
+            old, new = rows[axis, end], rows[source, end ^ (factor < 0)]
+            changed |= {
+                f'{FARFIELD}/sides/{AXES[axis]}{label}/{leaf}': value
+                for leaf, value in new.items() if value != old.get(leaf)}
+    return changed
+
+
+def sides_went(settings) -> str:
+    """What to tell the person when *settings*, the values a move changed,
+    has sides of the outer domain."""
+    if not any(path.startswith(f'{FARFIELD}/sides/') for path in settings):
+        return ''
+    return ('The sides of the outer domain turned with the model: each '
+            'distance, patch name and type is now at the side its part of the '
+            'model went to. Check them in Edit outer domain.')
 
 
 def _carry_size_field(document, path, matrix) -> tuple[dict, str]:
@@ -890,6 +950,11 @@ def left(document, matrix) -> list[str]:
         out.append('The base grid settings that belong to x, y and z (cells, '
                    'grading, side names and types) did not turn with the '
                    'model. Check them.')
+    far = _dig(document, FARFIELD) or {}
+    if far.get('enabled') and _axes(matrix) is None and _sides_differ(far):
+        out.append('The sides of the outer domain lie along x, y and z and '
+                   'could not turn with the model. Check the distance, patch '
+                   'name and type of each side in Edit outer domain.')
     return out
 
 

@@ -995,6 +995,14 @@ def graph_edges(nodes) -> list[tuple[str, str]]:
     return edges
 
 
+def with_the_field_of_foammesh(warnings) -> tuple:
+    """DP-9609. *warnings* of a mesh that follows the automatic size field
+    FoamMesh computed: not that Gmsh cannot run its row and that the mesh is
+    made without it."""
+    return tuple(text for text in warnings
+                 if f'({AUTOMATIC_TYPE}) is skipped' not in text)
+
+
 def _drop_skipped(nodes, skipped: dict, warnings: list) -> list:
     """Take the skipped fields out of what the others read (M-20).
 

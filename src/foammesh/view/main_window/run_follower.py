@@ -177,6 +177,7 @@ class RunFollower(QObject):
         self._window_getter = window_getter
         #: command id -> (title, stage) of the run this follower is showing.
         self._shown: dict[str, list] = {}
+        self._ofGmsh = False
         self._relay.connect(self._call)
 
     # -- what the session and the bus call --------------------------------- #
@@ -196,6 +197,7 @@ class RunFollower(QObject):
 
     def job_started(self, **payload) -> None:
         stage = stage_of(payload.get('argv'))
+        self._ofGmsh = stage == 'Gmsh'
         if stage:
             self._relay.emit(partial(self._stage, stage, ''))
 
@@ -203,7 +205,11 @@ class RunFollower(QObject):
         progress = payload.get('progress')
         percent = None
         if isinstance(progress, dict):
-            percent = progress.get('percent')
+            # DP-9635. A line of Gmsh counts one of its many small steps; the
+            # report every few seconds says how much of the run is done. Shown
+            # in turn, the number went 50, 35, 15, 50, 35.
+            if not self._ofGmsh:
+                percent = progress.get('percent')
         elif payload.get('fraction') is not None:
             try:
                 percent = float(payload['fraction']) * 100.0

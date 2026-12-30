@@ -16,11 +16,12 @@ from types import MappingProxyType, SimpleNamespace
 from foammesh.core.geometry import nested_zones
 from foammesh.core.meshing import walls_default
 from foammesh.core.project import Event, Source
+from foammesh.db import volume_bands
 
 from . import (
-    check_of_mesh, imported_surfaces, mesher_results, region_answers,
-    layer_wall_levels, region_places, row_identity, size_field_preview,
-    stage_history)
+    check_of_mesh, imported_surfaces, mesher_results, named_parameters,
+    layer_wall_levels, region_answers, region_places, row_identity,
+    size_field_preview, stage_history)
 from .application_session import ApplicationSession
 from .command_keys import CommandKeys
 from .commands import Actor, ActorKind, Command, CommandSource, rows_of
@@ -118,6 +119,36 @@ def patch_action(field_ids) -> str:
 #: edit is carried into its ``surfaceRelations`` record before it commits.
 _PERIODIC_FORM_COLLECTIONS = frozenset({'geometry.interface_pairs',
                                         'gmsh.periodic_pairs.controls'})
+
+
+def _preview_asked(command: Command) -> bool:
+    """DP-9559. Preview of the shape dialog: draw it and store nothing."""
+    asked = command.parameters.get('preview')
+    if asked is not None and not isinstance(asked, bool):
+        raise ValidationFailedError('preview must be true or false', details={
+            'parameter': 'preview', 'preview': asked})
+    return bool(asked)
+
+
+def _draw_shape(session, row) -> bool:
+    draw = getattr(session, 'draw_shape', None)
+    return bool(draw(row)) if callable(draw) else False
+
+
+def _shape_previewed(session, command: Command, data, key) -> OperationResult:
+    row = data.getElement('geometry', key)
+    if str(row.value('gType')) != 'volume':
+        raise ValidationFailedError(
+            'preview draws a shape: a box, a cylinder, a sphere, a plane, a '
+            'disk or a plate')
+    return _previewed(session, command, _draw_shape(session, row))
+
+
+def _previewed(session, command: Command, drawn: bool) -> OperationResult:
+    """``drawn`` is false without a window, and when the drawing went."""
+    return OperationResult(
+        'accepted', command.operation, session.revisions,
+        payload={'preview': True, 'drawn': drawn, 'stored': False})
 
 
 def _relate_periodic_edit(session, collection_id: str, data,
@@ -891,9 +922,11 @@ def _skipped_steps_set(session, command, data) -> tuple:
     from foammesh.core.engine.contracts import TaskState
     from foammesh.core.engine.registry import ENGINE_REGISTRY
     from foammesh.core.workflow.task_state_store import _PUBLISHED_STATES
+    engine_id = _session_engine(session)
+    if engine_id not in ENGINE_REGISTRY.ids():
+        return ()                       # no mesher chosen yet (DP-9553)
     try:
-        descriptor = ENGINE_REGISTRY.get(
-            _session_engine(session)).workflow_descriptor()
+        descriptor = ENGINE_REGISTRY.get(engine_id).workflow_descriptor()
         store = stage_history.task_store(session, descriptor.engine_id)
         if store.document_texts()[0] is None:
             return ()
@@ -1592,9 +1625,19 @@ class FoamMeshFacade:
     #: DP-9027. Buttons that send commands of their own and wait for them:
     #: in the queue they waited for what stood behind them. "Show model"
     #: prepares an imported part first (DP-8343), and never answered.
-    SENDS_ITS_OWN = frozenset({'gmsh.entities.show_model'})
+    #: DP-9501. The WSL health bar is for a runtime that stops answering in
+    #: the middle of a run: its Retry waited for that run to end.
+    SENDS_ITS_OWN = frozenset({'gmsh.entities.show_model', 'window.runtime'})
 
-    def bypasses_queue(self, operation: str) -> bool:
+    #: DP-9501. Read-outs of the window whose *action* of these names changes
+    #: the case: those are in the queue, and refused while it is held.
+    CHANGES_BY_ACTION = MappingProxyType({
+        'window.recovery': ('restore', 'discard')})
+
+    def bypasses_queue(self, operation: str, parameters=None) -> bool:
+        actions = self.CHANGES_BY_ACTION.get(operation)
+        if actions is not None:
+            return (parameters or {}).get('action') not in actions
         return (operation in self.SENDS_ITS_OWN
                 or self.operation_kind(operation) is OperationKind.QUERY)
 
@@ -2319,7 +2362,7 @@ class FoamMeshFacade:
         saved last. Each waits here until the one before it has joined.
         Nothing that skips the queue waits, a cancel least of all."""
         if self._is_beside_the_case(command) or self.bypasses_queue(
-                command.operation):
+                command.operation, command.parameters):
             yield
             return
         loop, case_id = asyncio.get_running_loop(), command.case_id
@@ -2385,8 +2428,9 @@ class FoamMeshFacade:
         return result
 
     async def _execute_scoped(self, command: Command) -> OperationResult:
-        refuse_other_than_objects(self.operations.get(command.operation),
-                                  command.parameters)
+        descriptor = self.operations.get(command.operation)
+        named_parameters.refuse_unknown(descriptor, command)    # DP-9554
+        refuse_other_than_objects(descriptor, command.parameters)
         if command.scope == 'application' or command.operation.startswith('application.'):
             value = self._application_answer(command)
             return await value if inspect.isawaitable(value) else value
@@ -2458,6 +2502,7 @@ class FoamMeshFacade:
             raise OperationNotFoundError('operation is not registered', details={
                 'operation': command.operation,
             }) from error
+        descriptor = self.operations.get(command.operation)
         # DP-7284. The one place a write to a read-only case is refused.
         refuse_write(session, command, self.operation_kind)
         refuse_while_putting_back(session, command)             # DP-9000
@@ -2475,7 +2520,7 @@ class FoamMeshFacade:
         # queueing it only ever bought the user a frozen dialog. The
         # configuration cache is deliberately not refreshed here -- a query
         # writes no configuration, so there is nothing to rebuild.
-        if self.bypasses_queue(command.operation):
+        if self.bypasses_queue(command.operation, command.parameters):
             outer = session.set_event_context(command)
             try:
                 session.assert_revision(command.expected_revision)
@@ -2491,13 +2536,23 @@ class FoamMeshFacade:
                 if value is None:
                     with session.monitor.measure(
                             'owner_loop_slice', context=command.operation):
-                        value = handler(session, command)
+                        value = named_parameters.handled(
+                            handler, descriptor, session, command)
                 if inspect.isawaitable(value):
                     value = await value
                 await session.flush_events()
                 return value
             finally:
                 session.clear_event_context(outer)
+
+        if (command.operation in self.CHANGES_BY_ACTION
+                and session.scheduler.busy):
+            from .errors import InteractionBusyError
+            raise InteractionBusyError(
+                'something is running in this case; wait for it to end or '
+                'cancel it first', details={
+                    'operation': command.operation,
+                    'running': session.running_operation})
 
         async def invoke(beside=False):
             session.assert_revision(command.expected_revision)
@@ -2528,7 +2583,8 @@ class FoamMeshFacade:
                     session, command, self.operation_kind)
                 with session.monitor.measure(
                         'owner_loop_slice', context=command.operation):
-                    value = handler(session, command)
+                    value = named_parameters.handled(
+                        handler, descriptor, session, command)
                 if inspect.isawaitable(value):
                     value = await value
                 # DP-7874. The mesh shown is the one this mesher made.
@@ -2614,7 +2670,7 @@ class FoamMeshFacade:
         outer = session.set_event_context(command)
         change_sets = len(getattr(session, 'change_sets', ()))
         files = getattr(session, 'case_files', None)
-        reads = self.bypasses_queue(command.operation)
+        reads = self.bypasses_queue(command.operation, command.parameters)
         if reads:
             files = None                                    # writes nothing
         alone = files is not None and files.commandBegan()
@@ -2862,6 +2918,10 @@ class FoamMeshFacade:
                                             **_entity_numbers(session, command)})
         _ask_again(session, data)
         skipped = _skipped_steps_set(session, command, data)
+        # DP-9499. What a page fills in by itself is nobody's edit either: as
+        # a step it came back after every Undo, and Redo was gone.
+        filled_in = (command.source is CommandSource.GUI
+                     and bool(command.parameters.get('filled_in')))
         with (foamcad_fill.field_set_aside(session) if set_aside
               else contextlib.nullcontext()):
             transaction = session.state.commit(
@@ -2873,9 +2933,10 @@ class FoamMeshFacade:
                 target=','.join(sorted(changed)),
                 reason=f'actor={command.actor.id}',
                 # DP-8657. What a run writes down of itself is nobody's edit.
-                step=not (command.source is CommandSource.SYSTEM
+                step=not (filled_in
+                          or command.source is CommandSource.SYSTEM
                           and self.WRITTEN_BY_A_RUN.issuperset(changed)))
-        latest = session.latest_change_set()
+        latest = None if filled_in else session.latest_change_set()
         engine_id = _session_engine(session)
         invalidated = _invalidation_for(changed, engine_id)
         staled_tasks = [*_mark_skipped_steps_set(session, command, skipped),
@@ -3008,6 +3069,9 @@ class FoamMeshFacade:
             JUDGED_SHAPES as primitive_shapes)
 
         fields = dict(command.parameters.get('fields') or {})
+        if not fields and _preview_asked(command):
+            _draw_shape(session, None)          # the drawing is taken away
+            return _previewed(session, command, False)
         if fields.get('shape') not in primitive_shapes:
             raise ValidationFailedError('unsupported geometry primitive', details={
                 'shape': fields.get('shape'), 'supported': sorted(primitive_shapes)})
@@ -3021,6 +3085,8 @@ class FoamMeshFacade:
                                 primitive: bool = False) -> Callable:
         def handler(session: CaseSession, command: Command) -> OperationResult:
             session.require_writable()
+            preview = (collection_id == 'geometry.items'
+                       and _preview_asked(command))
             adapter = self.entities[collection_id]
             fields = command.parameters.get('fields') or {}
             self._precheck_band_fields(collection_id, fields)
@@ -3080,6 +3146,9 @@ class FoamMeshFacade:
                     data, key, normalized['name'], normalized['shape'])
             if collection_id == 'geometry.items':
                 _refuse_zone_in_zone(session, data, key, normalized)
+                if preview:
+                    return _shape_previewed(session, command, data, key)
+                _draw_shape(session, None)
             _ask_again(session, data)
             skipped = _skipped_steps_set(session, command, data)
             transaction = session.state.commit(
@@ -3130,7 +3199,12 @@ class FoamMeshFacade:
     def _make_collection_patch(self, collection_id: str) -> Callable:
         def handler(session: CaseSession, command: Command) -> OperationResult:
             session.require_writable()
+            preview = (collection_id == 'geometry.items'
+                       and _preview_asked(command))
             if collection_id == 'geometry.items' and rows_of(command):
+                if preview:
+                    raise ValidationFailedError(
+                        'preview draws one shape: name it with entity_id')
                 return self._bind_rows(session, command, rows_of(command))
             adapter = self.entities[collection_id]
             key = str(command.parameters.get('entity_id', ''))
@@ -3172,6 +3246,9 @@ class FoamMeshFacade:
                     data, f'{adapter.storage_path}/{key}', normalized)
             kinds = self._thickness_kinds(
                 collection_id, data, f'{adapter.storage_path}/{key}')
+            group = (data.getValue(f'{adapter.storage_path}/{key}/groupName')
+                     if collection_id in self._GROUP_NAMED
+                     and 'groupName' in normalized else None)
             for relative_path, value in normalized.items():
                 data.setValue(f'{adapter.storage_path}/{key}/{relative_path}', value, relative_path)
             kept_note = self._keep_thickness_kinds(  # DP-8186
@@ -3189,12 +3266,19 @@ class FoamMeshFacade:
                 normalized)
             _relate_periodic_edit(session, collection_id, data,
                                   f'{adapter.storage_path}/{key}')
+            if preview:
+                return _shape_previewed(session, command, data, key)
+            if collection_id == 'geometry.items':
+                _draw_shape(session, None)
             if not data.isChanged():
                 # DP-7864. The row as it is stored: no step of the history.
                 return OperationResult(
                     'accepted', command.operation, session.revisions,
                     payload={'transaction_id': None, 'no_op': True,
                              'entity_id': key})
+            if group is not None:
+                volume_bands.follow_group(data, adapter.storage_path, group,
+                                          normalized['groupName'])
             refuse_locked_edit(session, data)
             # DP-7619. A boundary has one name: the mesh's moves with the row's.
             renamed = (self.domain.rename_with_row(session, data, key)
@@ -3212,6 +3296,10 @@ class FoamMeshFacade:
                     renamed(command.operation, failed=True)
                 raise
             staled = _mark_skipped_steps_set(session, command, skipped)
+            if group is not None:
+                from foammesh.core.sizing.service import follow_group
+                follow_group(session.case_path, collection_id, group,
+                             normalized['groupName'])
             if renamed is not None:
                 note = renamed(command.operation, failed=False) or note
             result = self._collection_result(session, command, collection_id, key, transaction)
@@ -4072,7 +4160,11 @@ class FoamMeshFacade:
                         'collection': collection_id, 'entity_id': key,
                         'volume': error.volume}) from error
             else:
+                group = (data.getValue(
+                    f'{adapter.storage_path}/{key}/groupName')
+                    if collection_id in self._GROUP_NAMED else None)
                 data.removeElement(adapter.storage_path, key)
+                volume_bands.follow_group(data, adapter.storage_path, group)
             refuse_locked_edit(session, data)
 
             def removed(parts=()):
@@ -4159,7 +4251,8 @@ class FoamMeshFacade:
                     or handler is None):
                 raise OperationNotFoundError('application operation is not registered', details={
                     'operation': command.operation})
-            return handler(self.application, command)
+            return named_parameters.handled(
+                handler, descriptor, self.application, command)
         values = command.parameters.get('values')
         if not isinstance(values, dict) or not values:
             raise ValidationFailedError('values must be a non-empty settings object')
@@ -4248,9 +4341,17 @@ class FoamMeshFacade:
                             direction: str) -> OperationResult:
         """Undo or redo ``steps`` entries (default one): the History panel
         jumps to an entry by asking for as many steps as lie between."""
-        if command.actor.kind is not ActorKind.HUMAN or command.source is not CommandSource.GUI:
+        # DP-9557. Edit > Undo, for the person at the window and for a
+        # connected program: a remote control has what the menu has.
+        # Anything running inside this process takes back its own changes
+        # with history.revert_change_set.
+        person = (command.actor.kind is ActorKind.HUMAN
+                  and command.source is CommandSource.GUI)
+        if not person and command.source not in (CommandSource.REST,
+                                                 CommandSource.CLI):
             raise UndoNotAllowedError(
-                f'only the local human GUI owner may use generic {direction}')
+                f'{direction} is for the person at the window or a '
+                'connected program')
         session.require_writable()
         try:
             steps = max(1, int(command.parameters.get('steps') or 1))
@@ -4262,13 +4363,17 @@ class FoamMeshFacade:
         if (history.can_undo() if direction == 'undo'
                 else history.can_redo()):
             await self.domain.checks_make_way(session)          # DP-8984
-        taken = await stage_history.step(session, direction, steps, moved)
+        reached: dict = {}
+        taken = await stage_history.step(
+            session, direction, steps, moved, reached)
         key, tx_key = (('undone', 'transaction_id') if direction == 'undo'
                        else ('redone', 'transaction_id'))
         last = session.state.log.to_list()[-1] if taken else None
         return OperationResult('accepted', command.operation, session.revisions,
                                payload={key: taken > 0, 'steps': taken,
                                         tx_key: last.get('tx_id') if last else None,
+                                        **({'task_id': reached['task']}
+                                           if reached else {}),
                                         # DP-7830. Restore previous mesh has it.
                                         **({'loaded_mesh_kept': True}
                                            if 'loaded_mesh' in moved else {})})

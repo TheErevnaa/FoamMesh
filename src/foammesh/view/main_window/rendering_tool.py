@@ -3,7 +3,7 @@
 
 import logging
 
-from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from foammesh.view.theming.metrics import FORM_MARGIN, UnitLabel
 from foammesh.view.workflow_controls.length_box import ModelLengthBox
 from foammesh.core import display_unit
@@ -19,10 +19,9 @@ from PySide6.QtWidgets import (
 
 from widgets.rendering.rendering_widget import RenderingWidget
 from widgets.rendering.rotation_center_widget import RotationCenterWidget
-from widgets.rendering.ruler_widget import RulerWidget
 
 from foammesh.app import app
-from foammesh.view.combo_items import set_item_enabled
+from foammesh.view.combo_items import GreyRows, set_item_enabled
 from foammesh.view.main_window.main_window_ui import Ui_MainWindow
 from foammesh.view.main_window.shortcut_registry import adopt as adoptShortcut
 from foammesh.view.theming.icons import load_themed_icon, theme_colour
@@ -394,6 +393,7 @@ class RenderingTool(QObject):
     #: `view_modes` mode: it is a colouring of the boundary, entered and left
     #: through the window's fidelity toggle.
     DEVIATION_MODE = 'deviation'
+    DEVIATION_QUESTION = 'How far is the mesh from the geometry?'
     layerCoverageRequested = Signal()
     #: Plan 39 VI16 (I6). *Colour mesh by* changed; the key is one of
     #: `rendering.layers_grown.CHOICES`.
@@ -407,7 +407,6 @@ class RenderingTool(QObject):
         self._ui = ui
         self._view: RenderingWidget = ui.renderingView
 
-        self._ruler = None
         self._rotationCenter = None
         self._cheatSheet = None
         self._iconButtons = {}
@@ -439,6 +438,12 @@ class RenderingTool(QObject):
         self._ui.axis.toggled.connect(self._view.setAxisVisible)
         self._ui.cubeAxis.toggled.connect(self._view.setCubeAxisVisible)
         self._ui.ruler.toggled.connect(self._setRulerVisible)
+        measuring = getattr(self._view, 'measuringChanged', None)
+        if hasattr(measuring, 'connect'):
+            measuring.connect(self._ui.ruler.setChecked)
+        # DP-9571. The ruler is Measure, whose button is in the top bar; what
+        # is left of its own is the switch the View menu presses.
+        self._ui.ruler.hide()
         self._ui.perspective.toggled.connect(self._view.setParallelProjection)
         self._ui.rotate.clicked.connect(self._view.rollCamera)
         self._ui.bg1.clicked.connect(self._pickBackground1)
@@ -478,6 +483,8 @@ class RenderingTool(QObject):
     #: again when the run grew layers (DP-185: one control, one description).
     LAYERS_GROWN_TIP = ('Paint each patch with the layers the run grew on it; '
                         'patches that asked for none are grey')
+    FIRST_HEIGHT_TIP = ('Paint each patch with the height of the cells on it '
+                        'in the mesh; patches without layers are grey')
     #: Wide enough for "Boundary mesh" at the toolbar font, so the mode the
     #: viewport is in is readable at the narrow window size item 7 asks about
     #: rather than elided to "Bound...".
@@ -503,6 +510,7 @@ class RenderingTool(QObject):
                 self._view.setViewPreset(value))
             adoptShortcut('viewport.view.' + preset, action)
             self._view.addAction(action)
+            action.setObjectName('actionView_' + preset)
             self._viewActions.append(action)
 
     def _installToolbarControls(self):
@@ -538,13 +546,17 @@ class RenderingTool(QObject):
         menu.addSeparator()
         self._namedViewMenu = menu.addMenu(self.tr('Saved views'))
         self._namedViewMenu.setEnabled(False)
-        menu.addAction(self.tr('Save current view…'),
-                       self.saveViewRequested.emit)
+        self._saveViewAction = menu.addAction(self.tr('Save current view…'),
+                                              self.saveViewRequested.emit)
+        self._saveViewAction.setObjectName('actionSaveCurrentView')
         menu.addSeparator()
         self._sequenceMenu = menu.addMenu(self.tr('Record'))
-        self._sequenceMenu.addAction(self.tr('Orbit'), self.orbitRequested.emit)
-        self._sequenceMenu.addAction(self.tr('Section sweep'),
-                                     self.sweepRequested.emit)
+        self._sequenceMenu.addAction(
+            self.tr('Orbit'), self.orbitRequested.emit
+        ).setObjectName('actionRecordOrbit')
+        self._sequenceMenu.addAction(
+            self.tr('Section sweep'), self.sweepRequested.emit
+        ).setObjectName('actionRecordSectionSweep')
         # WP-13 / F-33. ``_saveScreenshotAs`` was written, tested by nothing and
         # connected to nothing: the capture button beside this menu files a shot
         # in the gallery, which is a different job from "write a PNG where I say".
@@ -553,6 +565,7 @@ class RenderingTool(QObject):
         menu.addSeparator()
         self._saveImageAction = menu.addAction(self.tr('Save image as…'),
                                                self._saveScreenshotAs)
+        self._saveImageAction.setObjectName('actionSaveImageAs')
         # CP-09 item 8, layer-coverage views. `mesh.layer_coverage` has been a
         # facade operation since Plan 26 WP6.1, writing achieved per-patch
         # layers to `foammesh/quality/layer-coverage.json` on every layer run,
@@ -563,6 +576,7 @@ class RenderingTool(QObject):
         menu.addSeparator()
         self._layerCoverageAction = menu.addAction(
             self.tr('Layer coverage'), self.layerCoverageRequested.emit)
+        self._layerCoverageAction.setObjectName('actionLayerCoverage')
         self._layerCoverageAction.setToolTip(
             self.tr('Show the boundary mesh with the patches whose prism '
                     'layers fell short of the request highlighted'))
@@ -746,6 +760,10 @@ class RenderingTool(QObject):
         self._view.addAction(cheatSheet)
         self._extraActions = [capture, zoomSelection, fitSelectionOrAll,
                               cheatSheet]
+        for action, name in zip(self._extraActions, (
+                'actionSnapshot', 'actionZoomToSelection',
+                'actionFitSelectionOrAll', 'actionShortcutSheet')):
+            action.setObjectName(name)
 
         self.updateHistoryButtons()
         self.updateScaleReadout()
@@ -766,11 +784,13 @@ class RenderingTool(QObject):
         button.setMinimumWidth(BUTTON_SIZE.width() + 14)
         button.setMaximumWidth(BUTTON_SIZE.width() + 14)
         menu = QMenu(button)
-        menu.addAction(self.tr('Fit everything'), self._fitCamera)
+        menu.addAction(self.tr('Fit everything'), self._fitCamera
+                       ).setObjectName('actionFitEverything')
         menu.addAction(
             self.tr('Fit the selection  ({0})').format(
                 self.ZOOM_SELECTION_SHORTCUT),
-            self.zoomSelectionRequested.emit)
+            self.zoomSelectionRequested.emit
+        ).setObjectName('actionFitSelection')
         button.setMenu(menu)
         button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         host = old.parentWidget()
@@ -929,13 +949,20 @@ class RenderingTool(QObject):
         # while the model was graded by deviation.
         combo.addItem(self.tr('Deviation'), self.DEVIATION_MODE)
         combo.setItemData(
-            combo.count() - 1,
-            self.tr('How far is the mesh from the geometry?'),
+            combo.count() - 1, self.tr(self.DEVIATION_QUESTION),
             Qt.ItemDataRole.ToolTipRole)
         combo.setToolTip(
             self.tr('What the viewport shows. Modes are exclusive: the one '
                     'named here is the one you are looking at.'))
+        GreyRows(combo, self._sayWhyGrey)
         return combo
+
+    def _sayWhyGrey(self, reason: str):
+        """DP-9611. A grey view was pressed."""
+        window = self._modeCombo.window()
+        bar = getattr(window, 'statusBar', None)
+        if reason and callable(bar):
+            bar().showMessage(reason, 10000)
 
     def _modeChosen(self, index: int):
         mode_id = self._modeCombo.itemData(index)
@@ -948,6 +975,31 @@ class RenderingTool(QObject):
             if service is not None and hasattr(service, 'select'):
                 service.select(())
             self.viewModeRequested.emit(str(mode_id))
+            if self.currentViewMode() != mode_id:
+                # DP-9566. The window refused and the box went back. Qt says
+                # ``activated`` for the entry it went back to: nobody chose it.
+                self._modePutBack = True
+                QTimer.singleShot(0, self._modeAnswered)
+
+    _modePutBack = False
+
+    def _modeAnswered(self):
+        self._modePutBack = False
+
+    def setViewModesWithoutMesh(self, reason: str):
+        """DP-9566. Grey the views of a mesh, with *reason* as their tip,
+        while there is none; an empty reason gives them back."""
+        combo = getattr(self, '_modeCombo', None)
+        if combo is None:
+            return
+        questions = {mode.id: mode.question for mode in view_modes.MODES
+                     if mode.id != view_modes.GEOMETRY}
+        questions[self.DEVIATION_MODE] = self.DEVIATION_QUESTION   # DP-9612
+        for mode_id, question in questions.items():
+            index = combo.findData(mode_id)
+            set_item_enabled(combo, index, not reason)
+            combo.setItemData(index, reason or self.tr(question),
+                              Qt.ItemDataRole.ToolTipRole)
 
     def currentViewMode(self) -> str:
         combo = getattr(self, '_modeCombo', None)
@@ -959,7 +1011,8 @@ class RenderingTool(QObject):
     def enterNamedView(self, index: int):
         """DP-8745. The entry the box names already was picked: a view that
         is only named is entered now. (Another entry is told as a change.)"""
-        if self._modeOnlyNamed and index == self._modeCombo.currentIndex():
+        if (self._modeOnlyNamed and not self._modePutBack
+                and index == self._modeCombo.currentIndex()):
             self._modeOnlyNamed = False
             self._modeChosen(index)
 
@@ -1112,7 +1165,7 @@ class RenderingTool(QObject):
              part('rotate'), part('perspective'), part('rotationCenter')),
             (self._isolateButton, self._showAllButton),
             (self._modeCombo, self._meshLinesButton, part('axis'),
-             part('cubeAxis'), part('ruler'), part('frame_2')),
+             part('cubeAxis'), part('frame_2')),
             (self._sectionButton, self._poorCellsButton,
              self._failedCellsButton, self._fidelityButton,
              self._featuresButton, self._resetButton),
@@ -1211,7 +1264,6 @@ class RenderingTool(QObject):
         order = (
             (ui.rotationCenter, (ui.rotationCenter,)),
             (ui.rotate, (ui.rotate,)),
-            (ui.ruler, (ui.ruler,)),
             (ui.cubeAxis, (ui.cubeAxis,)),
             (ui.axis, (ui.axis,)),
             (ui.perspective, (ui.perspective,)),
@@ -1412,6 +1464,7 @@ class RenderingTool(QObject):
                     # and its arrow offer (Fit everything, Fit the selection).
                     for entry in self._fitMenu.actions():
                         item = menu.addAction(entry.text())
+                        item.setObjectName('overflow_' + entry.objectName())
                         item.setToolTip(proxy.toolTip())
                         item.setEnabled(proxy.isEnabled())
                         item.triggered.connect(
@@ -1426,6 +1479,8 @@ class RenderingTool(QObject):
                     sub.setEnabled(proxy.isEnabled())
                     for index in range(proxy.count()):
                         entry = sub.addAction(proxy.itemText(index))
+                        entry.setObjectName(
+                            f'overflow_{proxy.objectName()}_{index}')
                         entry.setCheckable(True)
                         entry.setChecked(index == proxy.currentIndex())
                         entry.triggered.connect(
@@ -1441,6 +1496,7 @@ class RenderingTool(QObject):
                     entry.setEnabled(proxy.isEnabled())
                     continue
                 action = menu.addAction(name)
+                action.setObjectName('overflow_' + proxy.objectName())
                 action.setToolTip(proxy.toolTip())
                 action.setEnabled(proxy.isEnabled())
                 if proxy.isCheckable():
@@ -1450,6 +1506,7 @@ class RenderingTool(QObject):
                     lambda _checked=False, button=proxy: button.click())
         if menu.isEmpty():
             action = menu.addAction(self.tr('Everything fits at this width'))
+            action.setObjectName('overflowNothing')
             action.setEnabled(False)
 
     # -- Plan 45 N (P9): the display switches are rail tools of their own --- #
@@ -1485,8 +1542,6 @@ class RenderingTool(QObject):
             ('cubeAxes', self.tr('Cube axes'), ui.cubeAxis, None,
              self.tr('Cube axes: the labelled box of axes round the model'),
              7),
-            ('ruler', self.tr('Ruler'), ui.ruler, None,
-             self.tr('Ruler: measure a distance in the view'), 6),
             ('features', self.tr('Feature edges'), self._featuresButton, None,
              self.tr('Feature edges: the declared features coloured by '
                      'whether the mesh kept them, or else the creases and '
@@ -1660,13 +1715,15 @@ class RenderingTool(QObject):
         for name in names:
             self._namedViewMenu.addAction(
                 name, lambda _c=False, value=name:
-                self.namedViewRequested.emit(value))
+                self.namedViewRequested.emit(value)
+            ).setObjectName(f'savedView_{name}')
         self._namedViewMenu.addSeparator()
         forget = self._namedViewMenu.addMenu(self.tr('Forget'))
         for name in names:
             forget.addAction(
                 name, lambda _c=False, value=name:
-                self.deleteViewRequested.emit(value))
+                self.deleteViewRequested.emit(value)
+            ).setObjectName(f'forgetView_{name}')
 
     # -- DP-2765: the Saved views menu, without the menu ------------------- #
 
@@ -1803,14 +1860,20 @@ class RenderingTool(QObject):
             action = self._colourMeshMenu.addAction(self.tr(label))
             action.setCheckable(True)
             action.setData(key)
+            action.setObjectName(f'colourMesh_{key}')
             self._colourMeshGroup.addAction(action)
             self._colourMeshActions[key] = action
         self._colourMeshActions[layers_grown.SOLID].setChecked(True)
-        self._colourMeshActions[layers_grown.LAYERS_GROWN].setToolTip(
-            self.tr(self.LAYERS_GROWN_TIP))
-        self._colourMeshActions[layers_grown.LAYERS_GROWN].setEnabled(False)
+        for key, tip in self._layerTips():
+            self._colourMeshActions[key].setToolTip(self.tr(tip))
+            self._colourMeshActions[key].setEnabled(False)
         self._colourMeshGroup.triggered.connect(
             lambda action: self.colourMeshRequested.emit(str(action.data())))
+
+    @classmethod
+    def _layerTips(cls) -> tuple:
+        return ((layers_grown.LAYERS_GROWN, cls.LAYERS_GROWN_TIP),
+                (layers_grown.FIRST_HEIGHT, cls.FIRST_HEIGHT_TIP))
 
     def setColourMeshChoice(self, key: str):
         """Tick *key* without announcing it (the window put the colour on)."""
@@ -1838,14 +1901,15 @@ class RenderingTool(QObject):
         action.setStatusTip('' if enabled else str(reason or ''))
         # Plan 39 VI16. Layers grown reads the same stored report. A ticked
         # entry stays usable: the way off is Solid, never a dead entry.
-        grown = getattr(self, '_colourMeshActions', {}).get(
-            layers_grown.LAYERS_GROWN)
-        if grown is not None:
+        for key, tip in RenderingTool._layerTips():
+            grown = getattr(self, '_colourMeshActions', {}).get(key)
+            if grown is None:
+                continue
             grown.setEnabled(bool(enabled) or grown.isChecked())
             if not enabled and not grown.isChecked():
                 grown.setToolTip(str(reason or ''))
             elif enabled:
-                grown.setToolTip(self.tr(self.LAYERS_GROWN_TIP))
+                grown.setToolTip(self.tr(tip))
 
     #: Defaults for a tool built without `__init__` (the gating tests do).
     _sceneEmpty = False
@@ -1960,15 +2024,18 @@ class RenderingTool(QObject):
             menu.addAction(
                 name,
                 lambda checked=False, value=name:
-                self._chooseFailedCellSet(value))
+                self._chooseFailedCellSet(value)
+            ).setObjectName(f'failedCells_{name}')
         if names:
             menu.addSeparator()
         # Plan 39 VI8 (F5b). Taking the camera to the set on screen.
         fly = menu.addAction(self.tr('Fly to the set on screen'),
                              self._flyToFailedCells)
+        fly.setObjectName('failedCellsFly')
         fly.setEnabled(self._failedCellsButton.isChecked())
         menu.addAction(self.tr('Off'),
-                       lambda checked=False: self._chooseFailedCellSet(''))
+                       lambda checked=False: self._chooseFailedCellSet('')
+                       ).setObjectName('failedCellsOff')
 
     def _flyToFailedCells(self):
         info = self._qualityInfo()
@@ -2099,6 +2166,7 @@ class RenderingTool(QObject):
                 lambda checked=False, value=index:
                 self._chooseWorst(metric=value))
             action.setCheckable(True)
+            action.setObjectName(f'worstCells_metric_{index}')
             action.setChecked(index is choice['metric'])
             metrics.addAction(action)
         menu.addSeparator()
@@ -2120,12 +2188,15 @@ class RenderingTool(QObject):
                 lambda checked=False, m=mode, c=count:
                 self._chooseWorst(mode=m, count=c))
             action.setCheckable(True)
+            action.setObjectName(f'worstCells_{mode}'
+                                 + (f'_{count}' if count else ''))
             action.setChecked(mode == choice['mode']
                               and (mode != 'count' or count == choice['count']))
             action.setEnabled(mode != 'limit' or limit is not None)
             modes.addAction(action)
         menu.addSeparator()
         off = menu.addAction(self.tr('Off'), self._clearWorstCells)
+        off.setObjectName('worstCellsOff')
         off.setEnabled(info.isShowingWorst())
 
     def _chooseWorst(self, metric=None, mode=None, count=None):
@@ -2247,9 +2318,9 @@ class RenderingTool(QObject):
     def clear(self):
         self._ui.axis.setChecked(False)
         self._ui.cubeAxis.setChecked(False)
-        # The ruler and the rotation centre are actors in the renderer, not
-        # properties of the case, so closing a case used to leave both drawn
-        # over the empty viewport with their buttons still lit.
+        # What is measured and the rotation centre are actors in the renderer,
+        # not properties of the case, so closing a case used to leave both
+        # drawn over the empty viewport with their buttons still lit.
         self._ui.ruler.setChecked(False)
         self._ui.rotationCenter.setChecked(False)
         # R49. Blank the whole readout, not just the note: the extent half
@@ -2257,9 +2328,6 @@ class RenderingTool(QObject):
         # case's actors at this point in the teardown.
         self._scaleNote = ''
         self._scaleLabel.setText('')
-        if self._ruler is not None:
-            self._ruler.off()
-            self._ruler = None
         if self._rotationCenter is not None:
             self._rotationCenter.off()
             self._rotationCenter = None
@@ -2278,13 +2346,8 @@ class RenderingTool(QObject):
         self._updateBGButtonStyle(self._ui.bg1, QColor.fromRgbF(*self._view.background1()))
         self._updateBGButtonStyle(self._ui.bg2, QColor.fromRgbF(*self._view.background2()))
         self._rethemeToolbarIcons()
-        if self._ruler is not None:
-            self._ruler.applyTheme(tokens)
         if self._rotationCenter is not None:
             self._rotationCenter.applyTheme(tokens)
-
-    def _stopRuler(self):
-        self._ui.ruler.setChecked(False)
 
     def _stopRotationCenter(self):
         """DP-8732. Off as a press of the button puts it off."""
@@ -2296,15 +2359,10 @@ class RenderingTool(QObject):
             self._toggleRotationCenter(False)
 
     def _setRulerVisible(self, checked):
-        if checked:
-            click_turn.take(self._view, self._stopRuler)
-            self._ruler = RulerWidget(self._view.interactor(), self._view.renderer())
-            if app.themeManager is not None and app.themeManager.tokens is not None:
-                self._ruler.applyTheme(app.themeManager.tokens)
-            self._ruler.on()
-        else:
-            self._ruler.off()
-            self._ruler = None
+        """DP-9571. The ruler took a point beside the model and gave a length
+        along the line of sight; Measure takes points on the model only."""
+        if self._view.isMeasuring() != bool(checked):
+            self._view.setMeasureActive(bool(checked))
 
     def _toggleRotationCenter(self, checked):
         if checked:
@@ -2395,12 +2453,15 @@ class RenderingTool(QObject):
         button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         hide_menu_indicator(button)
         menu = QMenu(button)
-        menu.addAction(self.tr('Top colour…'), ui.bg2.click)
-        menu.addAction(self.tr('Bottom colour…'), ui.bg1.click)
+        menu.addAction(self.tr('Top colour…'), ui.bg2.click
+                       ).setObjectName('backgroundTop')
+        menu.addAction(self.tr('Bottom colour…'), ui.bg1.click
+                       ).setObjectName('backgroundBottom')
         menu.addSeparator()
         self._backgroundResetAction = menu.addAction(
             self.tr('Reset to theme colours'),
             self._backgroundResetButton.click)
+        self._backgroundResetAction.setObjectName('backgroundReset')
         button.setMenu(menu)
         layout = frame.layout()
         if layout is not None:

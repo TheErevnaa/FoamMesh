@@ -5,6 +5,8 @@ from foammesh.core import display_unit
 
 from foammesh.support.weak_slot import weak_slot
 from foammesh.view.widgets.folded_note import FoldedNote
+from foammesh.view.widgets.only_walls_note import (
+    OnlyWallsNote, outer_domain_on)
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QResizeEvent
 from PySide6.QtWidgets import (
@@ -24,8 +26,9 @@ from foammesh.core.gmsh.execution import (
     PLANAR_MODES, canonical_patch_names, default_layer_walls_beside_a_holed_volume,
     holed_selection_refusal,
     geometry_build_steps, nothing_chosen_layer_refusal, prepared_volume_count)
-from foammesh.core.layer_patterns import renamed_list
+from foammesh.core.layer_patterns import renamed_list, renamed_names
 from foammesh.core.quantities import names_text, names_tip
+from foammesh.view.configuration_read import counting_the_pairs_of_now
 from foammesh.view.theming.metrics import MARGIN_TIGHT, apply_form_metrics
 from foammesh.view.theming.status_colors import apply_color_swatch, swatch_color
 from foammesh.view.workflow_controls.effective_values import (
@@ -125,6 +128,8 @@ class GmshBoundaryLayersPage(GmshTaskPage):
     }
 
     def build_sections(self, layout) -> None:
+        self._onlyWalls = OnlyWallsNote(self)
+        layout.addWidget(self._onlyWalls)
         # LAYER-01. Everything about *where* a layer stands, in one box that
         # sits directly under `Enabled` and above every thickness. The
         # thicknesses are claimed into a box of this page's own below it,
@@ -407,6 +412,9 @@ class GmshBoundaryLayersPage(GmshTaskPage):
             editor.connectOnce(self._onPatchModeChanged)  # DP-6343
             self.describeModeChoices(editor)
         self.updatePatchSelector()
+        self._onlyWalls.say(
+            () if outer_domain_on(self._client) or self.meshesASection()
+            else self.preparedPatches())
         # A refresh that changes the field set builds new editors, so the
         # live hook is connected here, once per editor (DP-6343).
         for field_id in self._STACK_FIELDS.values():
@@ -464,7 +472,9 @@ class GmshBoundaryLayersPage(GmshTaskPage):
         # run names them, with front/back of a 2D case as `empty`.
         # DP-7873. What a surface was made (a fan, a baffle, one side of a
         # pair) decides, as it does in the run: such a surface is no wall.
-        manifest = self.preparedGroupManifest()
+        # DP-9608. A pair made since the geometry was prepared counts too.
+        manifest = counting_the_pairs_of_now(
+            self._client, self.preparedGroupManifest())
         built = self.builtPatches(dict(boundaries_from_manifest(manifest)))
         if built:
             inside = inside_surfaces(manifest)
@@ -735,7 +745,7 @@ class GmshBoundaryLayersPage(GmshTaskPage):
         self.stacks_panel.followNewNames(names)
         case, own = self._ownChoice
         if own is not None:
-            self._ownChoice = (case, [names.get(name, name) for name in own])
+            self._ownChoice = (case, renamed_names(own, names))
         self._boxFollowed(self.PATCH_FIELD,
                           lambda text: renamed_list(text, names))
         editor = self._editors.get(self.PATCH_FIELD)
@@ -744,7 +754,7 @@ class GmshBoundaryLayersPage(GmshTaskPage):
         held = [name.strip() for name in str(editor.value() or '').replace(
             '\n', ',').split(',') if name.strip()]
         if set(held) & set(names):
-            self.writeSelection([names.get(name, name) for name in held])
+            self.writeSelection(renamed_names(held, names))
             self._onPatchFieldEdited()
 
     def patchesWereSet(self) -> bool:

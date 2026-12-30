@@ -222,6 +222,44 @@ def mesh_to_metres(gmsh, scale: float) -> None:
         settle(int(dim), int(tag))
 
 
+def declare_pair(gmsh, dim: int, tag: int, master: int, affine) -> bool:
+    """Make entity *tag* the periodic copy of *master*; whether it is one.
+
+    DP-9464. MEASURED (Gmsh 4.15.2): on a mesh that was read from a file,
+    Gmsh matches the edges of the two sides anew. Of a turned pair it takes
+    the wrong edges and moves nodes onto them: cells inside out, and a side
+    of 0.5756 m2 for 0.6 m2. Reading a file with that pair does the same
+    again. Such a pair is left out, and every node stays where it was.
+    """
+    import numpy as np
+    mesh = gmsh.model.mesh
+
+    def places():
+        found = {}
+        for kind in mesh.getElementTypes(dim, tag):
+            nodes, spots, _uv = mesh.getNodesByElementType(kind, tag, False)
+            found.update(zip(nodes.tolist(), spots.reshape(-1, 3)))
+        return found
+
+    was = places() if dim else {}
+    mesh.setPeriodic(dim, [tag], [master], affine)
+    now = places() if dim else {}
+    reach = 1e-9 * max((float(np.abs(spot).max()) for spot in was.values()),
+                       default=0.0)
+    moved = [node for node, spot in was.items()
+             if np.abs(now[node] - spot).max() > reach]
+    if not moved:
+        return True
+    mesh.setPeriodic(dim, [tag], [tag], [1., 0, 0, 0, 0, 1, 0, 0,
+                                         0, 0, 1, 0, 0, 0, 0, 1])
+    for node in moved:
+        mesh.setNode(node, was[node], [])
+    gmsh.logger.write(
+        f'the periodic pair of entity {tag} and {master} of dimension {dim} '
+        f'is not kept: it would have moved {len(moved)} nodes', 'warning')
+    return False
+
+
 def settle_sections(gmsh, scale: float = 1.0) -> None:
     """Take in the sections of an ``.msh`` Gmsh only carries along.
 
@@ -256,7 +294,7 @@ def settle_sections(gmsh, scale: float = 1.0) -> None:
                 for place in (3, 7, 11):
                     affine[place] *= scale
                 try:
-                    model.mesh.setPeriodic(dim, [tag], [master], affine)
+                    declare_pair(gmsh, dim, tag, master, affine)
                 except Exception as error:                   # noqa: BLE001
                     gmsh.logger.write(
                         f'the periodic pair of entity {tag} and {master} of '
@@ -311,7 +349,7 @@ def merge_in_metres(gmsh, path: str, scale: float) -> None:
         if before.get((dim, tag)) != (master, affine):
             for place in (3, 7, 11):
                 affine[place] *= scale
-            gmsh.model.mesh.setPeriodic(dim, [tag], [master], affine)
+            declare_pair(gmsh, dim, tag, master, affine)
     settle_sections(gmsh, scale)
 
 

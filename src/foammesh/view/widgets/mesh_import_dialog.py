@@ -4,12 +4,14 @@ from __future__ import annotations
 from PySide6.QtCore import QRect, QSize, Qt
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QDialogButtonBox, QLabel, QListWidget,
-    QListWidgetItem, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
+    QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
+    QLabel, QListWidget, QListWidgetItem, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
     QVBoxLayout,
 )
 
+from foammesh.core import display_unit
 from foammesh.core.import_export import MeshImportEntry
+from foammesh.core.import_export.mesh_file_size import UNIT_NAMES, UNITS
 
 #: DP-6597 (dialog review 2026-12-04). One format per standard row. The theme
 #: padded each row to about 32 px, so eight and a half formats showed and the
@@ -155,3 +157,60 @@ class MeshImportDialog(QDialog):
         if 0 <= row < len(self._entries) and self._entries[row].available:
             return self._entries[row]
         return None
+
+
+class MeshUnitDialog(QDialog):
+    """The question before a mesh file is converted, with the unit it is in.
+
+    The size follows the unit that is chosen, so a mesh in millimetres is
+    seen for what it is before it is loaded.
+    """
+
+    def __init__(self, size=None, parent=None):
+        super().__init__(parent)
+        self._size = size
+        self.setWindowTitle(self.tr('Convert and replace mesh'))
+        layout = QVBoxLayout(self)
+        question = QLabel(self.tr(
+            'Convert this file into the current case? The current mesh will '
+            'be retained as a recovery copy.'))
+        question.setWordWrap(True)
+        layout.addWidget(question)
+        form = QFormLayout()
+        self._unit = QComboBox()
+        self._unit.setObjectName('meshFileUnit')
+        for unit in UNITS:
+            self._unit.addItem(f'{unit} ({self.tr(UNIT_NAMES[unit])})', unit)
+        form.addRow(self.tr('Unit of the file'), self._unit)
+        self._sizeLabel = QLabel()
+        self._sizeLabel.setObjectName('meshFileSize')
+        form.addRow(self.tr('Size of the mesh'), self._sizeLabel)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel)
+        # The mesh of the case is replaced: Enter alone does not do it.
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setAutoDefault(False)
+        cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        cancel.setDefault(True)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._unit.currentIndexChanged.connect(self._showSize)
+        self._showSize()
+
+    def _showSize(self, *_args):
+        self._sizeLabel.setText(
+            self.tr('Not known before the file is loaded')
+            if self._size is None else size_text(
+                side * UNITS[self.unit()] for side in self._size))
+
+    def unit(self) -> str:
+        return self._unit.currentData()
+
+
+def size_text(sides) -> str:
+    """``0.052 x 0.05 x 0.026 m``, in the unit lengths are shown in."""
+    return ' x '.join(
+        display_unit.format_length(side, unit=False) for side in sides
+    ) + f' {display_unit.current()}'

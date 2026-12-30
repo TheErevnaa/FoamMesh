@@ -32,9 +32,12 @@ from foammesh.core.facade.default_layers import (
 from foammesh.core.quantities import names_text, names_tip
 from foammesh.core.meshing.layers import (
     in_the_other_kind, thickness_is_share)
+from foammesh.view.configuration_read import counting_the_pairs_of_now
 from foammesh.view.facade_client import (
     keeps_still, one_press, query, submit)
 from foammesh.view.widgets.folded_note import FoldedNote, FoldedNotes
+from foammesh.view.widgets.only_walls_note import (
+    OnlyWallsNote, outer_domain_on, seeds_inside_the_model)
 from foammesh.view.workflow_controls.child_controls import (
     ChildControlPanel, _document)
 from foammesh.view.workflow_controls.task_page import FilledInItsOwnTurn
@@ -671,6 +674,22 @@ class LayerGroupPanel(ChildControlPanel):
                 self._client, operation, parameters, then=ran))
 
 
+def bare_outer_walls(client) -> tuple:
+    """DP-9565. The wall sides of the outer domain no layer group is on."""
+    from foammesh.core.layer_patterns import matching_patches
+    from foammesh.core.mesh.snappy_farfield import wall_sides
+    try:
+        walls = wall_sides(client.view())
+        groups = (client.configuration().get('addLayers') or {}
+                  ).get('layers') or {}
+        held = {name for row in groups.values()
+                for name in matching_patches(
+                    str(row.get('patchPattern') or ''), walls)}
+    except Exception:                        # noqa: BLE001 - advisory only
+        return ()
+    return tuple(name for name in walls if name not in held)
+
+
 class SnappyLayersPage(FilledInItsOwnTurn, SnappyTaskPage):
     """Prism layers on the patches that asked for them."""
 
@@ -805,6 +824,8 @@ class SnappyLayersPage(FilledInItsOwnTurn, SnappyTaskPage):
         self._defaultNote.setWordWrap(True)
         self._defaultNote.setVisible(False)
         layout.insertWidget(1, self._defaultNote)
+        self._onlyWalls = OnlyWallsNote(self)
+        layout.insertWidget(1, self._onlyWalls)
 
         # DP-524. A group that covers no boundary is saved, listed with its
         # layer count, and never written: said here, where the table reads as
@@ -914,7 +935,8 @@ class SnappyLayersPage(FilledInItsOwnTurn, SnappyTaskPage):
         disagree. The drawn shapes that are boundaries stand after them
         (DP-8393): the prepared files do not hold those.
         """
-        found = boundaries_from_manifest(prepared_manifest(self._client))
+        found = boundaries_from_manifest(counting_the_pairs_of_now(
+            self._client, prepared_manifest(self._client)))
         if not found:
             return found
         try:
@@ -1027,6 +1049,12 @@ class SnappyLayersPage(FilledInItsOwnTurn, SnappyTaskPage):
         """Name the boundaries the role rule chose, and the ones it left."""
         if not hasattr(self, '_defaultNote'):
             return
+        note = getattr(self, '_onlyWalls', None)
+        if note is not None:
+            client = getattr(self, '_client', None)
+            note.say(self.preparedBoundaries()
+                     if not outer_domain_on(client)
+                     and seeds_inside_the_model(client) else ())
         targets = tuple(getattr(self, '_defaultedTargets', ()) or ())
         # DP-7180 (manual lane L8). The targets were chosen for one case; a
         # page that later shows another case in the same window named the
@@ -1058,7 +1086,9 @@ class SnappyLayersPage(FilledInItsOwnTurn, SnappyTaskPage):
         boundaries = self.preparedBoundaries()
         flat = (flat_boundaries(boundaries) if written is None else tuple(
             name for name, _role in boundaries if name not in targets))
-        self._defaultNote.setText(defaulted_targets_sentence(targets, flat))
+        self._defaultNote.setText(defaulted_targets_sentence(
+            targets, flat, bare_outer_walls(
+                getattr(self, '_client', None))))
         # DP-8543. All of them, where the sentence names only the first.
         self._defaultNote.setToolTip('\n\n'.join(
             filter(None, (names_tip(targets), names_tip(flat)))))

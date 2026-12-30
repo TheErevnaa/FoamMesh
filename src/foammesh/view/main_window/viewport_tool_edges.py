@@ -83,7 +83,7 @@ class ViewportToolEdges(QObject):
         self._edges = {'top': self._top, 'bottom': self._bottom,
                        'rail': rail.edge()}
         self._buildPartsPanel()
-        rail.topBarRect = self._topPlace                         # DP-7919
+        rail.topBarRect = self.topPlace                         # DP-7919
         rail.bottomBarRect = self.bottomRect                     # DP-9140
         self.bottomChanged.connect(rail.arrange)
 
@@ -233,7 +233,7 @@ class ViewportToolEdges(QObject):
             width += SHOWN_SLACK
         return width
 
-    def _topPlace(self) -> QRect | None:
+    def topPlace(self) -> QRect | None:
         """Where the top bar stands when it is out; None while there is none."""
         return self._topRect() if self._top.isAvailable() else None
 

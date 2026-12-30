@@ -67,7 +67,8 @@ NEEDS_NO_MESH = ('option.', 'model.occ.', 'model.geo.', 'model.mesh.field.',
                  'model.setEntityName', 'session.build', 'session.fields',
                  'session.point_sizes', 'session.table_sizes',
                  'session.size_field',
-                 'session.size_field_off', 'session.domain_growth')
+                 'session.size_field_off', 'session.size_field_hold',
+                 'session.domain_growth')
 
 #: Snapshots older than this are removed when a new one is written.
 KEEP_SECONDS = 7 * 24 * 3600

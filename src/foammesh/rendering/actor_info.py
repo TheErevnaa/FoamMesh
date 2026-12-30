@@ -343,47 +343,58 @@ def setRouteSurfaceOpacity(value, route=None) -> float:
 # until the user fades it), lasts the session, and multiplies the patch's own
 # opacity just as the route value multiplies a model part's.
 MESH_SURFACE_OPACITY_DEFAULT = 1.0
-_meshSurfaceOpacity = MESH_SURFACE_OPACITY_DEFAULT
-#: What the rail tool sets: ``'model'`` (the route's value) or ``'mesh'``.
+#: DP-9568. Each view of the mesh has a value of its own: Volume mesh, Slice,
+#: Quality and Deviation too. The tool set the hidden model in them.
+_meshSurfaceOpacities = {}
+_meshView = 'boundary'
+#: What the rail tool sets: ``'model'`` (the route's value) or ``'mesh'`` (the
+#: patches and the cells, in the view of the mesh on screen).
 SURFACE_TARGETS = ('model', 'mesh')
 _surfaceTarget = 'model'
 
 
 def meshSurfaceOpacity() -> float:
-    return _meshSurfaceOpacity
+    return _meshSurfaceOpacities.get(_meshView, MESH_SURFACE_OPACITY_DEFAULT)
 
 
 def setMeshSurfaceOpacity(value) -> float:
-    global _meshSurfaceOpacity
-    _meshSurfaceOpacity = _clampOpacity(value)
+    _meshSurfaceOpacities[_meshView] = _clampOpacity(value)
     _surfaceOpacityChanged()
-    return _meshSurfaceOpacity
+    return meshSurfaceOpacity()
 
 
 def surfaceTarget() -> str:
     return _surfaceTarget
 
 
-def setSurfaceTarget(target) -> None:
-    """Which surfaces the rail tool sets: the model's or the boundary mesh's."""
-    global _surfaceTarget
+def setSurfaceTarget(target, view: str = 'boundary') -> bool:
+    """Which surfaces the rail tool sets: the model's, or the mesh's in
+    *view*. True when a part of the mesh is drawn otherwise for it."""
+    global _surfaceTarget, _meshView
     if target not in SURFACE_TARGETS:
         raise ValueError(f'unknown surface target {target!r}')
-    if target == _surfaceTarget:
-        return
-    _surfaceTarget = target
+    if target == 'model':
+        view = 'boundary'
+    if (target, view) == (_surfaceTarget, _meshView):
+        return False
+    before = meshSurfaceOpacity()
+    _surfaceTarget, _meshView = target, view
+    if meshSurfaceOpacity() != before:
+        _surfaceOpacityChanged()
+        return True
     surfaceOpacityNotifier().changed.emit()
+    return False
 
 
 def toolSurfaceOpacity() -> float:
     """The value the rail tool shows: the one for the surfaces on screen."""
     if _surfaceTarget == 'mesh':
-        return _meshSurfaceOpacity
+        return meshSurfaceOpacity()
     return routeSurfaceOpacity()
 
 
 def setToolSurfaceOpacity(value) -> float:
-    """Move the rail tool: the boundary mesh's value or the route's."""
+    """Move the rail tool: the mesh's value or the route's."""
     if _surfaceTarget == 'mesh':
         return setMeshSurfaceOpacity(value)
     return setRouteSurfaceOpacity(value)
@@ -391,10 +402,10 @@ def setToolSurfaceOpacity(value) -> float:
 
 def resetSurfaceOpacity() -> None:
     """Back to the defaults and no route (tests, a closed case)."""
-    global _surfaceRoute, _meshSurfaceOpacity, _surfaceTarget
+    global _surfaceRoute, _surfaceTarget, _meshView
     _surfaceOpacity.update(SURFACE_OPACITY_DEFAULTS)
-    _meshSurfaceOpacity = MESH_SURFACE_OPACITY_DEFAULT
-    _surfaceTarget = 'model'
+    _meshSurfaceOpacities.clear()
+    _surfaceTarget, _meshView = 'model', 'boundary'
     _surfaceRoute = None
     _translucentSources.clear()
     _translucentNames.clear()
@@ -955,7 +966,7 @@ class ActorInfo(QObject):
             if active is not None:
                 return own * active
         if self.MESH_SURFACE_OPACITY:
-            return own * _meshSurfaceOpacity
+            return own * meshSurfaceOpacity()
         return own
 
     def setOpacity(self, opacity):
@@ -2024,6 +2035,7 @@ class MeshActor(ActorInfo):
     #: Plan 39 VI2. A cut or quality filter over the volume started (True)
     #: or has come to its end, swapped in or thrown away (False).
     cutBusy = Signal(bool)
+    MESH_SURFACE_OPACITY = True                                 # DP-9568
     FADES_WHEN_SHRUNK = True                                    # DP-9095
 
     #: What the next pipeline is built from, and what the one on screen was.
@@ -2566,6 +2578,9 @@ class MeshActor(ActorInfo):
         self._mapper.SetLookupTable(table)
         self._mapper.SetScalarRange(*table.GetTableRange())
         self._mapper.UseLookupTableScalarRangeOn()
+        # DP-9567. Said each time: a section that coloured the cells, too,
+        # may have left the mapper looking elsewhere.
+        self._mapper.SetScalarModeToUseCellFieldData()
         self._mapper.SelectColorArray(index.value)
         # A thresholded volume is no longer a duplicate of its own skin -- it
         # is the subset of cells the user asked to be shown, and asking to see
@@ -2749,7 +2764,26 @@ class MeshActor(ActorInfo):
             return None
         return vtk_to_numpy(array).astype(np.float64, copy=True)
 
-    def rankedCells(self, index: MeshQualityIndex, count: int) -> list[dict]:
+    #: ``(names, ids)`` of ``core.quality.cell_patches``: the patch each cell
+    #: of the volume is at. None until it was worked out.
+    _cellPatches = None
+
+    def cellPatches(self):
+        return self._cellPatches
+
+    def setCellPatches(self, names, ids) -> bool:
+        """Keep the patch of each cell; one per cell, or nothing."""
+        import numpy as np
+
+        ids = np.asarray(ids, dtype=np.int32)
+        if self._dataSet is None or (
+                ids.size != self._dataSet.GetNumberOfCells()):
+            return False
+        self._cellPatches = (list(names), ids)
+        return True
+
+    def rankedCells(self, index: MeshQualityIndex, count: int,
+                    patch: str = '') -> list[dict]:
         """The ``count`` worst cells of a metric on this volume, worst first.
 
         Plan 39 VI8. Read from the arrays already attached, so asking costs a
@@ -2763,14 +2797,19 @@ class MeshActor(ActorInfo):
         from vtkmodules.vtkCommonCore import vtkIdList
 
         from foammesh.core.quality.cell_fields import rank_cells
+        from foammesh.core.quality.cell_patches import cells_at, name_of
 
+        at = self._cellPatches or ([], None)
         data = self._dataSet
         array = data.GetCellData().GetArray(index.value) if data else None
         if array is None:
             return []
         values = vtk_to_numpy(array).astype(np.float64, copy=False)
-        cells = rank_cells(values, count,
-                           worst_is_high=index not in QUALITY_WORST_IS_LOW)
+        wanted = cells_at(*at, patch) if patch else None
+        cells = rank_cells(values if wanted is None else values[wanted],
+                           count, worst_is_high=index not in QUALITY_WORST_IS_LOW)
+        if wanted is not None:
+            cells = wanted[cells]
         volumes = data.GetCellData().GetArray(MeshQualityIndex.VOLUME.value)
         if volumes is None:
             volumes = data.GetCellData().GetArray(
@@ -2799,7 +2838,9 @@ class MeshActor(ActorInfo):
                          'cell': int(cell),
                          'metric': index.value, 'value': float(values[cell]),
                          'centroid': [float(x) for x in centroid],
-                         'size': size, 'zone': ''})
+                         'size': size, 'zone': '',
+                         'patch': (name_of(*at, cell)
+                                   if at[1] is not None else '')})
         return rows
 
     def setScalar(self, index: MeshQualityIndex):
@@ -3329,7 +3370,11 @@ class GeometryActor(ActorInfo):
 
     def setDataSet(self, dataSet, *, like=None):
         super().setDataSet(dataSet, like=like)
-        if self._precomputedEdges is None:
+        # DP-9661. An outline still being worked out for *like* is empty, and
+        # comes to that one only: the surface on screen stayed without lines.
+        coming = getattr(like, '_silhouetteTask', None)
+        if self._precomputedEdges is None or (
+                coming is not None and not coming.done()):
             self._computeSilhouetteLater()
 
     def _computeSilhouetteLater(self):

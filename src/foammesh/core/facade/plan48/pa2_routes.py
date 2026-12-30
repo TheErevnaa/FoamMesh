@@ -534,7 +534,43 @@ async def _e_show_model(session, command):
 
 async def _e_model(session, command):
     rows = await _entity_call(session, 'entities')
-    return _result(session, command, {'entities': rows, 'count': len(rows)})
+    return _result(session, command, {'entities': rows, 'count': len(rows),
+                                      **_section_curves(session, rows)})
+
+
+def _section_curves(session, rows) -> dict:
+    """The boundary curves of a 2D section with their names (DP-9114).
+
+    Of the names stored; ``edge_names_missing`` are those whose number no
+    boundary curve has. Nothing for a mesh in three dimensions.
+    """
+    from foammesh.core.facade import FIELD_REGISTRY
+    from foammesh.core.facade.field_adapters import read_value
+    from foammesh.core.gmsh import section_curves as section
+    from foammesh.core.gmsh.plan_derivation import PlanDerivationError
+
+    try:
+        mode, text = (read_value(session.configuration(),
+                                 FIELD_REGISTRY.get(field).storage_path)
+                      for field in (section.MODE_FIELD_ID, section.FIELD_ID))
+    except Exception:                                    # noqa: BLE001
+        return {}                                        # no project to ask
+    if not section.is_section(mode):
+        return {}
+    names, refused = {}, ''
+    try:
+        names = section.names_by_tag(text)
+    except PlanDerivationError as error:
+        refused = str(error)
+    curves = section.boundary_curves(rows, names)
+    answer = {'section_curves': [curve.to_dict() for curve in curves],
+              'edge_names_missing': [
+                  {'name': name, 'tag': tag}
+                  for name, tag in (section.missing(names, curves)
+                                    if rows else [])]}
+    if refused:
+        answer['edge_names_refused'] = refused
+    return answer
 
 
 async def _e_filter(session, command):

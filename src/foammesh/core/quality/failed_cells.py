@@ -261,6 +261,47 @@ def sets_of_this_mesh(case_path) -> dict[str, list[int]]:
     return discover_cell_set_files(case_path)
 
 
+def flat_cells_outside_layers(case_path) -> int | None:
+    """How many of the cells checkMesh calls flat (a small determinant) do not
+    have the shape of a layer cell, or None where that cannot be told.
+
+    DP-9463. The cells of a boundary layer are flat because they were asked to
+    be thin; any other flat cell is a bad one. A layer cell is a face of the
+    wall and its copy with a four-sided face between each pair of edges."""
+    import numpy as np
+
+    from foammesh.core.mesh.poly_mesh_boundary import read_poly_mesh
+
+    try:
+        flat = sets_of_this_mesh(case_path).get('underdeterminedCells')
+        if not flat:
+            return None
+        mesh = read_poly_mesh(case_path, layout_expectation='any')
+    except (OSError, EOFError, ValueError):
+        return None
+    flat = np.unique(np.asarray(flat, dtype=np.int64))
+    cells = np.concatenate((mesh.owner, mesh.neighbour))
+    faces = np.concatenate((np.arange(mesh.face_count),
+                            np.arange(mesh.internal_face_count)))
+    held = np.isin(cells, flat)
+    cells, faces = cells[held], faces[held]
+    order = np.argsort(cells, kind='stable')
+    cells, faces = cells[order], faces[order]
+    starts = np.flatnonzero(np.r_[True, cells[1:] != cells[:-1]])
+    return sum(not _is_layer_shape([mesh.face(face) for face in own])
+               for own in np.split(faces, starts[1:]))
+
+
+def _is_layer_shape(faces) -> bool:
+    wide = len(faces) - 2
+    ends = [face for face in faces if len(face) == wide]
+    sides = [face for face in faces if len(face) == 4]
+    if wide == 4:
+        return len(faces) == len(sides)
+    return (wide > 2 and len(ends) == 2 and len(sides) == wide
+            and not set(ends[0]) & set(ends[1]))
+
+
 def discover_check_surfaces(case_path) -> list[dict]:
     """The surfaces ``checkMesh -writeSurfaces`` wrote, newest instance first.
 

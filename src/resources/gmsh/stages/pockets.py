@@ -15,6 +15,7 @@ import time
 
 import numpy as np
 
+from .one_cell import swept_once
 from .pyramid_tips import (CORNERS, FLAT, PYRAMID, PYRAMID_SIDES, TET,
                            TET_SIDES, _cells, _held_nodes, _highest)
 
@@ -476,7 +477,7 @@ def refill(gmsh) -> dict:
     for _dim, tag in gmsh.model.getEntities(3):
         if PYRAMID not in gmsh.model.mesh.getElementTypes(3, tag) or any(
                 dim for dim, _tag in gmsh.model.mesh.getEmbedded(3, tag)) \
-                or _lent(gmsh, tag):
+                or _lent(gmsh, tag) or swept_once(gmsh, tag):   # DP-9487
             continue
         _without_twins(gmsh, tag)                               # DP-8530
         poor, left = _refill_volume(gmsh, tag)

@@ -578,9 +578,14 @@ _OPT_LINE = re.compile(r'^\s*([A-Za-z]+(?:\.[A-Za-z0-9_]+)+)\s*=\s*(.*?)\s*;'
                        r'\s*(?://.*)?$')
 
 
-def from_opt_text(text: str) -> dict:
+def from_opt_text(text: str, left_out: list | None = None) -> dict:
     """Parse an options file; refuses a line it cannot read, silently skips
-    none (a skipped line is a setting that did not arrive)."""
+    none (a skipped line is a setting that did not arrive).
+
+    DP-9526. Gmsh writes its version and its own path at the head of every
+    file. They cannot be set and are no settings, so they are left out; their
+    names are added to *left_out*.
+    """
     mapping = {}
     for number, line in enumerate(str(text).splitlines(), 1):
         stripped = line.strip()
@@ -591,6 +596,11 @@ def from_opt_text(text: str) -> dict:
             raise OptionRefusal(f'line {number}: cannot read {stripped!r} as '
                                 'Name = value;')
         name, value = match.groups()
+        option = get(name)
+        if option is not None and option.read_only:
+            if left_out is not None and option.name not in left_out:
+                left_out.append(option.name)
+            continue
         value = value.strip()
         if value.startswith('"') and value.endswith('"'):
             parsed = value[1:-1]
@@ -659,6 +669,34 @@ def startup_defaults() -> dict:
     return mapping
 
 
+def live_startup_defaults() -> dict:
+    """:func:`startup_defaults` under the live option names; ``{}`` when they
+    cannot be read (the run says why)."""
+    try:
+        return {canonical_name(name): value
+                for name, value in startup_defaults().items()}
+    except (OSError, OptionRefusal):
+        return {}
+
+
+def defaults_with(rows) -> dict:
+    """DP-9478. What *Save as my defaults* keeps: the options set in the
+    project over the defaults saved before.
+
+    The list shows both, so both are "mine". An option set to Gmsh's own value
+    leaves the defaults, unless the start-up file holds another one.
+    """
+    merged = {canonical_name(name): value
+              for name, value in {**load_defaults(),
+                                  **dict(rows or {})}.items()}
+    path = startup_opt_path()
+    below = {canonical_name(name) for name in (
+        read_opt_file(path) if path.is_file() else ())}
+    return {name: value for name, value in merged.items()
+            if name in below or get(name) is None
+            or not same_value(get(name), value, get(name).default)}
+
+
 def with_startup_defaults(stored) -> dict:
     """*stored* (the project's overrides) over the start-up defaults.
 
@@ -674,9 +712,10 @@ def with_startup_defaults(stored) -> dict:
     return merged
 
 
-def read_opt_file(path) -> dict:
-    """The options of a Gmsh ``.opt`` file; a bad line refuses the whole file."""
-    return from_opt_text(Path(path).read_text(encoding='utf-8'))
+def read_opt_file(path, left_out: list | None = None) -> dict:
+    """The options of a Gmsh ``.opt`` file; a bad line refuses the whole file.
+    *left_out*: see :func:`from_opt_text`."""
+    return from_opt_text(Path(path).read_text(encoding='utf-8'), left_out)
 
 
 def write_opt_file(path, mapping) -> None:

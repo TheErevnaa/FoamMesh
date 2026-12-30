@@ -108,6 +108,15 @@ def uniform_scale(matrix) -> float:
     return determinant ** (1.0 / 3.0) if determinant > 0.0 else 1.0
 
 
+def is_even(matrix, tolerance: float = 1e-9) -> bool:
+    """Whether *matrix* keeps every shape: the same scale in all directions."""
+    linear = np.asarray(matrix, dtype=np.float64)[:3, :3]
+    square = linear @ linear.T
+    size = float(np.trace(square)) / 3.0
+    return size > 0.0 and bool(np.allclose(
+        square / size, np.eye(3), rtol=0.0, atol=tolerance))
+
+
 def metres_per_unit(matrix=None) -> float:
     """Metres in one unit of a mesh sitting in ``matrix``'s frame."""
     if matrix is None:

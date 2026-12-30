@@ -434,6 +434,9 @@ class Move:
         if held(tied.INSIDE_OUT):
             out.append('The background blocks stayed where they were: '
                        'mirrored, they would be inside out.')
+        went = tied.sides_went(told['settings'])
+        if went and self.document['gmsh']['farfield'].get('enabled'):
+            out.append(went)
         out += self._sizes()
         if not self._everything:
             return out + self._let_go(things)

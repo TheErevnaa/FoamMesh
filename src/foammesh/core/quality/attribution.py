@@ -41,12 +41,18 @@ _FAILED = frozenset({'fail', 'invalid'})
 def attribute(verdict: dict | None, engine_id: str) -> dict | None:
     """The step(s) a failed verdict points at, or ``None`` when it did not fail.
 
-    Returns ``{'sentence', 'steps': [{'task_id', 'label'}, ...]}``. A waived
-    verdict was accepted by a person and points nowhere.
+    Returns ``{'sentence', 'steps': [{'task_id', 'label'}, ...]}``. DP-9022.
+    A mesh that was accepted all the same still misses its limit, so the way
+    to the step that would better it stays.
     """
     verdict = dict(verdict or {})
-    if str(verdict.get('verdict') or '') not in _FAILED or verdict.get('waived'):
-        return None
+    if str(verdict.get('verdict') or '') not in _FAILED:
+        if not (verdict.get('waived') and str(
+                verdict.get('waived_verdict') or '') in _FAILED):
+            return None
+        # checkMesh passed what the check of the run did not: its figure is
+        # not the one that was accepted.
+        verdict = {}
     engine = 'gmsh' if str(engine_id or '').lower() == 'gmsh' else 'snappy'
     measure = str(verdict.get('measure') or '').strip()
     detail = str(verdict.get('detail') or '').strip()

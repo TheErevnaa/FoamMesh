@@ -86,6 +86,7 @@ from stages.left_out import hidden, idle_nodes, left_out, loose
 from stages.common import invalid_surface_counts
 from stages.roles import embedded_in_volumes
 from stages.session import _MESH_OPS, SessionStageOperations
+from stages.tagging import curve_place
 from stages.threads import (
     draw, forget_compounds, forget_errors, guided, keeping_faces,
     mend_subdivided, mesh, note_algorithm, note_compound, note_recombine,
@@ -160,7 +161,7 @@ _MUTATING_SESSION = ('session.import', 'session.script',
                      'session.fields', 'session.point_sizes',
                      'session.table_sizes',
                      'session.size_field', 'session.size_field_off',
-                     'session.domain_growth',
+                     'session.size_field_hold', 'session.domain_growth',
                      'session.open', 'session.read_file',
                      'session.clear_model', 'session.reclassify',
                      'session.create_topology', 'session.create_geometry',
@@ -550,7 +551,37 @@ def _read_recorded(gmsh, how, path):
     return result
 
 
-def _record_raw(path: tuple, args, kwargs, result=None) -> None:
+#: DP-9483. The booleans a script can write.
+_BOOLEANS = ('cut', 'fuse', 'intersect', 'fragment')
+
+
+def _bounding_inputs(gmsh, path: tuple, args) -> list:
+    """DP-9483. The inputs of a boolean that only bound another input.
+
+    The stages give the faces of a body beside the body, to be told what
+    became of each. The API takes them as the faces they are; a ``.geo``
+    statement with the same list takes them as separate surfaces and joins
+    nothing, so the script leaves them out.
+    """
+    if (path[:2] != ('model', 'occ') or path[-1] not in _BOOLEANS
+            or not _calls_path or len(args) < 2):
+        return []
+    given = {(int(dim), int(tag)) for part in args[:2] for dim, tag in part}
+    found = set()
+    try:
+        for top in (3, 2, 1):
+            shapes = [pair for pair in given if pair[0] == top]
+            while shapes and min(given)[0] < shapes[0][0]:
+                shapes = [(int(dim), abs(int(tag))) for dim, tag in
+                          gmsh.model.getBoundary(
+                              shapes, combined=False, oriented=False)]
+                found.update(given.intersection(shapes))
+    except Exception:                                      # noqa: BLE001
+        return []
+    return sorted(found)
+
+
+def _record_raw(path: tuple, args, kwargs, result=None, bounds=()) -> None:
     outlives.note_call(path, args, kwargs)                       # DP-8467
     if not _calls_path or not _raw_is_recorded(path):
         return
@@ -562,6 +593,8 @@ def _record_raw(path: tuple, args, kwargs, result=None) -> None:
     if (isinstance(result, (int, float, str, list, tuple))
             and len(str(result)) < _RAW_LIMIT):
         entry['r'] = result
+    if bounds:
+        entry['bounds'] = list(bounds)
     text = json.dumps(entry, separators=(',', ':'), default=_json_default)
     if len(text) > _RAW_LIMIT:
         kept = {'f': '.'.join(path), 'omitted': len(text)}
@@ -591,8 +624,9 @@ def _gmsh_last_error(gmsh) -> str:
 class _Recorder:
     """The Gmsh module, with every model-changing call written down."""
 
-    def __init__(self, target, path=(), cleared=None):
+    def __init__(self, target, path=(), cleared=None, root=None):
         object.__setattr__(self, '_t', target)
+        object.__setattr__(self, '_root', root or target)
         object.__setattr__(self, '_p', path)
         object.__setattr__(self, '_cleared', cleared)
 
@@ -605,21 +639,22 @@ class _Recorder:
             return lambda fileName: _read_recorded(
                 self._t, name, fileName)
         if isinstance(attr, (type, _types.ModuleType)):
-            return _Recorder(attr, path)
+            return _Recorder(attr, path, root=self._root)
         if callable(attr):
             if not isinstance(attr, (_types.FunctionType,
                                      _types.BuiltinFunctionType,
                                      _types.MethodType)):
                 # A callable object that also carries attributes (a
                 # namespace stood in by a test double): keep both halves.
-                return _Recorder(attr, path)
+                return _Recorder(attr, path, root=self._root)
             def recorded(*args, **kwargs):
+                bounds = _bounding_inputs(self._root, path, args)
                 result = attr(*args, **kwargs)
                 if path == ('clear',):
                     forget_compounds()
                     if self._cleared is not None:
                         self._cleared()
-                _record_raw(path, args, kwargs, result)
+                _record_raw(path, args, kwargs, result, bounds)
                 return result
             recorded.__name__ = name
             return recorded
@@ -650,7 +685,7 @@ def _is_read(op: str) -> bool:
 #: that a file of the mesh does not hold.
 _SETTINGS = ('session.fields', 'session.point_sizes', 'session.table_sizes',
              'session.size_field', 'session.size_field_off',
-             'session.domain_growth', 'session.stage_entity_controls',
+             'session.size_field_hold', 'session.domain_growth', 'session.stage_entity_controls',
              'session.stage_structure', 'session.stage_window_names')
 _SET_THE_MESH = ('setOrder', 'setNode')
 _SET_A_VIEW = ('setVisibility', 'setVisibilityPerWindow', 'setColor',
@@ -717,6 +752,8 @@ def _append_log(request: dict) -> None:
         entry['kept'] = request['kept']                          # DP-8467
     if request.get('bounds') is not None:
         entry['bounds'] = request['bounds']
+    if request.get('own') is not None:
+        entry['own'] = request['own']                            # DP-9505
     os.makedirs(os.path.dirname(_log_path) or '.', exist_ok=True)
     with _open_record(_log_path, 'a') as handle:
         handle.write(json.dumps(entry, separators=(',', ':'),
@@ -1856,6 +1893,10 @@ class Session(SessionOptionsMixin, SessionReadersMixin, SessionGeometryMixin,
                 except Exception:
                     up = []
                 row['up'] = [int(v) for v in up]
+                if dim == 1 and len(up) == 1:
+                    # DP-9114: a boundary curve of a 2D section is told by
+                    # where it is and how long it is.
+                    row.update(curve_place(gmsh, tag))
             rows.append(row)
         return {'entities': rows}
 
@@ -2127,6 +2168,7 @@ class Session(SessionOptionsMixin, SessionReadersMixin, SessionGeometryMixin,
         # before it runs; the request loop logs them with the step.
         operands = (params.get('operands')
                     or builder.operand_boxes(gmsh, params))
+        own = builder.is_own(gmsh, kind, params)                  # DP-9505
         try:
             result = builder.apply(gmsh, kind, params)
         except builder.BuildError as error:
@@ -2148,6 +2190,7 @@ class Session(SessionOptionsMixin, SessionReadersMixin, SessionGeometryMixin,
                               for d in range(4)}
         if operands:
             result['operands'] = operands
+        result['own'] = own
         return result
 
     # Plan 41 GN6: the size fields the user made -------------------------- #
@@ -2201,10 +2244,12 @@ class Session(SessionOptionsMixin, SessionReadersMixin, SessionGeometryMixin,
             self._combiner_tag = None
         native.remove(self.gmsh, getattr(self, '_growth_tags', []))
         self._growth_tags = []
+        self._sizes_as_fields()
         tags = list(getattr(self, '_user_background', []))
         # Plan 48 RR: the per-volume sizes of the volume controls, which the
         # batch run assembles into the same background.
         tags.extend(getattr(self, '_stage_background', []))
+        tags.extend(row[0] for row in self._held_sizes)
         auto = getattr(self, '_auto', None)
         own = auto['field'] if auto is not None else None
         aniso, limit = getattr(self, '_user_aniso', False), None
@@ -2218,9 +2263,19 @@ class Session(SessionOptionsMixin, SessionReadersMixin, SessionGeometryMixin,
         if limit is not None and (aniso or not tags):
             tags.append(limit)
             limit = None
-        chosen = native.set_background(
-            self.gmsh, tags, combiner=getattr(self, '_user_combiner', 'min'),
-            anisotropic=aniso)
+        combiner = getattr(self, '_user_combiner', 'min')
+        if str(combiner).lower() == 'max' and len(tags) > 1 and not aniso:
+            # DP-9484, as the batch run combines them.
+            sizes = dict(getattr(self._stage_run, 'field_sizes', {}))
+            sizes.update({row[0]: row[1:3] for row in self._held_sizes})
+            chosen, made = native.largest_that_speaks(
+                self.gmsh, [(tag, *sizes.get(tag, (None, None)))
+                            for tag in tags], self._target_size())
+            self._growth_tags.extend(tag for tag in made if tag != chosen)
+            native.set_background(self.gmsh, [chosen])
+        else:
+            chosen = native.set_background(
+                self.gmsh, tags, combiner=combiner, anisotropic=aniso)
         if limit is not None:
             # Whichever way the fields combine, none is larger than this.
             if chosen not in tags:
@@ -2229,6 +2284,45 @@ class Session(SessionOptionsMixin, SessionReadersMixin, SessionGeometryMixin,
         if chosen is not None and chosen not in tags:
             self._combiner_tag = chosen
         return chosen
+
+    #: DP-9481. ``(field, size, size outside, distance field)`` of the sizes
+    #: on curves and at points, and what they were made from.
+    _held_sizes: list = []
+    _held_key = None
+
+    def _target_size(self) -> float:
+        growth = getattr(self, '_growth', None) or {}
+        return float(growth.get('near')
+                     or self.raw.option.getNumber('Mesh.MeshSizeMax'))
+
+    def _sizes_as_fields(self) -> None:
+        """DP-9481. While the automatic size field holds off the sizes at
+        points, those set on curves and at points are fields beside it, as in
+        the batch run (``GmshRun.apply_held_sizes``)."""
+        auto, key = getattr(self, '_auto', None), None
+        if auto is not None and auto.get('field') is not None:
+            largest = self.raw.option.getNumber('Mesh.MeshSizeMax')
+            if not 0 < largest < 1e21:
+                largest = auto['sizeMax']
+            key = (largest, *(
+                {int(tag): float(size) for tag, size in sizes.items()
+                 if size < largest} for sizes in (
+                     getattr(self._stage_run, 'sized_curves', {}),
+                     getattr(self, '_point_asked', {}))))
+            if not (key[1] or key[2]):
+                key = None
+        if key == self._held_key:
+            return
+        native = self._native()
+        native.remove(self.gmsh, [
+            tag for row in self._held_sizes for tag in (row[0], row[3])])
+        self._held_sizes, self._held_key = [], key
+        if key is None:
+            return
+        self._held_sizes = native.sizes_as_fields(
+            self.gmsh, key[1], key[2], key[0])
+        self._carry_new_fields(
+            [tag for row in self._held_sizes for tag in (row[0], row[3])])
 
     def table_sizes(self, plan=None, **_):
         """DP-8083. The job's ``sizeFields`` (the size rows and the sizes on
@@ -2283,24 +2377,63 @@ class Session(SessionOptionsMixin, SessionReadersMixin, SessionGeometryMixin,
         """
         consumer = self._sizefield()
         previous = getattr(self, '_auto', None)
-        held = previous['held'] if previous else None
+        held = None
+        if previous and not previous.get('lifted'):
+            held = previous['held']
         if previous:
+            self._note_automatic(previous, False)
             consumer.remove(self.raw, previous)
             self._auto = None
         try:
             built = consumer.build(self.raw, directory, octree=bool(octree))
         except consumer.FieldError as error:
             if previous:
-                consumer.release(self.raw, held)
+                consumer.release(self.raw, held or {})
+                self._note_options(held or {})
                 self._compose_background()
             raise ValueError(str(error)) from error
         built['held'] = consumer.hold(self.raw, held)
         self._auto = built
+        self._note_automatic(built, True, directory)
+        self._note_options(built['held'])
         chosen = self._compose_background()
         return {k: v for k, v in built.items() if k != 'held'} | {
             'background': chosen,
             'held': {name: 0.0 for name in built['held']},
             'was': dict(built['held'])}
+
+    def size_field_hold(self, on=True, **_):
+        """DP-9480. Give the three options back for a moment (``on=False``),
+        so that a change on a page writes what they come back to, and hold
+        them at 0 again. Nothing happens without an automatic field."""
+        auto = getattr(self, '_auto', None)
+        if auto is None:
+            return {'active': False}
+        consumer = self._sizefield()
+        auto['lifted'] = not on
+        if on:
+            auto['held'] = consumer.hold(self.raw)
+        else:
+            consumer.release(self.raw, auto['held'])
+        self._note_options(auto['held'])
+        return {'active': bool(on), 'was': dict(auto['held'])}
+
+    def _note_options(self, names) -> None:
+        """DP-9482. The options held at 0, or given back, for the script:
+        they are set past the calls it is made of."""
+        for name in names:
+            _write_calls(json.dumps({
+                'f': 'option.setNumber', 'k': {},
+                'a': [name, self.raw.option.getNumber(name)]}))
+
+    def _note_automatic(self, built, on, directory='') -> None:
+        """DP-9482. The automatic size field for the script: the field, the
+        search tree over it, and the folder of its arrays."""
+        fields = [built.get(key) for key in ('postView', 'octree')]
+        if fields[0] is not None:
+            _write_calls(json.dumps({
+                'f': '#size_field', 'k': {}, 'a': [
+                    *fields, str(directory).rstrip('/') if on else '']}))
 
     def size_field_off(self, **_):
         """Remove the automatic field and give the three options back."""
@@ -2308,8 +2441,11 @@ class Session(SessionOptionsMixin, SessionReadersMixin, SessionGeometryMixin,
         auto = getattr(self, '_auto', None)
         if auto is None:
             return {'active': False, 'restored': {}}
+        self._note_automatic(auto, False)
         consumer.remove(self.raw, auto)
-        restored = consumer.release(self.raw, auto['held'])
+        restored = consumer.release(
+            self.raw, {} if auto.get('lifted') else auto['held'])
+        self._note_options(restored)
         self._auto = None
         chosen = self._compose_background()
         return {'active': False, 'restored': restored, 'background': chosen}
@@ -2338,8 +2474,13 @@ class Session(SessionOptionsMixin, SessionReadersMixin, SessionGeometryMixin,
                 # held by the automatic field: remember the user's 1, keep 0
                 auto['held']['Mesh.MeshSizeFromPoints'] = now
                 self.raw.option.setNumber('Mesh.MeshSizeFromPoints', 0.0)
+                self._note_options(['Mesh.MeshSizeFromPoints'])
                 now = 0.0
             result['fromPoints'] = {'was': was, 'now': now}
+        self._point_asked = {int(item['tag']): float(item['requested'])
+                             for item in result['applied']}
+        if getattr(self, '_auto', None) is not None:
+            self._compose_background()
         return result
 
     def field_preview(self, dim=2, limit=20000, seed=1, **_):
@@ -2810,6 +2951,9 @@ def _serve() -> int:
                 request.setdefault('kwargs', {})['operands'] = \
                     result['operands']
             if op == 'session.build':
+                # DP-9505: whether it named anything of the import
+                request['own'] = bool(isinstance(result, dict)
+                                      and result.get('own'))
                 # DP-8044: and with the bounds of the model it left
                 request['bounds'] = _model_bounds(gmsh)
             if (op in ('session.open', 'session.onelab_run')

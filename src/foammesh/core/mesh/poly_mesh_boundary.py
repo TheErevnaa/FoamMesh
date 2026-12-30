@@ -70,6 +70,9 @@ _FOAMFILE = re.compile(rb'FoamFile\s*\{(.*?)\}', re.DOTALL)
 _ENTRY = re.compile(rb'(\w+)\s+([^;]+);')
 #: ``name { ... }`` for one boundary patch or zone.
 _NAMED_DICT = re.compile(rb'(' + WORD_BYTES + rb')\s*\{(.*?)\}', re.DOTALL)
+#: The same for a zone, whose lists may be written ``N{v}`` (DP-9632).
+_NAMED_ZONE = re.compile(
+    rb'(' + WORD_BYTES + rb')\s*\{((?:[^{}]++|\{[^{}]*+\})*+)\}')
 
 
 @dataclass(frozen=True)
@@ -810,6 +813,62 @@ def _read_boundary(mesh: Path, *,
 #: ``faceLabels``, so the labels have to be found by name.
 _ZONE_LABELS = {'cellZones': b'cellLabels', 'faceZones': b'faceLabels',
                 'pointZones': b'pointLabels'}
+#: How a label list starts: its size and ``(``, ``{`` of the uniform form, or
+#: the ``;`` of an empty binary one. OpenFOAM writes ``List<label>`` ahead of
+#: it, foamFormatConvert does not.
+_ZONE_LIST = rb'(?:List<\w+>\s*)?(\d+)\s*([({;])'
+_ZONE_LIST_AT = re.compile(rb'\s*' + _ZONE_LIST)
+_ZONE_TOKEN = re.compile(
+    rb'(?P<name>' + WORD_BYTES + rb')\s*\{'
+    rb'|\btype\s+(?P<type>(?:cell|face|point)Zone)\s*;'
+    rb'|\b(?P<labels>cell|face|point)Labels\s+' + _ZONE_LIST
+    + rb'|\bflipMap\s+' + _ZONE_LIST)
+
+
+def zone_sizes(mesh: Path, name: str) -> list[tuple[str, str, int | None]]:
+    """``(zone, type, number of labels)`` of one zone file, in its order.
+
+    DP-9632. In every form OpenFOAM writes, without parsing the labels: a
+    list is passed over by its stated size, so binary labels are never taken
+    for a name. The type is ``''`` and the number ``None`` where the file
+    does not say.
+    """
+    path = _member(Path(mesh), name)
+    if path is None:
+        return []
+    raw = _read_bytes(path)
+    header = _FOAMFILE.search(raw)
+    words = header.group(1) if header else b''
+    binary = re.search(rb'\bformat\s+binary\b', words) is not None
+    bits = re.search(rb'label\s*=\s*(\d+)', words)
+    widths = (int(bits.group(1)) // 8,) if bits else (4, 8)
+    zones: list[list] = []
+    at = header.end() if header else 0
+    while (token := _ZONE_TOKEN.search(raw, at)) is not None:
+        at = token.end()
+        if token['name'] is not None:
+            zones.append([token['name'].decode('utf-8', 'replace'), '', None])
+            continue
+        if token['type'] is not None:
+            if zones:
+                zones[-1][1] = token['type'].decode('ascii')
+            continue
+        labels = token['labels'] is not None
+        count, opener = token.group(4, 5) if labels else token.group(6, 7)
+        if labels and zones:
+            zones[-1][2] = int(count)
+        if opener == b';':
+            continue
+        closer = b')' if opener == b'(' else b'}'
+        entries = int(count) if opener == b'(' else 1
+        ends = [at + entries * width for width in (widths if labels else (1,))
+                if binary]
+        end = next((end for end in ends if raw[end:end + 1] == closer),
+                   None) or raw.find(closer, at)
+        if end < 0:
+            break
+        at = end + 1
+    return [tuple(zone) for zone in zones]
 
 
 def _zone_labels(body: bytes, key: bytes,
@@ -826,6 +885,12 @@ def _zone_labels(body: bytes, key: bytes,
         head_at = body.find(b'(')
         head = body if head_at < 0 else body[:head_at]
         return np.empty(0, dtype=np.int64), head
+    begins = _ZONE_LIST_AT.match(body, at + len(key))
+    if begins is not None and begins.group(2) != b'(':
+        value = (_numbers(body[begins.end():body.find(b'}', begins.end())],
+                          np.int64) if begins.group(2) == b'{' else ())
+        return np.full(int(begins.group(1)), value[0] if len(value) else 0,
+                       dtype=np.int64), body[:at]
     open_at = body.find(b'(', at)
     if open_at < 0:
         return np.empty(0, dtype=np.int64), body[:at]
@@ -869,7 +934,7 @@ def _read_zones(mesh: Path, name: str) -> tuple[Zone, ...]:
     key = _ZONE_LABELS.get(name, b'cellLabels')
     default_type = (name[:-1] if name.endswith('s') else name).encode('ascii')
     zones = []
-    for zone_name, body in _NAMED_DICT.findall(payload[open_at:]):
+    for zone_name, body in _NAMED_ZONE.findall(payload[open_at:]):
         labels, head = _zone_labels(
             body, key, f'{name} zone {zone_name.decode("utf-8", "replace")}')
         entries = dict(_ENTRY.findall(head))

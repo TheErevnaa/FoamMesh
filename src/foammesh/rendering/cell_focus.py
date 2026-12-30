@@ -24,6 +24,8 @@ DOLLY_DIAMETERS = 20.0
 #: stands off by this fraction of the model's largest dimension instead.
 FALLBACK_EXTENT_FRACTION = 0.05
 _WARNING = '#ffb300'
+#: Depth units that bring a line before all else that is drawn.
+IN_FRONT = -66000.0
 
 
 class CellFocus:
@@ -83,9 +85,17 @@ class CellFocus:
         self._outline((0.0, 0.0, 0.0), 0.0, dataSet, cell)
         self._view.refresh()
 
-    def flyToBounds(self, bounds) -> bool:
-        """Frame a set of cells by its bounds, Back-able."""
-        moved = self._view.flyToBounds(bounds)
+    def flyToBounds(self, bounds, place=None) -> bool:
+        """Frame a set of cells by its bounds, Back-able. *place*: the bounds
+        of what to put a frame round, seen through what stands before it."""
+        if place is None:
+            moved = self._view.flyToBounds(bounds)
+        else:
+            low, high = place[0:3], place[3:6]
+            self._outline(
+                [0.5 * (a + b) for a, b in zip(low, high)],
+                [b - a for a, b in zip(low, high)], None, None)
+            moved = self._view.flyToBounds(bounds)
         self._view.refresh()
         return bool(moved)
 
@@ -103,7 +113,8 @@ class CellFocus:
 
     def _outline(self, centre, size, dataSet, cell) -> None:
         self.clear()
-        from vtkmodules.vtkRenderingCore import vtkActor, vtkDataSetMapper
+        from vtkmodules.vtkFiltersGeometry import vtkGeometryFilter
+        from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper
 
         source = None
         if dataSet is not None and cell is not None:
@@ -121,18 +132,28 @@ class CellFocus:
 
             box = vtkCubeSource()
             box.SetCenter(*centre)
-            box.SetXLength(size)
-            box.SetYLength(size)
-            box.SetZLength(size)
+            sides = size if isinstance(size, (list, tuple)) else (size,) * 3
+            box.SetXLength(sides[0])
+            box.SetYLength(sides[1])
+            box.SetZLength(sides[2])
             box.Update()
             source = box.GetOutput()
 
-        mapper = vtkDataSetMapper()
-        mapper.SetInputData(source)
+        surface = vtkGeometryFilter()
+        surface.SetInputData(source)
+        mapper = vtkPolyDataMapper()
+        surface.Update()
+        mapper.SetInputData(surface.GetOutput())
         mapper.ScalarVisibilityOff()
         # In front of the cells around it: the highlight is the answer to
         # "which one", so it may not be hidden by the face it shares.
+        # DP-9607: nor by the outer domain, which stands between the camera
+        # and all that lies inside it.
         mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        mapper.SetRelativeCoincidentTopologyLineOffsetParameters(
+            0.0, IN_FRONT)
+        mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(
+            0.0, IN_FRONT)
         actor = vtkActor()
         actor.SetObjectName('qualityCellFocus')
         actor.SetMapper(mapper)

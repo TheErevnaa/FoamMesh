@@ -74,9 +74,7 @@ def import_handoff(path, case_path, *, service=None) -> tuple[dict, object]:
     if described['target'] != 'openfoam':
         raise FoamMeshExportError(
             'not_an_openfoam_mesh',
-            f'{path.name} holds an SU2 mesh. FoamMesh has no converter from '
-            f'SU2 to an OpenFOAM mesh, so it cannot become this case\'s '
-            f'mesh; open the .su2 in SU2 or SU2Flow.')
+            foammesh_export.su2_pipeline_text(path.name))
     if service is None:
         from .native_mesh import NativeMeshImportService
         service = NativeMeshImportService()

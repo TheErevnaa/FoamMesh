@@ -46,6 +46,11 @@ FIRST_LAYER_FRACTION = 0.3
 DEFAULT_EXPANSION = 1.2
 
 
+#: The highest level the controls take. A proposal above it was refused by the
+#: control: the surface kept its old maximum under a new minimum.
+MAX_LEVEL = 10
+
+
 def row_target(collection: str, key: str, element_field: str) -> str:
     return f'{collection}[{key}].{element_field}'
 
@@ -54,11 +59,12 @@ def level_for(base_cell: float, size: float) -> int:
     """Nearest level whose cell is ``size``: ``round(log2(base / size))``.
 
     Nearest, not ceiling: the ceiling rule overshot the estimate 3x on the
-    jacketed pipe (Plan 41 section 12.3). Clamped at zero.
+    jacketed pipe (Plan 41 section 12.3). Clamped at zero and at
+    ``MAX_LEVEL``.
     """
     if size <= 0 or base_cell <= 0:
         return 0
-    return max(0, int(round(math.log2(base_cell / size))))
+    return min(MAX_LEVEL, max(0, int(round(math.log2(base_cell / size)))))
 
 
 def cell_size_at(base_cell: float, level: int) -> float:
@@ -192,7 +198,8 @@ def curvature_level(base_cell: float, stats: dict) -> int:
     if curvature is None or not math.isfinite(curvature) or curvature <= 0             or base_cell <= 0:
         return 0
     wanted = 1.0 / (float(curvature) * CELLS_PER_RADIUS)
-    return max(0, int(math.ceil(math.log2(base_cell / wanted) - 1e-9)))
+    return min(MAX_LEVEL,
+               max(0, int(math.ceil(math.log2(base_cell / wanted) - 1e-9))))
 
 
 def max_level(base_cell: float, stats: dict) -> int:
@@ -350,7 +357,8 @@ def gap_level_increment(stats: dict, base_cell: float, nodes_per_gap: int,
     finest = stats.get('size_min')
     if finest is not None and math.isfinite(finest) and finest > 0:
         needed = max(needed, float(finest))
-    value = max(0, int(round(math.log2(h_level / needed))))
+    value = min(MAX_LEVEL - high,
+                max(0, int(round(math.log2(h_level / needed)))))
     return Proposal(row_target(SURFACES, surface, 'gapLevelIncrement'), value,
                     'round(log2(h at max level / max(feature size, finest '
                     'size of the field))); the feature size is already the '

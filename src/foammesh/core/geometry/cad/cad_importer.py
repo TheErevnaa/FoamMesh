@@ -358,6 +358,20 @@ def _names_of_pieces_read():
 
 # --- readers --------------------------------------------------------------
 
+def _asked(path, step, *given):
+    """What *step* of OCCT says of the file. DP-9583. For a damaged one it may
+    stop with a message about itself."""
+    try:
+        return step(*given)
+    except MemoryError:
+        raise
+    except Exception as error:  # noqa: BLE001 - OCCT raises many kinds
+        raise ValueError(
+            f'{path.name} cannot be read, because the shapes in it are '
+            'damaged. Export it again, or get a correct copy of it.'
+            ) from error
+
+
 def read_shape(path):
     """Read a CAD file into a plain OCCT TopoDS_Shape (geometry only). Requires OCCT."""
     require()
@@ -372,7 +386,7 @@ def read_shape(path):
         reader = STEPControl_Reader()
         if reader.ReadFile(str(path)) != IFSelect_RetDone:
             raise ValueError(f'OCCT could not read STEP file: {path}')
-        if reader.TransferRoots() <= 0:
+        if _asked(path, reader.TransferRoots) <= 0:
             raise ValueError(f'STEP file contains no transferable roots: {path}')
         shape = reader.OneShape()
         if shape.IsNull():
@@ -385,7 +399,7 @@ def read_shape(path):
         reader = IGESControl_Reader()
         if reader.ReadFile(str(path)) != IFSelect_RetDone:
             raise ValueError(f'OCCT could not read IGES file: {path}')
-        if reader.TransferRoots() <= 0:
+        if _asked(path, reader.TransferRoots) <= 0:
             raise ValueError(f'IGES file contains no transferable roots: {path}')
         shape = reader.OneShape()
         if shape.IsNull():
@@ -395,7 +409,8 @@ def read_shape(path):
     from OCC.Core.TopoDS import TopoDS_Shape
     from OCC.Core.BRep import BRep_Builder
     shape = TopoDS_Shape(); builder = BRep_Builder()
-    if not breptools.Read(shape, str(path), builder) or shape.IsNull():
+    if not _asked(path, breptools.Read, shape, str(path), builder) \
+            or shape.IsNull():
         raise ValueError(f'OCCT could not read BREP file: {path}')
     return shape
 

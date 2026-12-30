@@ -1763,8 +1763,10 @@ def _constrained_refusal(names, category: str, reason: str) -> PublishError:
         f'{category}, and {category} describes a mesh one cell thick between '
         f'two flat faces, which this mesh is not: {reason}. Build a '
         f'{"2D case" if category == "empty" else "wedge"} from one surface '
-        '(Geometry → Presets) so the front and back are made that way, or '
-        'give the patch another category.')
+        '(Geometry → Presets) so the front and back are made that way, '
+        # DP-9487. The setting that makes such a mesh of a flat section.
+        f'set Mesh dimension to {"2D" if category == "empty" else "Axisymmetric"}'
+        ' and mesh the flat section, or give the patch another category.')
 
 
 def check_mesh_constrained(mesh) -> None:

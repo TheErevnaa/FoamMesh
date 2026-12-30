@@ -908,13 +908,10 @@ class SnappyBaseGridPage(FilledInItsOwnTurn, SnappyTaskPage):
         written = written_names(typed.values())
         for key, name in typed.items():
             box = editors[key]._editor                      # noqa: SLF001
-            if not hasattr(self, '_name_tips'):
-                self._name_tips = {}
-            plain = self._name_tips.setdefault(key, box.toolTip())
             changed = name and written[name] != name
             box.setToolTip(
                 self.tr('The mesh writes this name as {0}.').format(
-                    written[name]) if changed else plain)
+                    written[name]) if changed else editors[key].plainTip())
 
     def sync_faces_fold(self, *, reposition: bool = True) -> None:
         """Relabel the unset purposes and say on the fold how many faces

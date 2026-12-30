@@ -185,6 +185,13 @@ class PatchLayerCoverage:
     #: DP-8370. Its volume can have no layers beside the layered ones it
     #: touches, and nobody chose this wall by hand.
     left_out: bool = False
+    #: The cell on the wall, in metres: the height the run asked for, and in
+    #: the mesh the middle one (by area), the smallest and the largest.
+    #: ``None``: not measured.
+    first_requested: float | None = None
+    first_height: float | None = None
+    first_smallest: float | None = None
+    first_largest: float | None = None
 
     @property
     def layer_fraction(self) -> float | None:
@@ -449,8 +456,20 @@ def coverage_rows(document) -> list:
                               if patch.get('coverage_pct') is not None
                               or 'coverage_pct' not in patch else '-'),
             'coverage_unit': COVERAGE_UNIT,
+            # Lengths too: the height that sets y+.
+            'first_requested_text': _length(patch.get('first_requested')),
+            'first_text': _length(patch.get('first_height')),
+            'first_range_text': (
+                '{0} to {1}'.format(_length(patch.get('first_smallest')),
+                                    _length(patch.get('first_largest')))
+                if patch.get('first_smallest') is not None
+                and patch.get('first_largest') is not None else ''),
         })
     return rows
+
+
+def _length(value) -> str:
+    return '-' if value is None else f'{_figure(value)} {THICKNESS_UNIT}'
 
 
 # patch faces layers overallThickness coverage%   (layers may be fractional)
@@ -495,6 +514,7 @@ def parse_layer_log(log: str,
     if ACHIEVED_HEADER in log:
         report.merged_cells = _merged_cells(log)
     lost = ZONES_MERGED_BACK in log
+    first = _requested_first(log)
     cause = measured_remedy(log)
     for line in body.splitlines():
         m = _ROW.match(line)
@@ -516,6 +536,7 @@ def parse_layer_log(log: str,
                 frozen=name in frozen,
                 baffle=name in baffles,
                 shared=name in shared,
+                first_requested=(first.get(name) or None),
                 # The faces of a zone are inside the mesh again after the
                 # run, and on no patch; those of a baffle stay on theirs.
                 absent=int(m.group(2)) == 0 and name not in shared,
@@ -528,8 +549,98 @@ def parse_layer_log(log: str,
     return report
 
 
+def _requested_first(log: str) -> dict[str, float]:
+    """The first layer height asked for on each patch: the near-wall column
+    of the table snappyHexMesh prints before it grows them."""
+    head, table = log.rsplit(ACHIEVED_HEADER, 1)[0], ''
+    if ACHIEVED_HEADER in log and 'near-wall' in head:
+        table = head.rsplit('near-wall', 1)[1]
+    found = {}
+    for line in table.splitlines():
+        row = _ROW.match(line)
+        if row:
+            try:
+                found[row.group(1)] = float(row.group(4))
+            except ValueError:
+                pass
+        elif found:                                    # the table has ended
+            break
+    return found
+
+
+def rows_to_measure(document) -> list:
+    """The walls with layers whose first cell nobody measured yet."""
+    return [row for row in (document or {}).get('patches') or ()
+            if isinstance(row, dict) and float(row.get('layers') or 0) > 0
+            and 'first_height' in row and row['first_height'] is None]
+
+
+def put_heights(document: dict, found: dict) -> dict:
+    """*document* with what :mod:`layer_heights` measured in its rows."""
+    return dict(document, patches=[
+        dict(row, **found.get(str(row.get('patch')), {}))
+        for row in document['patches']])
+
+
 #: Where the layers of the mesh on disk are kept between runs.
 LAYER_RECORD = 'foammesh/quality/layer-coverage.json'
+
+
+#: What a row of the record holds in metres.
+_LENGTHS = ('thickness', 'first_height', 'first_smallest', 'first_largest',
+            'first_requested')
+
+
+def _change_layer_record(case_path, change) -> None:
+    """Write the layer record as *change* leaves it; ``None`` removes it."""
+    import json
+
+    text = layer_record_text(case_path)
+    try:
+        document = json.loads(text) if text else None
+    except ValueError:
+        return
+    if isinstance(document, dict) and document.get('patches'):
+        document = change(document)
+        put_layer_record(case_path, json.dumps(
+            document, indent=2, sort_keys=True) + '\n' if document else None)
+
+
+def scale_layer_record(case_path, factor: float | None) -> None:
+    """The lengths of the layers follow a scale of the mesh by *factor*;
+    ``None``: scaled unevenly, which leaves no one thickness of a wall."""
+    def change(document):
+        for row in document['patches']:
+            for key in _LENGTHS:
+                if row.get(key) is not None:
+                    row[key] = None if factor is None else row[key] * factor
+        # Of every scale since the run: what else speaks of its lengths.
+        document['scaled'] = (None if factor is None or document.get(
+            'scaled', 1.0) is None else document.get('scaled', 1.0) * factor)
+        return document
+    _change_layer_record(case_path, change)
+
+
+def keep_layers_of(case_path, faces: dict[str, int]) -> None:
+    """After a part of the mesh was taken: keep what still holds, the rows
+    of the walls that kept every face. *faces*: how many each had before."""
+    from foammesh.core.mesh.moved_pairs import patch_faces
+
+    now = patch_faces(Path(case_path) / 'constant' / 'polyMesh')
+    gone = {name for name, count in faces.items() if now.get(name) != count}
+
+    def change(document):
+        document['patches'] = [row for row in document['patches']
+                               if row.get('patch') not in gone]
+        for key in ('failed_patches', 'frozen_patches'):
+            document[key] = [name for name in document.get(key) or ()
+                             if name not in gone]
+        for key in ('warnings', 'notes'):
+            document[key] = [line for line in document.get(key) or ()
+                             if str(line).split(':', 1)[0] not in gone]
+        document['merged_cells'] = 0
+        return document if document['patches'] else None
+    _change_layer_record(case_path, change)
 
 
 def layer_record_text(case_path) -> str | None:

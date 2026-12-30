@@ -409,7 +409,7 @@ class GateVerdict:
             f'{item["state"]}): {item["clears_with"]}.'
             for item in self.held())
 
-    def refusal(self) -> str:
+    def refusal(self, said: str = 'The run was not started') -> str:
         """DP-6487. The one sentence a refused run shows: that it was not
         started, why, and what to do, each said once, with no internal run id
         or state name, and a record's path last so a cut line loses only it.
@@ -428,7 +428,7 @@ class GateVerdict:
         if not why:
             why = ['an earlier run of this case has not been resolved']
             do = ['Try again.']
-        text = f'The run was not started: {"; ".join(why)}. {" ".join(do)}'
+        text = f'{said}: {"; ".join(why)}. {" ".join(do)}'
         if paths:
             text = text.rstrip('.') + ': ' + ', '.join(paths)
         return text

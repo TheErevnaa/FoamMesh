@@ -75,6 +75,42 @@ def boundary_purposes(db) -> dict[str, str]:
             if name and len(said) == 1}
 
 
+def pair_notes(poly_mesh) -> list[str]:
+    """DP-9530. What a Fluent file does not say of the coupled patches of the
+    mesh: the converter writes each side as a wall of its own."""
+    from foammesh.core.mesh.poly_mesh_boundary import _read_boundary
+
+    def numbers(patch, key):
+        return ' '.join(f'{float(one):g}' for one in str(
+            patch.entries.get(key) or '').strip('() ').split())
+
+    notes, done = [], set()
+    for patch in _read_boundary(Path(poly_mesh)):
+        other = patch.neighbour_patch
+        if patch.patch_type != 'cyclic' or not other \
+                or not patch.n_faces or patch.name in done:
+            continue
+        done |= {patch.name, other}
+        kind = patch.entries.get('transformType')
+        between = ''
+        if kind == 'rotational':
+            angle = str(patch.entries.get('rotationAngle') or '')
+            turn = f'{abs(float(angle)):g} degrees' if angle else 'an angle'
+            between = (f', turned by {turn} about the axis '
+                       f'({numbers(patch, "rotationAxis")}) through '
+                       f'({numbers(patch, "rotationCentre")})')
+        elif kind == 'translational':
+            between = f', ({numbers(patch, "separation")}) m apart'
+        notes.append(
+            f'{"Coupled" if kind == "none" else "Periodic"} pair {patch.name} '
+            f'and {other}{between}: the file holds the two faces as separate '
+            'boundaries, not their coupling. '
+            + ('Couple' if kind == 'none' else 'Make')
+            + ' the two zones '
+            + ('' if kind == 'none' else 'periodic ') + 'in Fluent.')
+    return notes
+
+
 def write_boundary_types(path, purposes) -> None:
     """Give each boundary zone of the Fluent file the type of its purpose.
 

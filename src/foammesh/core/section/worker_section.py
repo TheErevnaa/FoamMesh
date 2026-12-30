@@ -332,8 +332,9 @@ def _write_vtp(data, path: Path) -> int:
 class _QualityMesh:
     """`SectionGeometry` as `core.quality.cell_fields` reads a mesh."""
 
-    def __init__(self, geometry):
+    def __init__(self, geometry, patches=()):
         self.points = geometry.points
+        self.patches = tuple(patches or ())
         self.face_vertices = geometry.face_vertices
         self.face_offsets = geometry.face_offsets
         self.owner = geometry.owner
@@ -351,7 +352,7 @@ QUALITY_BYTES_PER_CELL = 2800
 QUALITY_BYTES_PER_MESH_CELL = 32
 
 
-def _quality(geometry, kept):
+def _quality(geometry, kept, patches=()):
     """The quality arrays for ``kept`` (every cell when None), or why not.
 
     DP-5715: the worker runs under the free RAM, so a kept set whose
@@ -361,7 +362,7 @@ def _quality(geometry, kept):
     from foammesh.core.quality import cell_fields
     from foammesh.support import resource_budget
 
-    mesh = _QualityMesh(geometry)
+    mesh = _QualityMesh(geometry, patches)
     if kept is None:
         return cell_fields.compute_cell_fields(mesh)
     grown = cell_fields.subset_cells(mesh, kept).size if kept.size else 0
@@ -411,7 +412,8 @@ def _source_arrays(topology, wanted, geometry=None, kept=None, native=None):
                  else None)
         if field in QUALITY_ARRAYS and geometry is not None:
             if quality is None:
-                quality = _quality(geometry, kept)
+                quality = _quality(geometry, kept,
+                                   getattr(topology, 'patches', ()))
             if isinstance(quality, str):
                 unavailable[name] = quality
                 continue

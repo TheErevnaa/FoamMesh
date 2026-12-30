@@ -26,14 +26,41 @@ from foammesh.core.facade import (
     Actor, ActorKind, CaseNotFoundError, Command, CommandSource,
     FIELD_REGISTRY, OperationResult)
 from foammesh.core.project import Event
+from foammesh.core.facade.errors import FacadeError
 from foammesh.core.facade.field_adapters import read_value
 from foammesh.support import lifecycle
 from foammesh.support.late_answer import give
 from foammesh.view import closed_case
 
 
+def _holders_elsewhere(result, error) -> list[dict]:
+    """D06-S1. The holders on other computers a refusal names, wherever the
+    operation puts them: its details, its job, or the last job of a run."""
+    from foammesh.core.jobs.case_lease import on_other_computers
+
+    if error is not None:
+        payload = getattr(error, 'details', None)
+    elif getattr(result, 'status', '') == 'failed':
+        payload = getattr(result, 'payload', None)
+    else:
+        return []
+    payload = payload if isinstance(payload, dict) else {}
+    found = [payload.get('holders')]
+    jobs = [payload.get('job'), *(
+        (item or {}).get('job') for item in
+        (payload.get('executions') or ())[-1:] if isinstance(item, dict))]
+    found += [(job.get('exit') or {}).get('holders') for job in jobs
+              if isinstance(job, dict)]
+    return next(filter(None, (
+        on_other_computers(holders) for holders in found
+        if isinstance(holders, (list, tuple)))), [])
+
+
 class NoOpenCaseError(RuntimeError):
     """A facade command was requested with no case attached to the desktop."""
+
+    #: DP-9031. Read by `late_answer.give`, which knows no view class.
+    no_case_is_open = True
 
 
 class DesktopFacadeClient:
@@ -51,6 +78,9 @@ class DesktopFacadeClient:
         #: (transport, out of memory). The window installs a prompt; without
         #: one nothing is ever retried.
         self.retry_prompt: Callable | None = None
+        #: D06-S1. ``async (holders) -> bool``: asked when an operation was
+        #: refused because another computer holds the case.
+        self.takeover_prompt: Callable | None = None
 
     # -- identity ---------------------------------------------------------- #
 
@@ -298,6 +328,10 @@ class DesktopFacadeClient:
             'redo_reason': state.history.away_reason('redo'),
         }
 
+    def steps_after(self, when: float) -> list[str]:
+        """What the steps taken after the time *when* are called."""
+        return self.session().state.history.labels_after(when)
+
     async def presentation(self, operation: str, parameters: dict | None = None) -> OperationResult:
         return await self._execute(
             self._command(operation, parameters or {}, scope='presentation'))
@@ -398,8 +432,27 @@ class DesktopFacadeClient:
         are async facade handlers; routing them through :meth:`run_sync`
         raises ``RuntimeError`` by design.
         """
-        result = await self._execute(self._command(operation, parameters or {}))
+        result = await self._execute_or_take_over(operation, parameters or {})
         return await self._offer_retry(operation, parameters or {}, result)
+
+    async def _execute_or_take_over(self, operation: str, parameters: dict
+                                    ) -> OperationResult:
+        """D06-S1. An operation refused because another computer holds the
+        case is asked about once, and run again when the case is taken over.
+        """
+        result = error = None
+        try:
+            result = await self._execute(self._command(operation, parameters))
+        except FacadeError as refusal:
+            error = refusal
+        holders = (_holders_elsewhere(result, error)
+                   if self.takeover_prompt is not None else ())
+        if holders and await self.takeover_prompt(holders):
+            await self._execute(self._command('case.take_over', {}))
+            return await self._execute(self._command(operation, parameters))
+        if error is not None:
+            raise error
+        return result
 
     async def write_down(self, patch: dict) -> OperationResult:
         """DP-8657. A run writes the cores it takes into the case: a change
@@ -448,6 +501,11 @@ class DesktopFacadeClient:
 
     def configuration(self) -> dict:
         return self.session().configuration()
+
+    def gmsh_page_options(self) -> tuple:
+        """``({option: value}, why not)`` of the Gmsh page controls."""
+        from foammesh.core.gmsh import next_run_options
+        return next_run_options.read(self.session())
 
     def descriptor(self, field_id: str):
         return FIELD_REGISTRY.get(field_id)

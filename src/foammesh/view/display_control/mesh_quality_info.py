@@ -12,7 +12,8 @@ from widgets.progress_dialog import ProgressDialog
 
 from foammesh.app import app
 from foammesh.core.quality import inspector as limits
-from foammesh.core.quality.cell_fields import DEFAULT_RANK_COUNT, histogram
+from foammesh.core.quality.cell_fields import (
+    DEFAULT_RANK_COUNT, histogram, rounding_floor)
 from foammesh.rendering.actor_info import (
     QUALITY_WORST_IS_LOW, MeshActor, MeshQualityIndex)
 from foammesh.rendering import click_turn, quality_scale
@@ -27,7 +28,7 @@ from foammesh.support.tasks import spawn
 
 
 
-async def rankingFromFile(path, count: int):
+async def rankingFromFile(path, count: int, patch: str = ''):
     """The worst *count* elements of every Gmsh measure of a mesh file.
 
     Plan 48 GM12 (R7): quality on a bare ``.msh`` needs no case. Gmsh measures
@@ -40,7 +41,7 @@ async def rankingFromFile(path, count: int):
 
     def measure():
         arrays = element_quality.measure_file(path)
-        return element_quality.rank_worst(arrays, int(count))
+        return element_quality.rank_worst(arrays, int(count), patch=patch)
 
     return await asyncio.get_running_loop().run_in_executor(None, measure)
 
@@ -237,6 +238,7 @@ class MeshQualityInfo(QObject):
             setter([(index.value, self.METRIC_LABELS[index])
                     for index in self.metricOrder()],
                    self.activeIndex().value)
+        self.syncPatches()
 
     def adoptAvailableMetric(self) -> None:
         """Move the metric to one the mesh on screen has, if it has not."""
@@ -278,6 +280,62 @@ class MeshQualityInfo(QObject):
         if self._worstMode[0] == 'limit' and self.limitFor(
                 self.activeIndex()) is None:
             self._worstMode = ('range', None)
+
+    # -- the patch the worst cells are asked of ------------------------------ #
+
+    #: '' for the whole mesh.
+    _patch = ''
+
+    def patch(self) -> str:
+        return self._patch
+
+    def patchNames(self) -> list:
+        """The patches the cells can be asked of: those a cell was found to
+        be at, or those on screen while no cell was measured."""
+        manager = getattr(app.window, 'meshManager', None)
+        at = getattr(manager, 'cellPatches', lambda: None)()
+        if at is not None:
+            return list(at[0])
+        return list(getattr(manager, 'patchIds', list)())
+
+    def syncPatches(self) -> None:
+        """Offer the inspector the patches of the mesh on screen."""
+        names = self.patchNames()
+        if self._patch not in names:
+            self._patch = ''
+        tab = getattr(self, '_rankTab', None)
+        setter = getattr(tab, 'set_rank_patches', None)
+        if setter is not None:
+            setter(names, self._patch)
+
+    def setPatch(self, name: str) -> bool:
+        """Ask the cells of one patch: the count beyond the limit and the
+        list of worst cells are then of those alone. '' asks all again."""
+        name = str(name or '')
+        if name and name not in self.patchNames():
+            return False
+        self._patch = name
+        self.syncPatches()
+        self._redrawInspector()
+        manager = getattr(app.window, 'meshManager', None)
+        if (name and self._metricAvailable(self.activeIndex())
+                and self._atPatch() is None):
+            drawing(spawn(self._findPatches(manager),
+                          what='Finding the cells at each patch'))
+        return True
+
+    async def _findPatches(self, manager) -> None:
+        await manager.ensureCellPatches()
+        self.syncPatches()
+        self._redrawInspector()
+
+    def _atPatch(self):
+        """A mask of the cells at the patch asked of; None while unknown."""
+        manager = getattr(app.window, 'meshManager', None)
+        at = getattr(manager, 'cellPatches', lambda: None)()
+        if at is None or self._patch not in at[0]:
+            return None
+        return at[1] == at[0].index(self._patch)
 
     def limitFor(self, index: MeshQualityIndex) -> float | None:
         """The limit in force for this metric, or None if it has none.
@@ -916,6 +974,19 @@ class MeshQualityInfo(QObject):
             self.inspectCell(dataSet, cell)
         return moved
 
+    def flyToSized(self, asked: dict) -> bool:
+        """Take the camera to what a size control is set on: its bounds, or a
+        few cells round a point."""
+        box = asked.get('bounds')
+        if not box:
+            return False
+        room = 5.0 * float(asked.get('measured') or asked.get('asked') or 0.0)
+        if max(box[at + 3] - box[at] for at in range(3)) > room:
+            room *= 0.2
+        return self._cellFocus().flyToBounds([
+            value for at in range(3)
+            for value in (box[at] - room, box[at + 3] + room)], box)
+
     # -- Inspect element (Plan 41 GN13, A-13, I-02) ------------------------- #
 
     def inspected(self) -> dict:
@@ -1088,7 +1159,10 @@ class MeshQualityInfo(QObject):
                   else None)
         if (isinstance(volume, MeshActor) and volume.hasScalar(index)
                 and not manager.zoneIds()):
-            return 'ready', volume.rankedCells(index, count)
+            finder = getattr(manager, 'ensureCellPatches', None)
+            if finder is not None:
+                await finder()
+            return 'ready', volume.rankedCells(index, count, self._patch)
 
         progress = ProgressDialog(app.window, self.tr('Worst cells'),
                                   cancelable=True, autoCloseOnCancel=False,
@@ -1127,7 +1201,9 @@ class MeshQualityInfo(QObject):
 
         try:
             result = await query_async(
-                app.facadeClient, 'quality.cell_fields', {'rank_n': int(count)})
+                app.facadeClient, 'quality.cell_fields',
+                {'rank_n': int(count),
+                 **({'patch': self._patch} if self._patch else {})})
         except Exception:                                          # noqa: BLE001
             # Plan 48 GM12. A bare Gmsh mesh has no polyMesh for the case
             # operation to read; it is ranked from the arrays Gmsh measures
@@ -1136,7 +1212,7 @@ class MeshQualityInfo(QObject):
             native = getattr(manager, 'nativePath', lambda: None)()
             if native is None:
                 raise
-            return await rankingFromFile(native, count)
+            return await rankingFromFile(native, count, self._patch)
         return (result.payload or {}).get('ranked')
 
     def requestRanking(self, tab, metric=None, count: int = DEFAULT_RANK_COUNT):
@@ -1148,14 +1224,19 @@ class MeshQualityInfo(QObject):
     async def _rankInto(self, tab, metric, count):
         index = MeshQualityIndex(metric) if metric else self.activeIndex()
         self.setWorstChoice(index)
-        mesh = self._artifactId()
+        mesh, patch = self._artifactId(), self._patch
         outcome, rows = await self.rankWorstCells(index, count)
         if mesh != self._artifactId():
             return outcome, []      # DP-8728. Of a mesh that is not open now.
+        self.syncPatches()
+        if patch != self._patch:
+            return outcome, []      # Another patch was chosen meanwhile.
         label = self._index.itemText(self._index.findData(index))
         if outcome == 'ready':
-            tab.show_ranked(label, [{'metric': index.value, **row}
-                                    for row in rows])
+            tab.show_ranked(
+                label if not patch else self.tr('{0}, at {1}').format(
+                    label, patch),
+                [{'metric': index.value, **row} for row in rows])
             if not rows:
                 self.statusMessage.emit(self.tr(
                     'No cell could be ranked for {0}.').format(label))
@@ -1190,18 +1271,26 @@ class MeshQualityInfo(QObject):
         Counted from the array the colouring thresholds, so the bars sum to
         the cell count and a bar is the cells the picture would show.
         """
+        index = index or self.activeIndex()
         values = self.metricValues(index)
-        return {} if values is None else histogram(values, bins=bins)
+        return {} if values is None else histogram(
+            values, bins=bins, floor=rounding_floor(index.value))
 
     def beyondCount(self, index: MeshQualityIndex | None = None):
-        """``(cells beyond the limit, cells)`` or None without a limit or
-        a measurement. Exact, never read off the bars."""
+        """``(cells beyond the limit, cells)`` of the mesh, or of the patch
+        chosen; None without a limit or a measurement. Exact, never read off the bars."""
         index = index or self.activeIndex()
         limit = self.limitFor(index)
         values = self.metricValues(index)
         if limit is None or values is None:
             return None
-        return int(limits.beyond_mask(values, limit, index.value).sum()),             int(values.size)
+        beyond = limits.beyond_mask(values, limit, index.value)
+        if self._patch:
+            here = self._atPatch()
+            if here is None or here.size != values.size:
+                return None
+            return int((beyond & here).sum()), int(here.sum())
+        return int(beyond.sum()), int(values.size)
 
     def refreshDistribution(self, tab, *, mayCompute: bool = True) -> bool:
         """Draw the active metric's histogram, limit line and count on *tab*.
@@ -1214,6 +1303,7 @@ class MeshQualityInfo(QObject):
         # A histogram of another metric must not stay up under this one.
         tab.set_content_dimension(self._contentDimension())
         tab.set_distribution('', {})
+        tab.set_beyond_count(None, self.limitFor(index))
         if not self._hasMesh():
             return False
         if not self._metricAvailable(index):
@@ -1235,6 +1325,7 @@ class MeshQualityInfo(QObject):
         if tab is None:
             return
         try:
+            self.syncPatches()
             self.refreshDistribution(tab, mayCompute=False)
             index = self.activeIndex()
             tab.set_beyond_count(self.beyondCount(index),
